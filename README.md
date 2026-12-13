@@ -99,7 +99,7 @@ npm install C:\path\to\seek2mp4\seek2mp4-0.1.0.tgz
 import { render } from 'seek2mp4';
 
 const result = await render({
-  entry: 'examples/canvas.html',
+  entry: 'page.html', // your own page that defines window.seek(t)
   output: 'out.mp4',
   width: 1080,
   height: 1920,
@@ -134,7 +134,7 @@ console.log(result);
 | `duration` | `--duration` | *(required)* | Duration in seconds (`> 0`) |
 | `subframes` | `--subframes` | `1` | Motion-blur subframes per frame (`1..16`) |
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
-| `workers` | `--workers` | `min(3, cores/2)` | Parallel Electron worker processes |
+| `workers` | `--workers` | `min(4, cores/2)` | Parallel Electron worker processes |
 | `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds |
 | `encoder` | `--encoder` | `'auto'` | `'auto'`, `'nvenc'`, or `'x264'` |
 | `qp` | `--qp` | `14` | `h264_nvenc` constant QP |

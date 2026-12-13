@@ -220,9 +220,10 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const segmentSeconds = options.segmentSeconds ?? 2;
   const qp = options.qp ?? 14;
   const crf = options.crf ?? 16;
-  // 3: measured throughput stops improving past 3 workers at 1080p (capture/accumulation-bound),
-  // and each extra worker costs an Electron process and an NVENC session.
-  const defaultWorkers = Math.max(1, Math.min(3, Math.floor(os.cpus().length / 2)));
+  // 4: on an RTX 5060 at 1080x1920@60 sub8, 4 workers rendered 21-22% faster than 3 when the
+  // segment count divides evenly (12 segments). Compare worker counts that way: with 6 segments
+  // both need 2 waves, so 3 and 4 look identical.
+  const defaultWorkers = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)));
   const requestedWorkers = options.workers ?? defaultWorkers;
 
   let encoder: ResolvedEncoder;

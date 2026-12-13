@@ -30,7 +30,7 @@ Render options:
   --duration <sec>            Duration in seconds (required)
   --subframes <n>             Motion-blur subframes per frame, 1-16 (default: 1)
   --shutter <n>               Shutter angle fraction, 0-1 (default: 0.5)
-  --workers <n>               Parallel worker processes (default: min(3, cores/2))
+  --workers <n>               Parallel worker processes (default: min(4, cores/2))
   --segment-seconds <sec>     Canonical segment length in seconds (default: 2)
   --encoder <mode>            auto | nvenc | x264 (default: auto)
   --qp <n>                    NVENC constqp value (default: 14)
