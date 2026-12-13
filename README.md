@@ -8,15 +8,16 @@ Each worker runs an offscreen Electron window that captures D3D11 shared texture
 
 ## Quick start (Windows)
 
-You need Windows 10 or 11 with a hardware GPU, Node.js `>= 22.12` and ffmpeg. Every command in this README is a single line, so it pastes into PowerShell, cmd.exe or Git Bash alike.
+You need Windows 10 or 11 with a hardware GPU, Node.js `>= 22.12` and ffmpeg. seek2mp4 is not published to npm yet, so you build it from this repository. Every command in this README is a single line, so it pastes into PowerShell, cmd.exe or Git Bash alike.
 
-### 1. Install Node.js and ffmpeg
+### 1. Install Node.js, ffmpeg and git
 
 With winget:
 
 ```powershell
 winget install --id OpenJS.NodeJS.LTS -e
 winget install --id Gyan.FFmpeg -e
+winget install --id Git.Git -e
 ```
 
 Without winget (Windows Server, LTSC, or a fresh install where App Installer has not updated yet):
@@ -28,21 +29,29 @@ Without winget (Windows Server, LTSC, or a fresh install where App Installer has
   setx SEEK2MP4_FFMPEG "C:\ffmpeg\bin\ffmpeg.exe"
   ```
 
+- **git** (optional): install it from <https://git-scm.com>, or skip it and download the source as a ZIP in step 2.
+
 Open a **new** terminal afterwards so it sees the updated `PATH` and variables, and check with `node -v` (must print `v22.12` or newer).
 
 > **PowerShell says "running scripts is disabled on this system"?** The default execution policy blocks `npm.ps1` and `npx.ps1`. Either type `npm.cmd` / `npx.cmd` instead of `npm` / `npx`, or allow local scripts for your account once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. cmd.exe is not affected.
 
-### 2. Download the runtime and check the machine
+### 2. Build seek2mp4 and download the runtime
 
 ```powershell
-npx seek2mp4 setup
+git clone https://github.com/TongDucThanhNam/seek2mp4.git
+cd seek2mp4
+npm install
+npm run build
+node dist/cli.js setup
 ```
 
-This downloads the Electron runtime seek2mp4 renders with (about 160 MB, once), then checks Node.js, ffmpeg (and whether it has `h264_nvenc` and `libx264`) and that the GPU is usable. Run it while online: later renders reuse the runtime. If you skip it, the first render downloads the runtime instead. Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` first; if github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
+Without git: download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into the extracted `seek2mp4-main` folder and run the last three commands.
+
+`npm install` does not download Electron (Electron 45 has no install script). `setup` downloads the Electron runtime seek2mp4 renders with (about 160 MB, once), then checks Node.js, ffmpeg (and whether it has `h264_nvenc` and `libx264`) and that the GPU is usable. Run it while online: later renders reuse the runtime. If you skip it, the first render downloads the runtime instead. Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` first; if github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
 
 ### 3. Write a page
 
-Save this as `page.html`:
+Save this as `page.html` in the same folder:
 
 ```html
 <!doctype html>
@@ -63,10 +72,10 @@ Save this as `page.html`:
 1080x1920, 60 fps, 3 s, 8x motion blur:
 
 ```powershell
-npx seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+node dist/cli.js render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
-To skip the `npx` lookup on every run, install the CLI globally with `npm install -g seek2mp4` and call `seek2mp4 setup` / `seek2mp4 render ...`.
+`examples/` has two larger pages to try (`dom-motion.html`, `canvas.html`). Elsewhere in this README, `seek2mp4 <command>` means `node dist/cli.js <command>` run from the seek2mp4 folder.
 
 ## Requirements
 
@@ -74,14 +83,16 @@ To skip the `npx` lookup on every run, install the CLI globally with `npm instal
 - **OS & GPU**: **Windows with a D3D11 hardware GPU** only. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
 - **ffmpeg**: Must be installed separately (never bundled), with `libx264` and/or `h264_nvenc`. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
 - **NVENC (optional)**: An NVIDIA GPU with `h264_nvenc` support enables hardware encoding; otherwise `encoder: 'auto'` falls back to `libx264`.
-- **Electron runtime**: downloaded on first use (about 160 MB), by `seek2mp4 setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
+- **Electron runtime**: downloaded on first use (about 160 MB), by `setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
 
 Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060. `seek2mp4 setup` reports what it finds on yours.
 
 ## Programmatic API
 
+Until seek2mp4 is on npm, install your local build into your project: run `npm pack` in the seek2mp4 folder (after `npm run build`), then in your project:
+
 ```powershell
-npm install seek2mp4
+npm install C:\path\to\seek2mp4\seek2mp4-0.1.0.tgz
 ```
 
 ```js
@@ -151,20 +162,13 @@ Output MP4s are partitioned into canonical fixed-length segments starting from f
 
 Reproducible benchmark scripts and measurements will be published in `bench/`.
 
-## Building from source
-
-Needs git (`winget install --id Git.Git -e` or <https://git-scm.com>); without git, download the repository as a ZIP from GitHub instead of cloning.
+## Running the tests
 
 ```powershell
-git clone https://github.com/TongDucThanhNam/seek2mp4.git
-cd seek2mp4
-npm install
-npm run build
-node dist/cli.js setup
-node dist/cli.js render examples/dom-motion.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+npm test
 ```
 
-`npm install` does not download the Electron binary (Electron 45 has no install script); `node dist/cli.js setup` does.
+Needs a hardware GPU and ffmpeg with `libx264`; the NVENC test is skipped when ffmpeg has no `h264_nvenc`. Takes one to two minutes.
 
 ## License
 

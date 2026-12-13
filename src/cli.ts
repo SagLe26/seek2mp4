@@ -1,6 +1,16 @@
 #!/usr/bin/env node
+import path from 'node:path';
 import { render, type EncoderChoice } from './index.js';
 import { setup } from './setup.js';
+
+// How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
+// "node dist/cli.js" when run from a source checkout.
+function selfCommand(): string {
+  const script = process.argv[1] || '';
+  if (!script || script.split(/[\\/]/).includes('node_modules')) return 'seek2mp4';
+  const rel = path.relative(process.cwd(), script) || script;
+  return `node ${/\s/.test(rel) ? `"${rel}"` : rel}`;
+}
 
 function printUsage(): void {
   console.log(`Usage:
@@ -106,9 +116,10 @@ async function main(): Promise<void> {
     if (opts.cmd === 'setup') {
       console.log('seek2mp4 setup');
       const ok = await setup({ ffmpegPath: opts.ffmpegPath });
+      const self = selfCommand();
       console.log(ok
-        ? '\nReady. Next: seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3'
-        : '\nNot ready: fix the FAIL items above, then run "seek2mp4 setup" again.');
+        ? `\nReady. Next: ${self} render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3`
+        : `\nNot ready: fix the FAIL items above, then run "${self} setup" again.`);
       process.exit(ok ? 0 : 1);
     }
     const res = await render(opts);

@@ -96,7 +96,7 @@ export async function ensureElectronRuntime(
         `Could not download the Electron ${version} runtime that seek2mp4 needs (one-time, about 160 MB).`,
         '  Check the internet connection. Behind a proxy, set HTTPS_PROXY and ELECTRON_GET_USE_PROXY=1.',
         '  If github.com downloads are blocked, set ELECTRON_MIRROR to a reachable Electron mirror.',
-        '  Then retry, or run "seek2mp4 setup" to download it ahead of time.',
+        '  Then retry, or run the seek2mp4 "setup" command to download it ahead of time.',
         ...(cause ? [`  Cause: ${cause}`] : [])
       ].join('\n')
     );
