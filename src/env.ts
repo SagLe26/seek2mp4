@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -35,7 +35,52 @@ export function electronDir(): string {
   return path.resolve(here, '..', 'electron');
 }
 
+// Mirrors electron/install.js isInstalled(): electron 45 ships without a postinstall script,
+// so `npm install` leaves no binary and the first require('electron') downloads it.
+function electronRuntimeInstalled(pkgDir: string, version: string): boolean {
+  try {
+    const distVersion = fs.readFileSync(path.join(pkgDir, 'dist', 'version'), 'utf8').trim().replace(/^v/, '');
+    const exe = fs.readFileSync(path.join(pkgDir, 'path.txt'), 'utf8').trim();
+    return distVersion === version && !!exe && fs.existsSync(path.join(pkgDir, 'dist', exe));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Downloads the pinned Electron runtime into node_modules/electron/dist if it is missing
+ * (about 160 MB, once). Returns true when a download happened.
+ */
+export function ensureElectronRuntime(log: (line: string) => void = (l) => process.stderr.write(l + '\n')): boolean {
+  if (process.env.ELECTRON_OVERRIDE_DIST_PATH) return false;
+  const require = createRequire(import.meta.url);
+  const pkgJsonPath = require.resolve('electron/package.json');
+  const pkgDir = path.dirname(pkgJsonPath);
+  const { version } = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { version: string };
+  if (electronRuntimeInstalled(pkgDir, version)) return false;
+
+  log(`seek2mp4: downloading the Electron ${version} runtime (about 160 MB, first run only)...`);
+  const res = spawnSync(process.execPath, [path.join(pkgDir, 'install.js')], {
+    stdio: ['ignore', 'inherit', 'inherit'],
+    windowsHide: true
+  });
+  if (res.status !== 0 || !electronRuntimeInstalled(pkgDir, version)) {
+    throw new Error(
+      [
+        `Could not download the Electron ${version} runtime that seek2mp4 needs (one-time, about 160 MB).`,
+        '  Check the internet connection. Behind a proxy, set HTTPS_PROXY and ELECTRON_GET_USE_PROXY=1.',
+        '  If github.com downloads are blocked, set ELECTRON_MIRROR to a reachable Electron mirror.',
+        '  Then retry, or run "seek2mp4 setup" to download it ahead of time.',
+        ...(res.error ? [`  Cause: ${res.error.message}`] : [])
+      ].join('\n')
+    );
+  }
+  log('seek2mp4: Electron runtime ready.');
+  return true;
+}
+
 export function resolveElectronBinary(): string {
+  ensureElectronRuntime();
   const require = createRequire(import.meta.url);
   const bin = require('electron') as unknown;
   if (typeof bin !== 'string' || !bin || !fs.existsSync(bin)) {
@@ -76,8 +121,24 @@ export function resolveFfmpeg(explicitPath?: string): string {
   const fromPath = findInPath('ffmpeg');
   if (fromPath) return fromPath;
   throw new Error(
-    'ffmpeg not found on PATH. Install ffmpeg, pass ffmpegPath / --ffmpeg, or set the SEEK2MP4_FFMPEG environment variable.'
+    [
+      'ffmpeg not found on PATH.',
+      '  Install it:   winget install --id Gyan.FFmpeg -e',
+      '                then open a new terminal so PATH picks it up.',
+      '  No winget?    download ffmpeg-release-essentials.zip from https://www.gyan.dev/ffmpeg/builds/,',
+      '                extract it, and pass --ffmpeg <folder>\\bin\\ffmpeg.exe.',
+      '  You can also set the SEEK2MP4_FFMPEG environment variable (ffmpegPath in the API).'
+    ].join('\n')
   );
+}
+
+export function assertSupportedPlatform(): void {
+  if (process.platform !== 'win32') {
+    throw new Error(
+      `seek2mp4 only runs on Windows with a D3D11 hardware GPU (detected platform "${process.platform}"). `
+      + 'It captures frames through Direct3D 11 shared textures, which other platforms do not provide.'
+    );
+  }
 }
 
 export function killProcessTree(pid: number): void {

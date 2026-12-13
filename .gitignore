@@ -2,3 +2,4 @@ node_modules/
 dist/
 .tmp/
 *.mp4
+.agent-dispatch/

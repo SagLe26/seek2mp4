@@ -4,9 +4,30 @@
   "description": "Deterministic HTML-to-MP4 renderer using Electron offscreen shared-texture capture and WebGL2 subframe accumulation.",
   "type": "module",
   "license": "Apache-2.0",
-  "engines": {
-    "node": ">=20"
+  "keywords": [
+    "html-to-video",
+    "mp4",
+    "electron",
+    "ffmpeg",
+    "motion-blur",
+    "deterministic",
+    "renderer",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TongDucThanhNam/seek2mp4.git"
   },
+  "homepage": "https://github.com/TongDucThanhNam/seek2mp4#readme",
+  "bugs": {
+    "url": "https://github.com/TongDucThanhNam/seek2mp4/issues"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "os": [
+    "win32"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -16,7 +37,7 @@
     }
   },
   "bin": {
-    "seek2mp4": "./dist/cli.js"
+    "seek2mp4": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -26,8 +47,10 @@
     "NOTICE"
   ],
   "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "tsc",
-    "test": "npm run build && node --test \"test/*.test.mjs\""
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {
     "electron": "45.0.0"

@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 import { render, type EncoderChoice } from './index.js';
+import { setup } from './setup.js';
 
 function printUsage(): void {
   console.log(`Usage:
+  seek2mp4 setup [--ffmpeg <path>]
   seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> --fps <fps> --duration <sec> [options]
 
-Options:
+Commands:
+  setup                       Download the Electron runtime (about 160 MB, once) and check
+                              Node.js, ffmpeg and the GPU. Run it once after installing.
+  render                      Render an HTML page that defines window.seek(t) to MP4.
+
+Render options:
   -o, --output <path>         Output MP4 file path (required)
   --width <px>                Frame width, even integer (required)
   --height <px>               Frame height, even integer (required)
@@ -29,10 +36,19 @@ function parseArgs(argv: string[]) {
     process.exit(0);
   }
   const cmd = argv[0];
-  if (cmd !== 'render') {
-    console.error(`Unknown command "${cmd}". Expected "render".`);
+  if (cmd !== 'render' && cmd !== 'setup') {
+    console.error(`Unknown command "${cmd}". Expected "render" or "setup".`);
     printUsage();
     process.exit(1);
+  }
+
+  if (cmd === 'setup') {
+    let ffmpegPath: string | undefined;
+    for (let i = 1; i < argv.length; i++) {
+      if (argv[i] === '--ffmpeg' && i + 1 < argv.length) ffmpegPath = argv[++i];
+      else throw new Error(`"setup" only accepts --ffmpeg <path> (got "${argv[i]}").`);
+    }
+    return { cmd, ffmpegPath } as const;
   }
 
   let entry = '';
@@ -81,12 +97,20 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { entry, output, width, height, fps, duration, subframes, shutter, workers, segmentSeconds, encoder, qp, crf, ffmpegPath };
+  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, workers, segmentSeconds, encoder, qp, crf, ffmpegPath };
 }
 
 async function main(): Promise<void> {
   try {
     const opts = parseArgs(process.argv.slice(2));
+    if (opts.cmd === 'setup') {
+      console.log('seek2mp4 setup');
+      const ok = await setup({ ffmpegPath: opts.ffmpegPath });
+      console.log(ok
+        ? '\nReady. Next: seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3'
+        : '\nNot ready: fix the FAIL items above, then run "seek2mp4 setup" again.');
+      process.exit(ok ? 0 : 1);
+    }
     const res = await render(opts);
     const kb = (res.outputBytes / 1024).toFixed(1);
     console.log(

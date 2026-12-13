@@ -6,26 +6,83 @@ Expose `window.seek(t)` as a pure function of time `t` (in seconds) on any HTML 
 
 Each worker runs an offscreen Electron window that captures D3D11 shared textures directly into a WebGL2 accumulator for subframe motion blur, seeded dithering, and BT.709 TV-range YUV420p packing, then pipes raw frames to `ffmpeg` and concatenates canonical segments into the final MP4.
 
-## Requirements
+## Quick start (Windows)
 
-- **Node.js** `>= 20`
-- **OS & GPU**: Verified on **Windows with a D3D11 hardware GPU**. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
-- **ffmpeg**: Must be installed separately (never bundled). Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
-- **NVENC (optional)**: An NVIDIA GPU with `h264_nvenc` support enables hardware encoding; otherwise `encoder: 'auto'` falls back to `libx264`.
-- **Electron pin**: `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
+You need Windows 10 or 11 with a hardware GPU, Node.js `>= 22.12` and ffmpeg. Every command in this README is a single line, so it pastes into PowerShell, cmd.exe or Git Bash alike.
 
-## Quick start
+### 1. Install Node.js and ffmpeg
 
-```bash
-npm install
-npm run build
+With winget:
 
-# Render the included DOM motion example (1080x1920, 60 fps, 3 s, 8x motion blur)
-node dist/cli.js render examples/dom-motion.html -o out.mp4 \
-  --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+```powershell
+winget install --id OpenJS.NodeJS.LTS -e
+winget install --id Gyan.FFmpeg -e
 ```
 
-Programmatic API:
+Without winget (Windows Server, LTSC, or a fresh install where App Installer has not updated yet):
+
+- **Node.js**: download the LTS Windows Installer (`.msi`) from <https://nodejs.org> and run it.
+- **ffmpeg**: download `ffmpeg-release-essentials.zip` from <https://www.gyan.dev/ffmpeg/builds/> and extract it, for example to `C:\ffmpeg`. Then tell seek2mp4 where `ffmpeg.exe` is, either by adding `C:\ffmpeg\bin` to `PATH` or with:
+
+  ```powershell
+  setx SEEK2MP4_FFMPEG "C:\ffmpeg\bin\ffmpeg.exe"
+  ```
+
+Open a **new** terminal afterwards so it sees the updated `PATH` and variables, and check with `node -v` (must print `v22.12` or newer).
+
+> **PowerShell says "running scripts is disabled on this system"?** The default execution policy blocks `npm.ps1` and `npx.ps1`. Either type `npm.cmd` / `npx.cmd` instead of `npm` / `npx`, or allow local scripts for your account once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. cmd.exe is not affected.
+
+### 2. Download the runtime and check the machine
+
+```powershell
+npx seek2mp4 setup
+```
+
+This downloads the Electron runtime seek2mp4 renders with (about 160 MB, once), then checks Node.js, ffmpeg (and whether it has `h264_nvenc` and `libx264`) and that the GPU is usable. Run it while online: later renders reuse the runtime. If you skip it, the first render downloads the runtime instead. Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` first; if github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
+
+### 3. Write a page
+
+Save this as `page.html`:
+
+```html
+<!doctype html>
+<html>
+<body style="margin:0;background:#111">
+  <div id="box" style="position:absolute;top:860px;width:200px;height:200px;background:#4af"></div>
+  <script>
+    window.seek = (t) => {
+      document.getElementById('box').style.left = (t / 3) * 880 + 'px';
+    };
+  </script>
+</body>
+</html>
+```
+
+### 4. Render it
+
+1080x1920, 60 fps, 3 s, 8x motion blur:
+
+```powershell
+npx seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+```
+
+To skip the `npx` lookup on every run, install the CLI globally with `npm install -g seek2mp4` and call `seek2mp4 setup` / `seek2mp4 render ...`.
+
+## Requirements
+
+- **Node.js** `>= 22.12` (required by Electron 45)
+- **OS & GPU**: **Windows with a D3D11 hardware GPU** only. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
+- **ffmpeg**: Must be installed separately (never bundled), with `libx264` and/or `h264_nvenc`. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
+- **NVENC (optional)**: An NVIDIA GPU with `h264_nvenc` support enables hardware encoding; otherwise `encoder: 'auto'` falls back to `libx264`.
+- **Electron runtime**: downloaded on first use (about 160 MB), by `seek2mp4 setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
+
+Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060. `seek2mp4 setup` reports what it finds on yours.
+
+## Programmatic API
+
+```powershell
+npm install seek2mp4
+```
 
 ```js
 import { render } from 'seek2mp4';
@@ -48,10 +105,10 @@ console.log(result);
 
 ## Page contract
 
-1. Define a global `window.seek(t)` function where `t` is the timestamp in seconds (`0 <= t < duration`).
+1. Define a global `window.seek(t)` function where `t` is the timestamp in seconds (`0 <= t < duration`). It must exist by the page's `load` event, or once `window.ready` resolves; otherwise the render fails after a 3 s grace period.
 2. `window.seek(t)` must be a pure function of `t` (calling it with any timestamp must produce the same visual output regardless of call order, because segments render in parallel across workers).
 3. `window.seek(t)` may be synchronous or return a `Promise` (awaited before the frame marker is committed).
-4. Optional `window.ready`: if present and thenable, `seek2mp4` awaits it before rendering begins. `document.fonts.ready` is always awaited.
+4. Optional `window.ready`: if present and thenable, `seek2mp4` awaits it before rendering begins. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited.
 5. No specific DOM element IDs are required. `seek2mp4` sizes the offscreen viewport to `width x (height + 1)` at DPR 1 and constrains `html` to `width x height` with `overflow: hidden`.
 
 ## Options
@@ -93,6 +150,21 @@ Output MP4s are partitioned into canonical fixed-length segments starting from f
 ## Benchmarks
 
 Reproducible benchmark scripts and measurements will be published in `bench/`.
+
+## Building from source
+
+Needs git (`winget install --id Git.Git -e` or <https://git-scm.com>); without git, download the repository as a ZIP from GitHub instead of cloning.
+
+```powershell
+git clone https://github.com/TongDucThanhNam/seek2mp4.git
+cd seek2mp4
+npm install
+npm run build
+node dist/cli.js setup
+node dist/cli.js render examples/dom-motion.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+```
+
+`npm install` does not download the Electron binary (Electron 45 has no install script); `node dist/cli.js setup` does.
 
 ## License
 

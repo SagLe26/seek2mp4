@@ -17,6 +17,8 @@ let indexHtml;
 let asyncHtml;
 let motionHtml;
 let noSeekHtml;
+let readySeekHtml;
+let jitterHtml;
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -99,8 +101,30 @@ before(() => {
   };
 </script></body></html>`);
 
+  // Same motion as motion.html, but window.ready resolves after a random 0-1.5 s delay so that
+  // workers finish loading, and connect back to the pool, in a random order.
+  jitterHtml = path.join(tmpDir, 'motion-jitter.html');
+  fs.writeFileSync(jitterHtml, fs.readFileSync(motionHtml, 'utf8').replace(
+    '<script>',
+    '<script>\n  window.ready = new Promise((r) => setTimeout(r, Math.random() * 1500));'
+  ));
+
   noSeekHtml = path.join(tmpDir, 'no-seek.html');
   fs.writeFileSync(noSeekHtml, '<!doctype html><html><body>no seek here</body></html>');
+
+  // Defines window.seek only after window.ready resolves, later than the 3 s post-load grace period.
+  readySeekHtml = path.join(tmpDir, 'ready-seek.html');
+  fs.writeFileSync(readySeekHtml, `<!doctype html>
+<html><head><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;}</style></head>
+<body><script>
+  window.ready = new Promise((resolve) => setTimeout(() => {
+    window.seek = (t) => {
+      const i = Math.round(t * ${FPS});
+      document.body.style.background = 'rgb(' + (((i * 3) % 240) + 8) + ',' + (((i * 7) % 240) + 8) + ',' + (240 - ((i * 2) % 220)) + ')';
+    };
+    resolve();
+  }, 3500));
+</script></body></html>`);
 });
 
 after(() => {
@@ -204,6 +228,23 @@ describe('seek2mp4 render integration', () => {
     assert.equal(decodeRgbFrames(outX1, W, H).count, 90);
   });
 
+  it('stays stable and deterministic with more workers than 2 and many short segments', async () => {
+    // Regression: worker sockets used to bind to pool slots in connection order, so when workers
+    // connected out of spawn order a shutdown reached the wrong process
+    // ("Worker N exited unexpectedly with code 0"). jitterHtml shuffles the connection order.
+    const base = { entry: jitterHtml, width: W, height: H, fps: FPS, duration: 3, subframes: 1, segmentSeconds: 0.25 };
+    const ref = path.join(tmpDir, 'many-w1.mp4');
+    await render({ ...base, output: ref, workers: 1 });
+    const refHash = sha256File(ref);
+    for (let run = 0; run < 3; run++) {
+      const out = path.join(tmpDir, `many-w6-${run}.mp4`);
+      const res = await render({ ...base, output: out, workers: 6 });
+      assert.equal(res.workers, 6);
+      assert.equal(res.frames, 90);
+      assert.equal(sha256File(out), refHash, `workers=6 run ${run} must match workers=1`);
+    }
+  });
+
   it('produces intermediate motion-blur pixels with subframes=8 vs subframes=1', async () => {
     const out1 = path.join(tmpDir, 'blur-sub1.mp4');
     const out8 = path.join(tmpDir, 'blur-sub8.mp4');
@@ -262,9 +303,26 @@ describe('seek2mp4 render integration', () => {
       () => render({ entry: indexHtml, output: path.join(tmpDir, 'bad-ff.mp4'), width: W, height: H, fps: FPS, duration: 1, ffmpegPath: path.join(tmpDir, 'nonexistent-ffmpeg.exe') }),
       /ffmpeg binary not found/i
     );
+    const t0 = Date.now();
     await assert.rejects(
       () => render({ entry: noSeekHtml, output: path.join(tmpDir, 'no-seek.mp4'), width: W, height: H, fps: FPS, duration: 1, workers: 1 }),
-      /window\.seek/i
+      /window\.seek\(t\) is not defined/i
     );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 15000, `missing window.seek should fail fast, took ${elapsed} ms`);
+  });
+
+  it('waits for window.ready when window.seek is defined asynchronously', async () => {
+    const out = path.join(tmpDir, 'ready-seek.mp4');
+    const res = await render({ entry: readySeekHtml, output: out, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    assert.equal(res.frames, 30);
+    const decoded = decodeRgbFrames(out, W, H);
+    assert.equal(decoded.count, 30);
+    for (const i of [0, 29]) {
+      const [r, g, b] = sampleCenterRgb(decoded.buf, i, W, H);
+      assert.ok(Math.abs(r - (((i * 3) % 240) + 8)) <= 4, `ready frame ${i} R=${r}`);
+      assert.ok(Math.abs(g - (((i * 7) % 240) + 8)) <= 4, `ready frame ${i} G=${g}`);
+      assert.ok(Math.abs(b - (240 - ((i * 2) % 220))) <= 4, `ready frame ${i} B=${b}`);
+    }
   });
 });

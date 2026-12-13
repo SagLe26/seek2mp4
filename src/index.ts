@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  assertSupportedPlatform,
   DITHER_SEED,
   GPU_RASTER_ARGS,
   resolveElectronBinary,
@@ -205,6 +206,7 @@ function concatSegments(ffmpegBin: string, segmentPaths: string[], outputPath: s
 
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
+  assertSupportedPlatform();
   validateOptions(options);
 
   const url = resolveEntryUrl(options.entry);

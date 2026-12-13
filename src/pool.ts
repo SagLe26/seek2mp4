@@ -50,6 +50,8 @@ interface WorkerSlot {
   exited: boolean;
   stderr: string;
   ffmpegPids: Set<number>;
+  // Segments dispatched to this worker that have not reported seg-done yet.
+  pendingSegs: Set<number>;
 }
 
 export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]> {
@@ -121,6 +123,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
       return;
     }
     slot.busy = true;
+    slot.pendingSegs.add(job.index);
     slot.sock.write(
       JSON.stringify({
         type: 'segment',
@@ -132,7 +135,10 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
     );
   };
 
-  const pendingAuthSockets: net.Socket[] = [];
+  // Sockets are bound to the slot whose process opened them (by workerId), never by arrival
+  // order: workers connect in a nondeterministic order, and a crossed binding sends one
+  // process's commands (including shutdown) to another.
+  const pendingAuthSockets = new Map<number, net.Socket>();
   server.on('connection', (sock) => {
     sock.setNoDelay(true);
     sock.setEncoding('utf8');
@@ -145,15 +151,23 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
       sock.removeListener('data', onData);
       try {
         const msg = JSON.parse(line);
-        if (msg?.type === 'auth' && msg.token === ipcToken) {
-          const target = slots.find((s) => !s.sock && !s.exited);
-          if (target) {
+        const workerId = msg?.workerId;
+        if (
+          msg?.type === 'auth'
+          && msg.token === ipcToken
+          && Number.isInteger(workerId) && workerId >= 0 && workerId < workerCount
+          && !pendingAuthSockets.has(workerId)
+        ) {
+          const target = slots[workerId];
+          if (!target) {
+            pendingAuthSockets.set(workerId, sock);
+            return;
+          }
+          if (!target.sock && !target.exited) {
             target.sock = sock;
             dispatchNext(target);
-          } else {
-            pendingAuthSockets.push(sock);
+            return;
           }
-          return;
         }
       } catch {}
       sock.destroy();
@@ -184,6 +198,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
         userDataDir,
         ipcPort,
         ipcToken,
+        workerId: i,
         parentPid: process.pid,
         maxInFlight: 2
       })
@@ -198,15 +213,21 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
     const slot: WorkerSlot = {
       id: i,
       proc,
-      sock: pendingAuthSockets.shift() ?? null,
+      sock: null,
       ready: false,
       busy: false,
       shuttingDown: false,
       exited: false,
       stderr: '',
-      ffmpegPids: new Set()
+      ffmpegPids: new Set(),
+      pendingSegs: new Set()
     };
     slots.push(slot);
+    const earlySock = pendingAuthSockets.get(i);
+    if (earlySock) {
+      pendingAuthSockets.delete(i);
+      slot.sock = earlySock;
+    }
 
     let outBuf = '';
     proc.stdout?.on('data', (chunk: Buffer) => {
@@ -231,6 +252,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
           slot.busy = false;
           dispatchNext(slot);
         } else if (ev.type === 'seg-done' && typeof ev.segIndex === 'number') {
+          slot.pendingSegs.delete(ev.segIndex);
           results[ev.segIndex] = {
             segIndex: ev.segIndex,
             frames: ev.frames,
@@ -267,12 +289,17 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
       fail(new Error(`Worker ${i} failed to start: ${err.message}`));
     });
 
+    // 'close' fires after stdout is drained, so every seg-done this worker emitted is counted.
     proc.on('close', (code) => {
       slot.exited = true;
-      if (slot.shuttingDown && code === 0) return;
-      if (!aborted && completedSegs < segments.length) {
-        const detail = slot.stderr.trim() ? `\nWorker stderr\n${slot.stderr.trim()}` : '';
+      if (aborted || completedSegs >= segments.length) return;
+      const detail = slot.stderr.trim() ? `\nWorker stderr\n${slot.stderr.trim()}` : '';
+      if (!slot.shuttingDown || code !== 0) {
         fail(new Error(`Worker ${i} exited unexpectedly with code ${code ?? -1}${detail}`));
+      } else if (slot.pendingSegs.size > 0) {
+        fail(new Error(`Worker ${i} shut down before finishing segment(s) ${[...slot.pendingSegs].join(', ')}${detail}`));
+      } else if (slots.every((s) => s.exited)) {
+        fail(new Error(`All workers exited but only ${completedSegs} of ${segments.length} segments completed`));
       }
     });
   }

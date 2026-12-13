@@ -80,6 +80,8 @@ const waitActiveTexturesDrained = async (timeoutMs = 500) => {
 };
 
 const MAX_IN_FLIGHT_CAP = 4;
+// How long to keep polling for window.seek after the page load event and window.ready settle.
+const SEEK_GRACE_MS = 3000;
 
 const resolveEnvMaxInFlight = (fallback) => {
   const def = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(fallback) || 2));
@@ -311,18 +313,30 @@ app.whenReady().then(async () => {
     });
 
     const prepareSourcePage = async () => {
+      // Resolves after the page's load event, so classic, deferred and module scripts have run.
       await wc.loadURL(cfg.url);
 
-      // Wait up to 30s for window.seek(t) to be defined.
-      const deadline = Date.now() + 30000;
-      let hasSeek = false;
-      while (Date.now() < deadline) {
-        hasSeek = await wc.executeJavaScript('typeof window.seek === "function"');
-        if (hasSeek) break;
-        await sleep(50);
-      }
-      if (!hasSeek) {
-        throw new Error('Timed out waiting for window.seek(t) on ' + cfg.url + ' (page must define a global window.seek function)');
+      // Pages normally define window.seek by the load event. If not, await window.ready (the
+      // contract for async bootstraps), then allow a short grace period before failing fast.
+      const seekDefined = () => wc.executeJavaScript('typeof window.seek === "function"');
+      if (!(await seekDefined())) {
+        await wc.executeJavaScript(`(async () => {
+          if (window.ready && typeof window.ready.then === 'function') await window.ready;
+          return 1;
+        })()`);
+        const deadline = Date.now() + SEEK_GRACE_MS;
+        let hasSeek = await seekDefined();
+        while (!hasSeek && Date.now() < deadline) {
+          await sleep(50);
+          hasSeek = await seekDefined();
+        }
+        if (!hasSeek) {
+          throw new Error(
+            `window.seek(t) is not defined on ${cfg.url} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
+            + 'Define a global function, e.g. window.seek = (t) => { ... }. If the page sets it up asynchronously, '
+            + 'assign window.ready a Promise that resolves once window.seek exists.'
+          );
+        }
       }
 
       // Await optional window.ready if thenable, and always await document.fonts.ready.
@@ -450,7 +464,7 @@ app.whenReady().then(async () => {
     sock.on('end', markIpcEnd);
     sock.on('close', markIpcEnd);
     sock.on('error', markIpcEnd);
-    sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken }) + '\n');
+    sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: cfg.workerId }) + '\n');
 
     emit({
       type: 'ready',
