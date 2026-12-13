@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -47,11 +47,21 @@ function electronRuntimeInstalled(pkgDir: string, version: string): boolean {
   }
 }
 
+// Picks the error summary out of install.js stderr (e.g. "TypeError: fetch failed"),
+// skipping stack frames; falls back to the last non-empty line.
+function installErrorCause(stderr: string): string {
+  const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const errLine = lines.find((l) => !l.startsWith('at ') && /\b\w*Error\b/.test(l));
+  return (errLine || lines[lines.length - 1] || '').slice(0, 300);
+}
+
 /**
  * Downloads the pinned Electron runtime into node_modules/electron/dist if it is missing
- * (about 160 MB, once). Returns true when a download happened.
+ * (about 160 MB, once). Resolves true when a download happened.
  */
-export function ensureElectronRuntime(log: (line: string) => void = (l) => process.stderr.write(l + '\n')): boolean {
+export async function ensureElectronRuntime(
+  log: (line: string) => void = (l) => process.stderr.write(l + '\n')
+): Promise<boolean> {
   if (process.env.ELECTRON_OVERRIDE_DIST_PATH) return false;
   const require = createRequire(import.meta.url);
   const pkgJsonPath = require.resolve('electron/package.json');
@@ -60,18 +70,34 @@ export function ensureElectronRuntime(log: (line: string) => void = (l) => proce
   if (electronRuntimeInstalled(pkgDir, version)) return false;
 
   log(`seek2mp4: downloading the Electron ${version} runtime (about 160 MB, first run only)...`);
-  const res = spawnSync(process.execPath, [path.join(pkgDir, 'install.js')], {
-    stdio: ['ignore', 'inherit', 'inherit'],
-    windowsHide: true
+  // stderr is captured so a failed download ends in one readable error instead of install.js's
+  // stack trace. That also hides @electron/get's TTY progress bar, so print a heartbeat instead.
+  const started = Date.now();
+  const res = await new Promise<{ code: number | null; stderr: string; error?: Error }>((resolve) => {
+    const child = spawn(process.execPath, [path.join(pkgDir, 'install.js')], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true
+    });
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      if (stderr.length > 16384) stderr = stderr.slice(-16384);
+    });
+    const heartbeat = setInterval(() => {
+      log(`seek2mp4: still downloading Electron (${Math.round((Date.now() - started) / 1000)}s)...`);
+    }, 20000);
+    child.on('error', (error) => { clearInterval(heartbeat); resolve({ code: null, stderr, error }); });
+    child.on('close', (code) => { clearInterval(heartbeat); resolve({ code, stderr }); });
   });
-  if (res.status !== 0 || !electronRuntimeInstalled(pkgDir, version)) {
+  if (res.code !== 0 || !electronRuntimeInstalled(pkgDir, version)) {
+    const cause = res.error ? res.error.message : installErrorCause(res.stderr);
     throw new Error(
       [
         `Could not download the Electron ${version} runtime that seek2mp4 needs (one-time, about 160 MB).`,
         '  Check the internet connection. Behind a proxy, set HTTPS_PROXY and ELECTRON_GET_USE_PROXY=1.',
         '  If github.com downloads are blocked, set ELECTRON_MIRROR to a reachable Electron mirror.',
         '  Then retry, or run "seek2mp4 setup" to download it ahead of time.',
-        ...(res.error ? [`  Cause: ${res.error.message}`] : [])
+        ...(cause ? [`  Cause: ${cause}`] : [])
       ].join('\n')
     );
   }
@@ -79,8 +105,9 @@ export function ensureElectronRuntime(log: (line: string) => void = (l) => proce
   return true;
 }
 
+// Call ensureElectronRuntime() first: if the runtime is missing, require('electron') downloads
+// it synchronously with raw output.
 export function resolveElectronBinary(): string {
-  ensureElectronRuntime();
   const require = createRequire(import.meta.url);
   const bin = require('electron') as unknown;
   if (typeof bin !== 'string' || !bin || !fs.existsSync(bin)) {

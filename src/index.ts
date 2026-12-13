@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import {
   assertSupportedPlatform,
   DITHER_SEED,
+  ensureElectronRuntime,
   GPU_RASTER_ARGS,
   resolveElectronBinary,
   resolveFfmpeg,
@@ -211,6 +212,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
 
   const url = resolveEntryUrl(options.entry);
   const ffmpegBin = resolveFfmpeg(options.ffmpegPath);
+  await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
 
   const subframes = options.subframes ?? 1;
@@ -218,7 +220,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const segmentSeconds = options.segmentSeconds ?? 2;
   const qp = options.qp ?? 14;
   const crf = options.crf ?? 16;
-  const defaultWorkers = Math.max(1, Math.min(4, Math.floor(os.cpus().length / 2)));
+  // 3: measured throughput stops improving past 3 workers at 1080p (capture/accumulation-bound),
+  // and each extra worker costs an Electron process and an NVENC session.
+  const defaultWorkers = Math.max(1, Math.min(3, Math.floor(os.cpus().length / 2)));
   const requestedWorkers = options.workers ?? defaultWorkers;
 
   let encoder: ResolvedEncoder;

@@ -116,7 +116,7 @@ export async function setup(options: SetupOptions = {}): Promise<boolean> {
 
   let electronBin = '';
   try {
-    const downloaded = ensureElectronRuntime((l) => log('        ' + l.replace(/^seek2mp4: /, '')));
+    const downloaded = await ensureElectronRuntime((l) => log('        ' + l.replace(/^seek2mp4: /, '')));
     electronBin = resolveElectronBinary();
     log(`  ok    Electron runtime ${downloaded ? 'downloaded' : 'already installed'} (${electronBin})`);
   } catch (err) {
