@@ -115,7 +115,7 @@ console.log(result);
 //   gpuRenderer: 'ANGLE (NVIDIA, ...)', segmentStats: [ ... ] }
 ```
 
-`segmentStats` has one entry per segment: which worker rendered it and where the time went (`runMs` capture loop, `seekAvgMs` per `window.seek` call, `readMs` summed readback latency, `drainMs` ffmpeg finishing the file, `rewinds`). The CLI prints the same table with `--stats`.
+`segmentStats` has one entry per segment: which worker rendered it and where the time went (`runMs` capture loop, `seekAvgMs` per `window.seek` call, `readMs` summed readback latency, `overheadMs` per-segment setup and teardown, `drainMs` ffmpeg finishing the file, `rewinds`). The CLI prints the same table with `--stats`.
 
 ## Page contract
 

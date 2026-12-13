@@ -122,6 +122,7 @@ function printStats(res: RenderResult): void {
     ['seek avg ms', (s) => s.seekAvgMs.toFixed(2)],
     ['accum ms', (s) => s.accumMs.toFixed(0)],
     ['read ms', (s) => s.readMs.toFixed(0)],
+    ['overhead ms', (s) => s.overheadMs.toFixed(0)],
     ['drain ms', (s) => s.drainMs.toFixed(0)],
     ['rewinds', (s) => String(s.rewinds)]
   ];
@@ -131,6 +132,14 @@ function printStats(res: RenderResult): void {
   console.log(`GPU: ${res.gpuRenderer}`);
   console.log(line(cols.map(([h]) => h)));
   for (const r of rows) console.log(line(r));
+  // Segments are rendered back to back, so a worker's busy time is the sum of its segments.
+  // Whatever the busiest worker leaves of the wall time is startup, concat and waiting.
+  const busy = new Map<number, number>();
+  for (const s of res.segmentStats) busy.set(s.worker, (busy.get(s.worker) ?? 0) + s.totalMs);
+  const busiest = Math.max(0, ...busy.values());
+  const secs = (ms: number) => `${(ms / 1000).toFixed(2)}s`;
+  console.log(`Busiest worker: ${secs(busiest)} of ${secs(res.wallMs)} wall `
+    + `(startup, concat and idle: ${secs(Math.max(0, res.wallMs - busiest))})`);
 }
 
 async function main(): Promise<void> {

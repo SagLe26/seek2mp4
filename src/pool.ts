@@ -27,6 +27,8 @@ export interface SegmentStats {
   rewinds: number;
   captureGaps: number;
   staleCaptures: number;
+  /** Paints whose embedded frame marker disagreed with the expected subframe (then re-checked). */
+  markerDisagreements: number;
   /** Capture loop time, from the first seek to the last subframe accumulated. */
   runMs: number;
   /** Mean time the page's window.seek(t) call took per subframe. */
@@ -38,6 +40,8 @@ export interface SegmentStats {
    * the CPU. Readbacks overlap with capture, so this is not part of runMs.
    */
   readMs: number;
+  /** Per-segment setup and teardown outside the capture loop (reset, warmup, finish). */
+  overheadMs: number;
   /** Time from the last frame to ffmpeg finishing the segment file. */
   drainMs: number;
   totalMs: number;
@@ -281,10 +285,12 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentStats[]> 
             rewinds: num(ev.rewinds),
             captureGaps: num(ev.captureGaps),
             staleCaptures: num(ev.rejectedStale),
+            markerDisagreements: num(ev.markerDisagreements),
             runMs: num(ev.runMs),
             seekAvgMs: num(ev.seekAvgMs),
             accumMs: num(ev.accumMs),
             readMs: num(ev.readMs),
+            overheadMs: Math.max(0, num(ev.preDrainTotalMs) - num(ev.runMs)),
             drainMs: num(ev.drainMs),
             totalMs: num(ev.totalMs),
             gpuRenderer: String(ev.gpuRenderer || '')
