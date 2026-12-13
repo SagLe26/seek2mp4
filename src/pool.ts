@@ -16,13 +16,32 @@ export interface SegmentJob {
   ffmpegArgs: string[];
 }
 
-export interface SegmentResult {
+/** Per-segment timings and counters reported by the worker that rendered the segment. */
+export interface SegmentStats {
   segIndex: number;
+  /** Index of the worker process that rendered this segment. */
+  worker: number;
   frames: number;
   subframes: number;
+  /** Capture rewinds (a subframe re-requested after a stale or out-of-order paint). */
   rewinds: number;
-  gpuRenderer: string;
+  captureGaps: number;
+  staleCaptures: number;
+  /** Capture loop time, from the first seek to the last subframe accumulated. */
+  runMs: number;
+  /** Mean time the page's window.seek(t) call took per subframe. */
+  seekAvgMs: number;
+  /** CPU time spent issuing the accumulation draws (not GPU execution time). */
+  accumMs: number;
+  /**
+   * Readback latency summed over frames: from queuing a frame's YUV readback until it reached
+   * the CPU. Readbacks overlap with capture, so this is not part of runMs.
+   */
+  readMs: number;
+  /** Time from the last frame to ffmpeg finishing the segment file. */
+  drainMs: number;
   totalMs: number;
+  gpuRenderer: string;
 }
 
 export interface PoolOptions {
@@ -54,14 +73,14 @@ interface WorkerSlot {
   pendingSegs: Set<number>;
 }
 
-export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]> {
+export async function runWorkerPool(opts: PoolOptions): Promise<SegmentStats[]> {
   const { segments, workers, tmpDir, signal } = opts;
   if (segments.length === 0) return [];
   if (signal?.aborted) throw new Error('Render aborted');
 
   const totalFrames = segments.reduce((sum, s) => sum + s.frames, 0);
   const segFrameProgress = new Array<number>(segments.length).fill(0);
-  const results = new Array<SegmentResult>(segments.length);
+  const results = new Array<SegmentStats>(segments.length);
   let completedSegs = 0;
 
   // Longest-processing-time-first queue (most frames first, tie-break by segment index).
@@ -73,9 +92,9 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
   const slots: WorkerSlot[] = [];
   let aborted = false;
   let fatalError: Error | null = null;
-  let resolveAll!: (res: SegmentResult[]) => void;
+  let resolveAll!: (res: SegmentStats[]) => void;
   let rejectAll!: (err: Error) => void;
-  const donePromise = new Promise<SegmentResult[]>((res, rej) => {
+  const donePromise = new Promise<SegmentStats[]>((res, rej) => {
     resolveAll = res;
     rejectAll = rej;
   });
@@ -253,13 +272,22 @@ export async function runWorkerPool(opts: PoolOptions): Promise<SegmentResult[]>
           dispatchNext(slot);
         } else if (ev.type === 'seg-done' && typeof ev.segIndex === 'number') {
           slot.pendingSegs.delete(ev.segIndex);
+          const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
           results[ev.segIndex] = {
             segIndex: ev.segIndex,
-            frames: ev.frames,
-            subframes: ev.subframes,
-            rewinds: ev.rewinds || 0,
-            gpuRenderer: ev.gpuRenderer || '',
-            totalMs: ev.totalMs || 0
+            worker: i,
+            frames: num(ev.frames),
+            subframes: num(ev.subframes),
+            rewinds: num(ev.rewinds),
+            captureGaps: num(ev.captureGaps),
+            staleCaptures: num(ev.rejectedStale),
+            runMs: num(ev.runMs),
+            seekAvgMs: num(ev.seekAvgMs),
+            accumMs: num(ev.accumMs),
+            readMs: num(ev.readMs),
+            drainMs: num(ev.drainMs),
+            totalMs: num(ev.totalMs),
+            gpuRenderer: String(ev.gpuRenderer || '')
           };
           segFrameProgress[ev.segIndex] = ev.frames;
           emitProgress();

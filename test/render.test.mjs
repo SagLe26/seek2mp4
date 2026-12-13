@@ -241,6 +241,10 @@ describe('seek2mp4 render integration', () => {
       const res = await render({ ...base, output: out, workers: 6 });
       assert.equal(res.workers, 6);
       assert.equal(res.frames, 90);
+      assert.equal(res.segmentStats.length, res.segments);
+      assert.equal(res.segmentStats.reduce((n, s) => n + s.frames, 0), res.frames);
+      assert.ok(res.segmentStats.every((s) => s.worker >= 0 && s.worker < 6 && s.runMs > 0));
+      assert.match(res.gpuRenderer, /\S/);
       assert.equal(sha256File(out), refHash, `workers=6 run ${run} must match workers=1`);
     }
   });

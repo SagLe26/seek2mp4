@@ -111,8 +111,11 @@ const result = await render({
 });
 
 console.log(result);
-// { frames: 180, wallMs: ..., outputBytes: ..., encoder: 'nvenc', segments: 2, workers: 2 }
+// { frames: 180, wallMs: ..., outputBytes: ..., encoder: 'nvenc', segments: 2, workers: 2,
+//   gpuRenderer: 'ANGLE (NVIDIA, ...)', segmentStats: [ ... ] }
 ```
+
+`segmentStats` has one entry per segment: which worker rendered it and where the time went (`runMs` capture loop, `seekAvgMs` per `window.seek` call, `readMs` summed readback latency, `drainMs` ffmpeg finishing the file, `rewinds`). The CLI prints the same table with `--stats`.
 
 ## Page contract
 
@@ -140,6 +143,7 @@ console.log(result);
 | `qp` | `--qp` | `14` | `h264_nvenc` constant QP |
 | `crf` | `--crf` | `16` | `libx264` CRF (encoded with fixed `-threads 2`) |
 | `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` executable |
+| — | `--stats` | off | Print per-segment timings after rendering |
 | `onProgress` | — | — | Callback `(completedFrames, totalFrames) => void` |
 | `signal` | — | — | `AbortSignal` to cancel a render |
 

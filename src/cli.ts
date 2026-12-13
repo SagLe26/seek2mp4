@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { render, type EncoderChoice } from './index.js';
+import { render, type EncoderChoice, type RenderResult, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -36,6 +36,7 @@ Render options:
   --qp <n>                    NVENC constqp value (default: 14)
   --crf <n>                   x264 CRF value (default: 16)
   --ffmpeg <path>             Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
+  --stats                     Print per-segment timings after rendering
   -h, --help                  Show this help
 `);
 }
@@ -75,6 +76,7 @@ function parseArgs(argv: string[]) {
   let qp: number | undefined;
   let crf: number | undefined;
   let ffmpegPath: string | undefined;
+  let stats = false;
 
   const take = (i: number, flag: string): string => {
     if (i + 1 >= argv.length) {
@@ -98,6 +100,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
+    else if (a === '--stats') { stats = true; }
     else if (a.startsWith('-')) {
       throw new Error(`Unknown option: ${a}`);
     } else if (!entry) {
@@ -107,7 +110,27 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, workers, segmentSeconds, encoder, qp, crf, ffmpegPath };
+  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, workers, segmentSeconds, encoder, qp, crf, ffmpegPath, stats };
+}
+
+function printStats(res: RenderResult): void {
+  const cols: Array<[string, (s: SegmentStats) => string]> = [
+    ['seg', (s) => String(s.segIndex)],
+    ['worker', (s) => String(s.worker)],
+    ['frames', (s) => String(s.frames)],
+    ['run ms', (s) => s.runMs.toFixed(0)],
+    ['seek avg ms', (s) => s.seekAvgMs.toFixed(2)],
+    ['accum ms', (s) => s.accumMs.toFixed(0)],
+    ['read ms', (s) => s.readMs.toFixed(0)],
+    ['drain ms', (s) => s.drainMs.toFixed(0)],
+    ['rewinds', (s) => String(s.rewinds)]
+  ];
+  const rows = res.segmentStats.map((s) => cols.map(([, f]) => f(s)));
+  const widths = cols.map(([h], c) => Math.max(h.length, ...rows.map((r) => r[c].length)));
+  const line = (cells: string[]) => cells.map((v, c) => v.padStart(widths[c])).join('  ');
+  console.log(`GPU: ${res.gpuRenderer}`);
+  console.log(line(cols.map(([h]) => h)));
+  for (const r of rows) console.log(line(r));
 }
 
 async function main(): Promise<void> {
@@ -129,6 +152,7 @@ async function main(): Promise<void> {
       + `${res.workers} worker${res.workers === 1 ? '' : 's'}, ${res.encoder}) -> ${opts.output} `
       + `(${kb} KB in ${(res.wallMs / 1000).toFixed(2)}s)`
     );
+    if (opts.stats) printStats(res);
   } catch (err) {
     console.error('Error:', err instanceof Error ? err.message : String(err));
     process.exit(1);

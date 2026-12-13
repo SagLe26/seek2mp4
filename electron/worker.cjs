@@ -83,6 +83,18 @@ const MAX_IN_FLIGHT_CAP = 4;
 // How long to keep polling for window.seek after the page load event and window.ready settle.
 const SEEK_GRACE_MS = 3000;
 
+// Cap on the source window's paint rate. Each subframe waits for the next paint tick, so a
+// low cap adds latency per subframe even when the GPU is idle. Electron 45 accepts values
+// above 240 for shared-texture offscreen windows. 960 vs 240 at 1080x1920@60 sub8: 23-24%
+// faster with 1-3 workers and 8% with 6 on an RTX 5060, 5% with 1 worker on a laptop
+// RTX 3060; output bytes are unchanged. 1920 measured no better than 960.
+// SEEK2MP4_PAINT_RATE overrides it for experiments.
+const DEFAULT_PAINT_RATE = 960;
+const resolvePaintRate = () => {
+  const n = Number(process.env.SEEK2MP4_PAINT_RATE);
+  return Number.isInteger(n) && n >= 1 && n <= 1920 ? n : DEFAULT_PAINT_RATE;
+};
+
 const resolveEnvMaxInFlight = (fallback) => {
   const def = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(fallback) || 2));
   const raw = process.env.SEEK2MP4_MAX_IN_FLIGHT;
@@ -213,7 +225,7 @@ app.whenReady().then(async () => {
     });
     src.setContentSize(W, H + 1);
     const wc = src.webContents;
-    wc.setFrameRate(240);
+    wc.setFrameRate(resolvePaintRate());
 
     let fatalReject = null;
     const fatalPromise = new Promise((_, reject) => { fatalReject = reject; });

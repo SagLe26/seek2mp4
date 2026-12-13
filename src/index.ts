@@ -12,7 +12,7 @@ import {
   resolveFfmpeg,
   shutterTimes
 } from './env.js';
-import { runWorkerPool, type SegmentJob } from './pool.js';
+import { runWorkerPool, type SegmentJob, type SegmentStats } from './pool.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'x264';
 export type ResolvedEncoder = 'nvenc' | 'x264';
@@ -43,6 +43,10 @@ export interface RenderResult {
   encoder: ResolvedEncoder;
   segments: number;
   workers: number;
+  /** WebGL renderer string of the GPU that captured the frames. */
+  gpuRenderer: string;
+  /** Per-segment timings and counters, in segment order. */
+  segmentStats: SegmentStats[];
 }
 
 function validateOptions(opts: RenderOptions): void {
@@ -264,8 +268,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     }
 
     const effectiveWorkers = Math.max(1, Math.min(requestedWorkers, segments.length));
+    let segmentStats: SegmentStats[];
     try {
-      await runWorkerPool({
+      segmentStats = await runWorkerPool({
         electronBin,
         url,
         width: options.width,
@@ -299,7 +304,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       outputBytes,
       encoder,
       segments: segments.length,
-      workers: effectiveWorkers
+      workers: effectiveWorkers,
+      gpuRenderer: segmentStats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
+      segmentStats
     };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -307,3 +314,4 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
 }
 
 export { DITHER_SEED, shutterTimes, resolveFfmpeg } from './env.js';
+export type { SegmentStats } from './pool.js';
