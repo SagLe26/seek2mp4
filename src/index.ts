@@ -264,20 +264,30 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     }
 
     const effectiveWorkers = Math.max(1, Math.min(requestedWorkers, segments.length));
-    await runWorkerPool({
-      electronBin,
-      url,
-      width: options.width,
-      height: options.height,
-      subframes,
-      ditherSeed: DITHER_SEED,
-      chromiumArgs: GPU_RASTER_ARGS,
-      workers: effectiveWorkers,
-      tmpDir,
-      segments,
-      onProgress: options.onProgress,
-      signal: options.signal
-    });
+    try {
+      await runWorkerPool({
+        electronBin,
+        url,
+        width: options.width,
+        height: options.height,
+        subframes,
+        ditherSeed: DITHER_SEED,
+        chromiumArgs: GPU_RASTER_ARGS,
+        workers: effectiveWorkers,
+        tmpDir,
+        segments,
+        onProgress: options.onProgress,
+        signal: options.signal
+      });
+    } catch (err) {
+      // A stall (no subframe captured for 30 s) is what an oversubscribed GPU looks like:
+      // 12 workers on a 12-thread machine stalled or ran several times slower than 8.
+      if (err instanceof Error && /stream stalled/.test(err.message) && effectiveWorkers > 1) {
+        err.message += `\nThe GPU may be overloaded by ${effectiveWorkers} parallel workers. `
+          + `Retry with fewer, e.g. --workers ${Math.max(1, Math.floor(effectiveWorkers / 2))} (workers in the API).`;
+      }
+      throw err;
+    }
 
     const outPath = path.resolve(options.output);
     concatSegments(ffmpegBin, segments.map((s) => s.outputPath), outPath, tmpDir);

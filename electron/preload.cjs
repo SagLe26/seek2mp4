@@ -134,6 +134,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let ackedIdx = 0;
   const ctrl = createRunAheadController({ maxInFlight, initialEpoch: segCfg.initialEpoch });
   let busy = false;
+  // The async window.seek call currently pending, for the stall message.
+  let pendingSeek = { idx: -1, startedAt: 0 };
   let pokeCount = 0;
   let finished = false;
   let seekTotalMs = 0;
@@ -176,6 +178,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     if (res && typeof res.then === 'function') {
       const myEpoch = ctrl.epoch;
       busy = true;
+      pendingSeek = { idx, startedAt: a };
       res.then(() => {
         seekTotalMs += performance.now() - a;
         busy = false;
@@ -261,7 +264,12 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     if (now - lastAck > 30000) {
       finished = true;
       cleanup();
-      reject(new Error('seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
+      // A pending window.seek Promise means the page is stuck, not the capture pipeline.
+      reject(new Error(busy
+        ? `window.seek(${Number(times[pendingSeek.idx].toFixed(6))}) returned a Promise that has not resolved after `
+          + `${Math.round((now - pendingSeek.startedAt) / 1000)} s (subframe ${pendingSeek.idx + 1}/${times.length}). `
+          + 'An async window.seek must resolve for every t.'
+        : 'seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
       return;
     }
     if (ctrl.canPump({ busy, canPaint: nextIdx < times.length })) {

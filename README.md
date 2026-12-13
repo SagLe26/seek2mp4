@@ -160,9 +160,11 @@ Output MP4s are partitioned into canonical fixed-length segments starting from f
 
 ## Benchmarks
 
-Measured on one machine: Windows 11, NVIDIA GeForce RTX 5060 (driver 617.42), 12-thread 12th-gen Intel Core i5, Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build). Page `examples/dom-motion.html`, `h264_nvenc`, Electron runtime already downloaded, best of 2 runs. Wall times include Electron startup (about 1 s). Results on other GPUs and pages will differ.
+Measured on one machine: Windows 11, NVIDIA GeForce RTX 5060 (driver 617.42), Intel Core i5-12400F (12 threads), 32 GB RAM, Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build). Page `examples/dom-motion.html`, `h264_nvenc` at QP 14, Electron runtime already downloaded. Wall times include browser or Electron startup. Results on other GPUs and pages will differ.
 
-6 s of video per row (3 segments, so 3 workers unless noted):
+### Default settings
+
+6 s of video per row, best of 2 (3 segments, so 3 workers unless noted):
 
 | Output | Subframes | Workers | Wall time | Frames/s | Speed (1x = realtime) |
 | --- | --- | --- | --- | --- | --- |
@@ -172,24 +174,32 @@ Measured on one machine: Windows 11, NVIDIA GeForce RTX 5060 (driver 617.42), 12
 | 1920x1080 @ 30 fps | 1 | 3 | 1.92 s | 94 | 3.12x |
 | 1920x1080 @ 30 fps | 8 | 3 | 5.20 s | 35 | 1.15x |
 
-- With 8 subframes at 1080x1920 the renderer captures about 320 subframes per second.
-- `libx264` instead of `h264_nvenc` took 9.60 s instead of 9.04 s for the 1080x1920 @ 60 fps, 8-subframe row (about 6% slower), so machines without NVENC lose little.
-- More workers help until the GPU saturates. For 24 s of 1080x1920 @ 60 fps with 8 subframes (12 segments), 4 workers took 25.1 s and 3 workers 32.3 s.
+`libx264` instead of `h264_nvenc` took 9.60 s instead of 9.04 s for the 1080x1920 @ 60 fps, 8-subframe row (about 6% slower), so machines without NVENC lose little.
+
+### Tuning workers for long renders
+
+The default (`min(4, cores/2)` workers, 2 s segments) is conservative. On a strong GPU, more workers and shorter segments go faster until the GPU saturates. 24 s of 1080x1920 @ 60 fps with 8 subframes and `--segment-seconds 1`:
+
+| `--workers` | 4 | 6 | 8 | 10 | 12 |
+| --- | --- | --- | --- | --- | --- |
+| Wall time | 27.0 s | 20.3 s | **18.0 s** | 19.8 s | failed (stalled) |
+
+With the defaults the same render took 25.1 s. `--workers 8 --segment-seconds 1` took 18.0 s: 1.33x realtime with 8x motion blur, about 640 subframes captured per second. Past the GPU's limit, renders slow down or stall (12 workers on a laptop RTX 3060 took 72-129 s for the same video), so raise `--workers` step by step. Output bytes do not depend on `--workers`, but they do depend on `--segment-seconds`.
 
 ### Compared with Playwright screenshots + ffmpeg
 
-Same machine, same page, same encoder (`h264_nvenc`, QP 14), 1080x1920 @ 60 fps, 3 s (180 frames), no motion blur. The Playwright pipeline is the usual approach: for each frame, call `window.seek(t)` in headless Chromium, wait two animation frames, take `page.screenshot()` and pipe it into ffmpeg (`image2pipe`). Wall times include browser startup; each Playwright mode ran once.
+The usual alternative drives headless Chromium with Playwright: for each frame, call `window.seek(t)`, wait two animation frames, take `page.screenshot()` and pipe it into ffmpeg. For a fair comparison both pipelines were tuned to use the whole machine: Playwright ran 6 separate browser processes in parallel, each rendering a share of the frames into its own ffmpeg segment, and motion blur took 8 screenshots per frame averaged with ffmpeg `tmix`. seek2mp4 ran with `--workers 6 --segment-seconds 1`. Workload: 1080x1920 @ 60 fps, 6 s (360 frames).
 
-| Pipeline | Wall time | Relative |
+| Pipeline | No motion blur | 8 subframes |
 | --- | --- | --- |
-| seek2mp4 (2 workers) | 2.23 s | 1x |
-| Playwright, JPEG (quality 90) screenshots | 9.61 s | 4.3x slower |
-| Playwright, PNG screenshots, 3 pages in parallel | 28.80 s | 12.9x slower |
-| Playwright, PNG screenshots | 33.56 s | 15.0x slower |
+| seek2mp4 | 3.18 s | 6.18 s |
+| Playwright, 6 browsers, JPEG (quality 90) | 4.42 s (1.4x slower) | 27.87 s (4.5x slower) |
+| Playwright, 6 browsers, PNG | 13.89 s (4.4x slower) | not run |
 
-Both pipelines produced all 180 frames, and their outputs match at a PSNR of 47 dB; the remaining difference is color conversion. A frame takes about 185 ms in the PNG pipeline and 52 ms with JPEG, because Chromium encodes every screenshot as an image and ffmpeg decodes it again. seek2mp4 keeps frames on the GPU and only sends packed YUV to ffmpeg.
-
-Playwright has no subframe step, so 8-subframe motion blur would take 8 screenshots per frame. From the per-frame times above, that is at least 75 s (JPEG) or 266 s (PNG) for this clip, before averaging the frames. seek2mp4 renders it in 8.77 s.
+- Without motion blur, parallel Playwright with lossy JPEG screenshots comes close. Every Playwright frame is still encoded as an image by Chromium and decoded again by ffmpeg; seek2mp4 keeps frames on the GPU and sends only packed YUV to ffmpeg.
+- With motion blur the gap widens to 4.5x, because each output frame needs 8 screenshots.
+- All runs produced 360 frames. Without motion blur the outputs match at a PSNR of 47 dB (the remaining difference is color conversion). With 8 subframes the PSNR is 30.9 dB on average (minimum 25.7 dB), mostly on fast-moving edges: JPEG artifacts, and `tmix` averages in YUV while seek2mp4 accumulates subframes in RGBA before converting.
+- A simple sequential Playwright script (one page) was 4.3x (JPEG) to 15x (PNG) slower than seek2mp4 on 3 s of 1080x1920 @ 60 fps.
 
 ## Running the tests
 
