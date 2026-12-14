@@ -5,7 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator } = require('./native-acc.cjs');
-const { chooseAtlasGrid } = require('./atlas-grid.cjs');
+const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const emitRaw = (obj) => {
@@ -86,14 +86,52 @@ const FRAME_WAIT_TIMEOUT_MS = 30000;
 // offsets inside the grid, so gradients can come out 1 level apart from a normal render: atlas
 // output is repeatable and the same for any worker count, but not byte-identical to the normal path.
 const resolveAtlas = (W, H, sub, url) => {
-  if (cfg.blurMode === 'optical-flow') return null;
   const env = String(process.env.SEEK2MP4_ATLAS || '').trim();
-  if (sub < 2 || !(cfg.atlas || (env && env !== '0'))) return null;
-  if (!/^file:/i.test(url)) {
+  if (!(cfg.atlas || (env && env !== '0'))) return null;
+  if (url && !/^file:/i.test(url)) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
-  return chooseAtlasGrid(W, H, sub, Number(env) > 1 ? Number(env) : undefined);
+  const cap = Number(env) > 1 ? Number(env) : undefined;
+  if (sub >= 2 && cfg.blurMode !== 'optical-flow') {
+    return chooseAtlasGrid(W, H, sub, cap);
+  }
+  return chooseTemporalAtlasGrid(W, H, cap);
 };
+
+const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((resolve, reject) => {
+  const sock = net.connect(binPort, '127.0.0.1');
+  sock.setNoDelay(true);
+  let settled = false;
+  const done = (err) => {
+    if (settled) return;
+    settled = true;
+    try { sock.destroy(); } catch {}
+    if (err) reject(err);
+    else resolve();
+  };
+  sock.on('error', (err) => done(err));
+  sock.on('data', (chunk) => {
+    if (chunk && chunk.length > 0 && chunk[0] === 0x4b) done(null); // 'K' ACK
+  });
+  sock.on('close', () => { if (!settled) done(new Error('Binary AVCC upload socket closed before ACK')); });
+  sock.on('connect', () => {
+    const tokenBuf = Buffer.from(String(tokenHex || ''), 'ascii');
+    const hdr = Buffer.allocUnsafe(24);
+    hdr.writeUInt32LE(segIndex >>> 0, 0);
+    hdr.writeUInt32LE((avcc.sps ? avcc.sps.length : 0) >>> 0, 4);
+    hdr.writeUInt32LE((avcc.pps ? avcc.pps.length : 0) >>> 0, 8);
+    hdr.writeUInt32LE((avcc.sampleSizes ? avcc.sampleSizes.length : 0) >>> 0, 12);
+    hdr.writeUInt32LE((avcc.syncSamples ? avcc.syncSamples.length : 0) >>> 0, 16);
+    hdr.writeUInt32LE((avcc.mdat ? avcc.mdat.length : 0) >>> 0, 20);
+    sock.write(tokenBuf);
+    sock.write(hdr);
+    if (avcc.sps && avcc.sps.length) sock.write(avcc.sps);
+    if (avcc.pps && avcc.pps.length) sock.write(avcc.pps);
+    if (avcc.sampleSizes && avcc.sampleSizes.length) sock.write(avcc.sampleSizes);
+    if (avcc.syncSamples && avcc.syncSamples.length) sock.write(avcc.syncSamples);
+    if (avcc.mdat && avcc.mdat.length) sock.write(avcc.mdat);
+  });
+});
 
 const failAndExit = async (err, workerId) => {
   if (globalClosing) return;
@@ -371,9 +409,15 @@ async function runWorkerSlot(slotId) {
   // Atlas: load electron/atlas.html, then give every cell what prepareSourcePage gives the page:
   // window.ready, the seek adapter, loaded fonts, the size CSS and the marker pixels. The host's
   // window.__mk / __mk2 fan out to every cell, so the run loop marks all cells with one write.
-  const prepareAtlasPage = async () => {
+  let currentUrl = cfg.url || '';
+  let currentSeekMode = cfg.seekMode || 'auto';
+
+  const prepareAtlasPage = async (targetUrl, targetSeekMode) => {
+    if (!/^file:/i.test(targetUrl)) {
+      throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
+    }
     const hostUrl = pathToFileURL(path.join(__dirname, 'atlas.html')).href + '?' + new URLSearchParams({
-      cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: cfg.url
+      cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: targetUrl
     }).toString();
     await wc.loadURL(hostUrl);
     await wc.executeJavaScript(`(async () => {
@@ -384,7 +428,7 @@ async function runWorkerSlot(slotId) {
       }
       return 1;
     })()`);
-    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: cfg.seekMode || 'auto' });
+    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto' });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
       for (const f of window.__atlasCells) {
@@ -403,7 +447,7 @@ async function runWorkerSlot(slotId) {
       adapter = await tryInstallAdapter();
     }
     if (!adapter || !adapter.installed) {
-      throw new Error(`window.seek(t) is not defined on ${cfg.url} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
+      throw new Error(`window.seek(t) is not defined on ${targetUrl} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
     }
     await wc.executeJavaScript(`(async () => {
       for (const f of window.__atlasCells) {
@@ -434,9 +478,12 @@ async function runWorkerSlot(slotId) {
     })()`);
   };
 
-  const prepareSourcePage = async () => {
-    if (atlas) return prepareAtlasPage();
-    await wc.loadURL(cfg.url);
+  const prepareSourcePage = async (targetUrl = currentUrl, targetSeekMode = currentSeekMode) => {
+    if (!targetUrl) return;
+    currentUrl = targetUrl;
+    currentSeekMode = targetSeekMode || 'auto';
+    if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
+    await wc.loadURL(targetUrl);
     await wc.executeJavaScript(`(async () => {
       if (window.ready && typeof window.ready.then === 'function') {
         await window.ready;
@@ -446,7 +493,7 @@ async function runWorkerSlot(slotId) {
 
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
-      mode: cfg.seekMode || 'auto'
+      mode: currentSeekMode || 'auto'
     });
     const tryInstallAdapter = () => wc.executeJavaScript(
       'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
@@ -461,7 +508,7 @@ async function runWorkerSlot(slotId) {
     }
     if (!adapter || !adapter.installed) {
       throw new Error(
-        `window.seek(t) is not defined on ${cfg.url} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
+        `window.seek(t) is not defined on ${targetUrl} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
         + 'Define a global function, e.g. window.seek = (t) => { ... }, or include a <video>/Web Animations/Remotion/Hyperframes driver. '
         + 'If the page sets it up asynchronously, assign window.ready a Promise that resolves once ready.'
       );
@@ -502,6 +549,7 @@ async function runWorkerSlot(slotId) {
       encoder: cfg.encoder || 'nvenc',
       fps: Number(cfg.fps) || 60,
       qp: Number(cfg.qp) || 14,
+      preset: cfg.preset || 'balanced',
       atlasCols: atlas ? atlas.cols : 1,
       atlasRows: atlas ? atlas.rows : 1,
       blurMode,
@@ -749,11 +797,21 @@ async function runWorkerSlot(slotId) {
       ...meta,
       drainMs: d.drainMs,
       totalMs: meta.preDrainTotalMs + d.drainMs,
-      rawH264: Boolean(d.rawH264)
+      rawH264: Boolean(d.rawH264),
+      inMemoryAvcc: Boolean(d.inMemoryAvcc)
     });
   };
-  onNativeDrainDone = (d) => {
+  onNativeDrainDone = async (d) => {
     if (!d || typeof d.segEpoch !== 'number') return;
+    if (d.code === 0 && d.inMemoryAvcc && d.avccSegment && cfg.binPort) {
+      try {
+        await uploadAvccSegment(cfg.binPort, cfg.ipcToken, d.segIndex, d.avccSegment);
+      } catch (err) {
+        void failAndExit(err instanceof Error ? err : new Error(String(err)), slotId);
+        return;
+      }
+      d.avccSegment = null;
+    }
     emitDrainedSegment(d.segEpoch, d);
   };
   const onAccDrainDone = (ev, d) => {
@@ -773,6 +831,21 @@ async function runWorkerSlot(slotId) {
     let cmd;
     try { cmd = JSON.parse(rawLine); } catch { continue; }
     if (!cmd || cmd.type === 'shutdown') break;
+    if (cmd.type === 'navigate') {
+      const nextUrl = String(cmd.url || '');
+      const nextSeekMode = String(cmd.seekMode || 'auto');
+      if (nextUrl && (nextUrl !== currentUrl || nextSeekMode !== currentSeekMode)) {
+        try {
+          await src.webContents.executeJavaScript(atlas
+            ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
+            : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
+        } catch {}
+        await prepareSourcePage(nextUrl, nextSeekMode);
+        segSeq = 0;
+      }
+      emit({ type: 'navigated', gpuRenderer: loadInfo.gpuRenderer });
+      continue;
+    }
     if (cmd.type !== 'segment') continue;
 
     const segStarted = performance.now();
@@ -804,10 +877,18 @@ async function runWorkerSlot(slotId) {
     }
     segSeq++;
 
-    // Atlas: step i shows subframes i*cells .. i*cells+cells-1, cell k the k-th of them.
-    const runTimes = atlas
-      ? Array.from({ length: segTimes.length / atlas.cells }, (_, i) => segTimes.slice(i * atlas.cells, (i + 1) * atlas.cells))
-      : segTimes;
+    // Atlas: step i shows cells consecutive timestamps (subframes or temporal frames).
+    // For Temporal Frame Atlas, pad the final paint with the last valid timestamp when not divisible by cells.
+    let runTimes = segTimes;
+    if (atlas) {
+      const lastT = segTimes.length > 0 ? segTimes[segTimes.length - 1] : 0;
+      const paintCount = Math.ceil(segTimes.length / atlas.cells);
+      runTimes = Array.from({ length: paintCount }, (_, i) => {
+        const g = segTimes.slice(i * atlas.cells, (i + 1) * atlas.cells);
+        while (g.length < atlas.cells) g.push(lastT);
+        return g;
+      });
+    }
     if (segTimes.length > 0 && firstSegment) {
       const prevTurn = firstWarmupTurn;
       let endTurn = null;

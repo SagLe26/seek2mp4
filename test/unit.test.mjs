@@ -8,14 +8,14 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { getGpuCapabilities, render } from '../dist/index.js';
+import { annexBToAvccSegment, getGpuCapabilities, render, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
 const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
-const { chooseAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
+const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 
 function loadYuvBufferRing() {
   const html = fs.readFileSync(path.join(root, 'electron', 'acc.html'), 'utf8');
@@ -405,10 +405,59 @@ describe('GPU capabilities, NVOF validation, and multi-NVENC override', () => {
     }
   });
 
-  it('rejects invalid blurMode combinations early', async () => {
+  it('rejects invalid blurMode and preset combinations early', async () => {
     const base = { entry: 'page.html', output: 'out.mp4', width: 640, height: 480, fps: 30, duration: 1 };
     await assert.rejects(() => render({ ...base, blurMode: 'bogus' }), /Invalid blurMode/);
-    await assert.rejects(() => render({ ...base, blurMode: 'optical-flow', atlas: true }), /Cannot combine blurMode "optical-flow"/);
     await assert.rejects(() => render({ ...base, blurMode: 'optical-flow', subframes: 8 }), /Cannot combine blurMode "optical-flow"/);
+    await assert.rejects(() => render({ ...base, preset: 'bogus' }), /Invalid preset/);
+  });
+});
+
+describe('chooseTemporalAtlasGrid and native faststart MP4 muxer', () => {
+  it('chooses optimal temporal atlas grids for subframes=1 and --nvof', () => {
+    assert.deepEqual(chooseTemporalAtlasGrid(1080, 1920), { cols: 4, rows: 2, cells: 8, steps: 1, temporal: true });
+    assert.deepEqual(chooseTemporalAtlasGrid(1920, 1080), { cols: 2, rows: 4, cells: 8, steps: 1, temporal: true });
+    assert.deepEqual(chooseTemporalAtlasGrid(3840, 2160), { cols: 1, rows: 2, cells: 2, steps: 1, temporal: true });
+    assert.deepEqual(chooseTemporalAtlasGrid(1080, 1920, 4), { cols: 2, rows: 2, cells: 4, steps: 1, temporal: true });
+  });
+
+  it('writes a valid +faststart ISO-BMFF MP4 parseable by parseMp4VideoTrack', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-mux-unit-'));
+    try {
+      const sps = Buffer.from([0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9]);
+      const pps = Buffer.from([0x68, 0xee, 0x3c, 0x80]);
+      const idr = Buffer.from([0x65, 0x88, 0x84, 0x00, 0x11, 0x22]);
+      const pfr = Buffer.from([0x41, 0x9a, 0x22, 0x00, 0x33]);
+      const sc = Buffer.from([0, 0, 0, 1]);
+      const annexB = Buffer.concat([sc, sps, sc, pps, sc, idr, sc, pfr]);
+      const seg = annexBToAvccSegment(annexB);
+      assert.deepEqual(seg.sps, sps);
+      assert.deepEqual(seg.pps, pps);
+      assert.equal(seg.sampleSizes.length, 2);
+      assert.deepEqual(seg.syncSamples, [1]);
+
+      const outPath = path.join(dir, 'unit.mp4');
+      const bytes = writeFaststartMp4({ width: 1920, height: 1080, fps: 60, segments: [seg, seg], outputPath: outPath });
+      const mp4 = fs.readFileSync(outPath);
+      assert.equal(mp4.length, bytes);
+      // Verify top-level box order is ftyp -> moov -> mdat (+faststart)
+      const boxes = [];
+      let off = 0;
+      while (off + 8 <= mp4.length) {
+        const sz = mp4.readUInt32BE(off);
+        boxes.push(mp4.subarray(off + 4, off + 8).toString('ascii'));
+        off += sz;
+      }
+      assert.deepEqual(boxes, ['ftyp', 'moov', 'mdat']);
+      const parsed = parseMp4VideoTrack(mp4);
+      assert.equal(parsed.codedWidth, 1920);
+      assert.equal(parsed.codedHeight, 1080);
+      assert.equal(parsed.samples.length, 4);
+      assert.equal(parsed.samples[0].isKey, true);
+      assert.equal(parsed.samples[1].isKey, false);
+      assert.equal(parsed.samples[2].isKey, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { render, type BlurMode, type EncoderChoice, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
+import { render, type BlurMode, type EncoderChoice, type NvencPreset, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -35,10 +35,11 @@ Render options:
   --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
   --segment-seconds <sec>     Canonical segment length in seconds (default: 2)
   --seek <mode>               auto | custom | media | remotion | hyperframes (default: auto)
-  --atlas                     With --subframes 2+, paint up to 8 subframes at once in a grid of
-                              page copies (local files only; output differs slightly; slower
-                              on pages that decode video)
+  --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
+                              frames (Temporal Frame Atlas with --subframes 1 / --nvof) per paint
+                              (local files only; slower on <video> pages)
   --encoder <mode>            auto | nvenc | x264 (default: auto)
+  --preset <mode>             NVENC preset: fast | balanced | quality (default: balanced)
   --qp <n>                    NVENC constqp value (default: 14)
   --crf <n>                   x264 CRF value (default: 16)
   --ffmpeg <path>             Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
@@ -81,6 +82,7 @@ function parseArgs(argv: string[]) {
   let segmentSeconds: number | undefined;
   let seek: SeekMode | undefined;
   let encoder: EncoderChoice | undefined;
+  let preset: NvencPreset | undefined;
   let qp: number | undefined;
   let crf: number | undefined;
   let ffmpegPath: string | undefined;
@@ -109,6 +111,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--segment-seconds') { segmentSeconds = Number(take(i++, a)); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
+    else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
@@ -123,7 +126,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, qp, crf, ffmpegPath, stats, atlas };
+  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas };
 }
 
 function printStats(res: RenderResult): void {
@@ -151,8 +154,9 @@ function printStats(res: RenderResult): void {
   for (const s of res.segmentStats) busy.set(s.worker, (busy.get(s.worker) ?? 0) + s.totalMs);
   const busiest = Math.max(0, ...busy.values());
   const secs = (ms: number) => `${(ms / 1000).toFixed(2)}s`;
+  console.log(`Mux: ${res.muxMs} ms (${res.muxer})`);
   console.log(`Busiest worker: ${secs(busiest)} of ${secs(res.wallMs)} wall `
-    + `(startup, concat and idle: ${secs(Math.max(0, res.wallMs - busiest))})`);
+    + `(startup, mux and idle: ${secs(Math.max(0, res.wallMs - busiest))})`);
 }
 
 async function main(): Promise<void> {

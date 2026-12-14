@@ -109,7 +109,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
 }
 
-function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal }) {
+function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal }) {
   const addon = tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -117,6 +117,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, atla
     && String(process.env.SEEK2MP4_NVENC || '').toLowerCase() !== 'ffmpeg';
   const wantNvof = blurMode === 'optical-flow';
   const shutterNum = Number.isFinite(Number(shutter)) ? Number(shutter) : 0.5;
+  const presetMode = preset === 'fast' ? 1 : preset === 'quality' ? 2 : 0;
 
   let initRes;
   try {
@@ -124,7 +125,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, atla
       W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
       Number(fps) || 60, Number(qp) || 14,
       atlasCols, atlasRows,
-      wantNvof ? 1 : 0, shutterNum
+      wantNvof ? 1 : 0, shutterNum, presetMode
     );
   } catch (err) {
     if (wantNvof) throw err;
@@ -373,16 +374,27 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, atla
       const fRes = addon.finishNvencSegment(engineId);
       const st = addon.getStats(engineId);
       const flushMs = performance.now() - t0;
+      const avccSegment = (fRes && fRes.ok && fRes.inMemory)
+        ? {
+            sps: fRes.sps,
+            pps: fRes.pps,
+            mdat: fRes.mdat,
+            sampleSizes: fRes.sampleSizes,
+            syncSamples: fRes.syncSamples
+          }
+        : null;
       if (onDrainDone) {
-        onDrainDone({
+        await Promise.resolve(onDrainDone({
           segIndex,
           segEpoch: stampEpoch,
           code: fRes && fRes.ok ? 0 : 1,
           sig: null,
-          err: fRes && fRes.ok ? '' : 'native NVENC segment flush failed',
+          err: fRes && fRes.ok ? '' : (fRes && fRes.error ? fRes.error : 'native NVENC segment flush failed'),
           drainMs: flushMs,
-          rawH264: true
-        });
+          rawH264: true,
+          inMemoryAvcc: Boolean(avccSegment),
+          avccSegment
+        }));
       }
       return {
         code: fRes && fRes.ok ? 0 : 1,

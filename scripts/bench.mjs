@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGpuCapabilities, render } from '../dist/index.js';
+import { createRenderer, getGpuCapabilities, render } from '../dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
@@ -28,8 +28,10 @@ Options:
   --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
   --segment-seconds <sec>    Segment length in seconds (default: 2)
-  --atlas                    Paint up to 8 subframes at once (needs --subframes 2+)
+  --atlas                    Subframe Atlas (--subframes 2+) or Temporal Frame Atlas (sub=1 / --nvof)
   --encoder <mode>           auto | nvenc | x264 (default: auto)
+  --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
+  --warm <n>                 Benchmark n warm runs via createRenderer() persistent pool
   --ffmpeg <path>            Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
   -o, --output <path>        Keep rendered MP4 at this path (default: temp file deleted after)
   -h, --help                 Show this help
@@ -48,6 +50,8 @@ function parseArgs(argv) {
   let workers;
   let segmentSeconds = 2;
   let encoder = 'auto';
+  let preset = 'balanced';
+  let warm = 0;
   let ffmpegPath;
   let output = '';
   let atlas = false;
@@ -72,13 +76,15 @@ function parseArgs(argv) {
     else if (a === '--workers') workers = Number(take(i++, a));
     else if (a === '--segment-seconds') segmentSeconds = Number(take(i++, a));
     else if (a === '--encoder') encoder = take(i++, a);
+    else if (a === '--preset') preset = take(i++, a);
+    else if (a === '--warm') warm = Number(take(i++, a));
     else if (a === '--atlas') atlas = true;
     else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
     else if (a === '-o' || a === '--output') output = path.resolve(take(i++, a));
     else throw new Error(`Unknown option: ${a}`);
   }
 
-  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, ffmpegPath, output, atlas };
+  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, ffmpegPath, output, atlas };
 }
 
 function printStatsTable(res) {
@@ -125,22 +131,51 @@ async function main() {
   );
 
   try {
-    const res = await render({
-      entry: opts.entry,
-      output: outPath,
-      width: opts.width,
-      height: opts.height,
-      fps: opts.fps,
-      duration: opts.duration,
-      subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
-      shutter: opts.shutter,
-      blurMode: opts.blurMode,
-      workers: effectiveWorkers,
-      segmentSeconds: opts.segmentSeconds,
-      encoder: opts.encoder,
-      atlas: opts.atlas,
-      ffmpegPath: opts.ffmpegPath
-    });
+    let res;
+    if (opts.warm > 0) {
+      const tBoot = performance.now();
+      const renderer = await createRenderer({
+        entry: opts.entry,
+        width: opts.width,
+        height: opts.height,
+        fps: opts.fps,
+        subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
+        shutter: opts.shutter,
+        blurMode: opts.blurMode,
+        workers: effectiveWorkers,
+        encoder: opts.encoder,
+        preset: opts.preset,
+        atlas: opts.atlas,
+        ffmpegPath: opts.ffmpegPath
+      });
+      console.log(`Warm renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
+      try {
+        for (let r = 0; r < opts.warm; r++) {
+          res = await renderer.render({ output: outPath, duration: opts.duration, segmentSeconds: opts.segmentSeconds });
+          console.log(`  Warm run ${r + 1}/${opts.warm}: ${(res.wallMs / 1000).toFixed(2)}s (mux ${res.muxMs} ms [${res.muxer}])`);
+        }
+      } finally {
+        await renderer.close();
+      }
+    } else {
+      res = await render({
+        entry: opts.entry,
+        output: outPath,
+        width: opts.width,
+        height: opts.height,
+        fps: opts.fps,
+        duration: opts.duration,
+        subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
+        shutter: opts.shutter,
+        blurMode: opts.blurMode,
+        workers: effectiveWorkers,
+        segmentSeconds: opts.segmentSeconds,
+        encoder: opts.encoder,
+        preset: opts.preset,
+        atlas: opts.atlas,
+        ffmpegPath: opts.ffmpegPath
+      });
+    }
 
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
     const wallSec = res.wallMs / 1000;
@@ -152,7 +187,7 @@ async function main() {
 
     console.log('');
     console.log(`GPU:      ${res.gpuRenderer}`);
-    console.log(`Result:   ${res.frames} frames (${totalSub} subframes, ${res.segments} segments, ${res.workers} workers, ${res.encoder})`);
+    console.log(`Result:   ${res.frames} frames (${totalSub} subframes, ${res.segments} segments, ${res.workers} workers, ${res.encoder}, mux=${res.muxer} ${res.muxMs}ms)`);
     console.log(`Wall:     ${wallSec.toFixed(2)}s  |  ${effFps.toFixed(1)} fps  |  ${speedX.toFixed(2)}x realtime`);
     console.log(`Seek avg: ${weightedSeek.toFixed(2)} ms/subframe  |  Rewinds: ${totalRewinds}`);
     console.log(`Output:   ${(res.outputBytes / (1024 * 1024)).toFixed(2)} MB  |  SHA-256: ${sha256}`);

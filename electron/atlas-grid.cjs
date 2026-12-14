@@ -27,4 +27,24 @@ function chooseAtlasGrid(W, H, sub, maxCells = ATLAS_MAX_CELLS) {
   return null;
 }
 
-module.exports = { chooseAtlasGrid, ATLAS_MAX_CELLS, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS };
+// Temporal Frame Atlas: for subframes=1 or --nvof, packs up to maxCells consecutive output frames
+// into one Chromium paint (no divisibility constraint against subframes).
+function chooseTemporalAtlasGrid(W, H, maxCells = ATLAS_MAX_CELLS) {
+  const cellH = H + 1;
+  const cap = Math.max(1, Math.min(ATLAS_MAX_CELLS, Math.floor(Number(maxCells) || ATLAS_MAX_CELLS)));
+  for (let n = cap; n >= 2; n--) {
+    if (n * W * cellH > ATLAS_MAX_PIXELS) continue;
+    let best = null;
+    for (let cols = 1; cols <= n; cols++) {
+      if (n % cols !== 0) continue;
+      const rows = n / cols;
+      if (cols * W > ATLAS_MAX_DIM || rows * cellH > ATLAS_MAX_DIM) continue;
+      const span = Math.max(cols * W, rows * cellH);
+      if (!best || span < best.span) best = { cols, rows, span };
+    }
+    if (best) return { cols: best.cols, rows: best.rows, cells: n, steps: 1, temporal: true };
+  }
+  return null;
+}
+
+module.exports = { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_CELLS, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS };

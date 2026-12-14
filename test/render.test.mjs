@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { getGpuCapabilities, probeNvenc, render, resolveFfmpeg } from '../dist/index.js';
+import { createRenderer, getGpuCapabilities, probeNvenc, render, resolveFfmpeg } from '../dist/index.js';
 
 const W = 540;
 const H = 960;
@@ -558,5 +558,108 @@ describe('seek2mp4 render integration', () => {
       if (prev === undefined) delete process.env.SEEK2MP4_NVENC_ENGINES;
       else process.env.SEEK2MP4_NVENC_ENGINES = prev;
     }
+  });
+
+  it('muxes Direct NVENC output natively (+faststart, zero-ffmpeg) with bit-for-bit decoded parity vs ffmpeg', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
+    }
+    const outNative = path.join(tmpDir, 'mux-native.mp4');
+    const outFfmpeg = path.join(tmpDir, 'mux-ffmpeg.mp4');
+    const prevMux = process.env.SEEK2MP4_MUX;
+    try {
+      delete process.env.SEEK2MP4_MUX;
+      const rNat = await render({ entry: indexHtml, output: outNative, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+      assert.equal(rNat.muxer, 'native-mp4');
+      assert.equal(rNat.frames, 60);
+      // Top-level boxes must be ftyp -> moov -> mdat (+faststart)
+      const buf = fs.readFileSync(outNative);
+      const boxes = [];
+      for (let off = 0; off + 8 <= buf.length;) {
+        let sz = buf.readUInt32BE(off);
+        const type = buf.subarray(off + 4, off + 8).toString('ascii');
+        if (sz === 1) sz = Number(buf.readBigUInt64BE(off + 8));
+        boxes.push(type);
+        off += sz;
+      }
+      assert.deepEqual(boxes, ['ftyp', 'moov', 'mdat']);
+
+      process.env.SEEK2MP4_MUX = 'ffmpeg';
+      const rFf = await render({ entry: indexHtml, output: outFfmpeg, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+      assert.equal(rFf.muxer, 'ffmpeg');
+
+      const dNat = decodeRgbFrames(outNative, W, H);
+      const dFf = decodeRgbFrames(outFfmpeg, W, H);
+      assert.equal(dNat.count, 60);
+      assert.ok(dNat.buf.equals(dFf.buf), 'native-mp4 decoded pixels must match ffmpeg mux bit-for-bit');
+    } finally {
+      if (prevMux === undefined) delete process.env.SEEK2MP4_MUX;
+      else process.env.SEEK2MP4_MUX = prevMux;
+    }
+  });
+
+  it('keeps workers warm across multiple createRenderer() jobs (same + navigated URL) with byte-identical output', async () => {
+    const outCold1 = path.join(tmpDir, 'warm-cold1.mp4');
+    const outCold2 = path.join(tmpDir, 'warm-cold2.mp4');
+    const outWarm1 = path.join(tmpDir, 'warm-run1.mp4');
+    const outWarm2 = path.join(tmpDir, 'warm-run2.mp4');
+    const outWarmNav = path.join(tmpDir, 'warm-nav.mp4');
+
+    const rCold1 = await render({ entry: indexHtml, output: outCold1, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    await render({ entry: motionHtml, output: outCold2, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+
+    const renderer = await createRenderer({ entry: indexHtml, width: W, height: H, fps: FPS, workers: 1 });
+    try {
+      const r1 = await renderer.render({ output: outWarm1, duration: 1 });
+      const r2 = await renderer.render({ output: outWarm2, duration: 1 });
+      const rNav = await renderer.render({ entry: motionHtml, output: outWarmNav, duration: 1 });
+      assert.equal(r1.frames, rCold1.frames);
+      assert.equal(r2.frames, rCold1.frames);
+      assert.equal(rNav.frames, 30);
+      assert.equal(sha256File(outWarm1), sha256File(outCold1), 'warm run 1 must match cold render byte-for-byte');
+      assert.equal(sha256File(outWarm2), sha256File(outCold1), 'warm run 2 must match cold render byte-for-byte');
+      assert.equal(sha256File(outWarmNav), sha256File(outCold2), 'navigated warm job must match cold render byte-for-byte');
+    } finally {
+      await renderer.close();
+    }
+  });
+
+  it('supports Temporal Frame Atlas (--atlas with subframes=1 and --nvof) deterministically across workers', async (t) => {
+    const outSub1W1 = path.join(tmpDir, 'tatlas-sub1-w1.mp4');
+    const outSub1W2 = path.join(tmpDir, 'tatlas-sub1-w2.mp4');
+    const base1 = { entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, subframes: 1, atlas: true, segmentSeconds: 1 };
+    const r1 = await render({ ...base1, output: outSub1W1, workers: 1 });
+    const r2 = await render({ ...base1, output: outSub1W2, workers: 2 });
+    assert.equal(r1.frames, 60);
+    assert.equal(r2.frames, 60);
+    assert.equal(sha256File(outSub1W1), sha256File(outSub1W2), 'Temporal Frame Atlas sub=1 must be byte-identical across workers=1 vs 2');
+
+    const caps = getGpuCapabilities();
+    if (!caps.nvofAvailable) return;
+    const outOf1 = path.join(tmpDir, 'tatlas-nvof-w1.mp4');
+    const outOf2 = path.join(tmpDir, 'tatlas-nvof-w2.mp4');
+    const baseOf = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 2, blurMode: 'optical-flow', shutter: 0.9, atlas: true, segmentSeconds: 1 };
+    const ro1 = await render({ ...baseOf, output: outOf1, workers: 1 });
+    const ro2 = await render({ ...baseOf, output: outOf2, workers: 2 });
+    assert.equal(ro1.frames, 60);
+    assert.equal(ro2.frames, 60);
+    assert.equal(sha256File(outOf1), sha256File(outOf2), 'Temporal Frame Atlas --nvof must be byte-identical across workers=1 vs 2');
+  });
+
+  it('renders deterministically with NVENC preset "fast"', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
+    }
+    const out1 = path.join(tmpDir, 'preset-fast-w1.mp4');
+    const out2 = path.join(tmpDir, 'preset-fast-w2.mp4');
+    const base = { entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, encoder: 'nvenc', preset: 'fast' };
+    const r1 = await render({ ...base, output: out1, workers: 1 });
+    const r2 = await render({ ...base, output: out2, workers: 2 });
+    assert.equal(r1.frames, 60);
+    assert.equal(sha256File(out1), sha256File(out2), 'preset=fast must be byte-identical across workers=1 vs 2');
   });
 });

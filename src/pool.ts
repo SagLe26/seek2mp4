@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
 import { electronDir, killProcessTree } from './env.js';
+import type { AvccSegment } from './mp4-muxer.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 
@@ -48,9 +49,10 @@ export interface SegmentStats {
   totalMs: number;
   gpuRenderer: string;
   rawH264?: boolean;
+  inMemoryAvcc?: boolean;
 }
 
-export interface PoolOptions {
+export interface PersistentPoolOptions {
   electronBin: string;
   url: string;
   width: number;
@@ -58,19 +60,48 @@ export interface PoolOptions {
   fps: number;
   subframes: number;
   seekMode?: string;
-  /** Paint several subframes per Chromium paint (electron/atlas.html); see RenderOptions.atlas. */
   atlas?: boolean;
   blurMode?: 'subframe' | 'optical-flow';
   shutter?: number;
   encoder?: string;
+  preset?: 'fast' | 'balanced' | 'quality';
   qp?: number;
   ditherSeed: number;
   chromiumArgs: string[];
   workers: number;
   tmpDir: string;
+  waitReady?: boolean;
+}
+
+export interface PoolJobOptions {
+  url: string;
+  seekMode?: string;
   segments: SegmentJob[];
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
+  shutdownWhenIdle?: boolean;
+}
+
+export interface PoolJobResult {
+  stats: SegmentStats[];
+  avccSegments: Array<AvccSegment | undefined>;
+}
+
+export interface PersistentPool {
+  readonly workerCount: number;
+  readonly gpuRenderer: string;
+  runJob(job: PoolJobOptions): Promise<PoolJobResult>;
+  close(): Promise<void>;
+}
+
+export interface PoolOptions extends PersistentPoolOptions {
+  segments: SegmentJob[];
+  onProgress?: (completedFrames: number, totalFrames: number) => void;
+  signal?: AbortSignal;
+}
+
+export interface PoolResult extends PoolJobResult {
+  shutdown: Promise<void>;
 }
 
 interface WorkerSlot {
@@ -82,6 +113,7 @@ interface WorkerSlot {
   shuttingDown: boolean;
   exited: boolean;
   stderr: string;
+  gpuRenderer: string;
   ffmpegPids: Set<number>;
   pendingSegs: Set<number>;
 }
@@ -102,7 +134,6 @@ function buildContiguousQueues(segments: SegmentJob[], workerCount: number): Seg
     }
     const target = remainingFrames / remainingWorkers;
     let acc = 0;
-    // Always assign at least 1 segment per worker while reserving >= 1 segment for each remaining worker.
     while (idx < ordered.length && (ordered.length - idx) > (remainingWorkers - 1)) {
       const next = ordered[idx];
       if (queues[w].length > 0 && acc + next.frames > target && Math.abs(acc - target) <= Math.abs(acc + next.frames - target)) {
@@ -118,9 +149,6 @@ function buildContiguousQueues(segments: SegmentJob[], workerCount: number): Seg
   return queues;
 }
 
-// With >= 2 workers and subframes >= 3, a single Chromium GPU/Browser host saturates;
-// per-worker processes cut 8s sub=8 wall from ~4.8s to ~3.85s (w=4) and beat shared
-// down to sub=3 (~2.35s vs ~2.74s), while sub<=2 stays faster on the shared host.
 export function shouldUseSharedHost(opts: {
   workerCount: number;
   subframes: number;
@@ -137,26 +165,32 @@ export function shouldUseSharedHost(opts: {
   return opts.subframes < 3;
 }
 
-export interface PoolResult {
-  stats: SegmentStats[];
-  shutdown: Promise<void>;
+function readUint32ArrayLE(buf: Buffer): Uint32Array {
+  const count = Math.floor(buf.length / 4);
+  const out = new Uint32Array(count);
+  for (let i = 0; i < count; i++) out[i] = buf.readUInt32LE(i * 4);
+  return out;
 }
 
-export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
-  const { segments, workers, tmpDir, signal } = opts;
-  if (segments.length === 0) return { stats: [], shutdown: Promise.resolve() };
-  if (signal?.aborted) throw new Error('Render aborted');
+interface ActiveJobState {
+  segments: SegmentJob[];
+  totalFrames: number;
+  workerQueues: SegmentJob[][];
+  segFrameProgress: number[];
+  results: SegmentStats[];
+  avccSegments: Array<AvccSegment | undefined>;
+  completedSegs: number;
+  shutdownWhenIdle: boolean;
+  onProgress?: (completedFrames: number, totalFrames: number) => void;
+  resolve: (res: PoolJobResult) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+  cleanupAbort: () => void;
+}
 
-  const totalFrames = segments.reduce((sum, s) => sum + s.frames, 0);
-  const segFrameProgress = new Array<number>(segments.length).fill(0);
-  const results = new Array<SegmentStats>(segments.length);
-  let completedSegs = 0;
-
-  const workerCount = Math.max(1, Math.min(workers, segments.length));
-  // Partition segments into contiguous per-worker queues so sequential media decoders stay
-  // on contiguous GOPs without wasted keyframe seeks, stealing from the tail of the fullest
-  // remaining queue if a worker finishes early.
-  const workerQueues = buildContiguousQueues(segments, workerCount);
+export async function createPersistentPool(opts: PersistentPoolOptions): Promise<PersistentPool> {
+  const { tmpDir } = opts;
+  const workerCount = Math.max(1, opts.workers);
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
   const addonPath = path.resolve(electronDir(), '..', 'native', 'seek2mp4_gpu.node');
@@ -168,9 +202,6 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     multiProcessEnv: process.env.SEEK2MP4_MULTI_PROCESS
   });
 
-  // Each Electron process gets a fresh profile whose cache folders link to a locked cache set
-  // (see cache.ts). The set is released only once that process has exited, so two Chromium
-  // instances never use the same cache folders.
   const cacheRoot = resolveCacheRoot();
   const prepareProfile = (userDataDir: string, slotIds: number[]) => {
     fs.mkdirSync(userDataDir, { recursive: true });
@@ -191,21 +222,22 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     if (!lease) return;
     proc.once('close', () => lease.release());
     proc.on('error', () => {
-      if (proc.pid === undefined) lease.release();  // Never started.
+      if (proc.pid === undefined) lease.release();
     });
   };
 
   const slots: WorkerSlot[] = [];
   const procs = new Set<ChildProcess>();
-  let aborted = false;
-  let fatalError: Error | null = null;
-  let resolveAll!: (res: SegmentStats[]) => void;
-  let rejectAll!: (err: Error) => void;
-  const donePromise = new Promise<SegmentStats[]>((res, rej) => {
-    resolveAll = res;
-    rejectAll = rej;
-  });
+  let closed = false;
+  let poolFatal: Error | null = null;
+  let currentUrl = opts.url || '';
+  let currentSeekMode = opts.seekMode || 'auto';
+  let activeJob: ActiveJobState | null = null;
+  let navWaiters: Map<number, () => void> | null = null;
+  let readyWaiters: Array<() => void> = [];
+  let detectedGpuRenderer = '';
 
+  // 1. JSON control IPC server
   const server = net.createServer();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -217,8 +249,76 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
   const addr = server.address();
   const ipcPort = typeof addr === 'object' && addr ? addr.port : 0;
 
-  const cleanup = () => {
+  // 2. Zero-disk binary AVCC segment receiver over localhost loopback
+  const binServer = net.createServer((sock) => {
+    sock.setNoDelay(true);
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let parsedHdr: {
+      segIndex: number;
+      spsLen: number;
+      ppsLen: number;
+      sampleSizesLen: number;
+      syncSamplesLen: number;
+      mdatLen: number;
+      expectedTotal: number;
+    } | null = null;
+
+    sock.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+      received += chunk.length;
+      if (!parsedHdr && received >= 56) {
+        const hdrAll = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
+        const tokenStr = hdrAll.subarray(0, 32).toString('ascii');
+        if (tokenStr !== ipcToken) {
+          sock.destroy();
+          return;
+        }
+        const segIndex = hdrAll.readUInt32LE(32);
+        const spsLen = hdrAll.readUInt32LE(36);
+        const ppsLen = hdrAll.readUInt32LE(40);
+        const sampleSizesLen = hdrAll.readUInt32LE(44);
+        const syncSamplesLen = hdrAll.readUInt32LE(48);
+        const mdatLen = hdrAll.readUInt32LE(52);
+        parsedHdr = {
+          segIndex,
+          spsLen,
+          ppsLen,
+          sampleSizesLen,
+          syncSamplesLen,
+          mdatLen,
+          expectedTotal: 56 + spsLen + ppsLen + sampleSizesLen + syncSamplesLen + mdatLen
+        };
+      }
+      if (parsedHdr && received >= parsedHdr.expectedTotal) {
+        const full = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
+        let o = 56;
+        const sps = Buffer.from(full.subarray(o, o + parsedHdr.spsLen)); o += parsedHdr.spsLen;
+        const pps = Buffer.from(full.subarray(o, o + parsedHdr.ppsLen)); o += parsedHdr.ppsLen;
+        const sampleSizes = readUint32ArrayLE(full.subarray(o, o + parsedHdr.sampleSizesLen)); o += parsedHdr.sampleSizesLen;
+        const syncSamples = readUint32ArrayLE(full.subarray(o, o + parsedHdr.syncSamplesLen)); o += parsedHdr.syncSamplesLen;
+        const mdat = full.subarray(o, o + parsedHdr.mdatLen);
+        if (activeJob && parsedHdr.segIndex >= 0 && parsedHdr.segIndex < activeJob.avccSegments.length) {
+          activeJob.avccSegments[parsedHdr.segIndex] = { sps, pps, sampleSizes, syncSamples, mdat };
+        }
+        try { sock.end(Buffer.from([0x4b])); } catch {}
+      }
+    });
+    sock.on('error', () => {});
+  });
+  await new Promise<void>((resolve, reject) => {
+    binServer.once('error', reject);
+    binServer.listen(0, '127.0.0.1', () => {
+      binServer.removeListener('error', reject);
+      resolve();
+    });
+  });
+  const binAddr = binServer.address();
+  const binPort = typeof binAddr === 'object' && binAddr ? binAddr.port : 0;
+
+  const hardCleanup = () => {
     try { server.close(); } catch {}
+    try { binServer.close(); } catch {}
     for (const slot of slots) {
       try { slot.sock?.destroy(); } catch {}
       for (const ffPid of slot.ffmpegPids) killProcessTree(ffPid);
@@ -231,24 +331,45 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     }
   };
 
-  const fail = (err: Error) => {
-    if (aborted) return;
-    aborted = true;
-    fatalError = err;
-    cleanup();
-    rejectAll(err);
+  const failPool = (err: Error) => {
+    if (poolFatal) return;
+    poolFatal = err;
+    closed = true;
+    const job = activeJob;
+    activeJob = null;
+    if (job && !job.settled) {
+      job.settled = true;
+      job.cleanupAbort();
+      job.reject(err);
+    }
+    while (readyWaiters.length > 0) {
+      const fn = readyWaiters.shift();
+      try { fn?.(); } catch {}
+    }
+    if (navWaiters) {
+      const nw = navWaiters;
+      navWaiters = null;
+      for (const fn of nw.values()) { try { fn(); } catch {} }
+    }
+    hardCleanup();
   };
 
-  const onAbort = () => fail(new Error('Render aborted'));
-  signal?.addEventListener('abort', onAbort, { once: true });
+  const checkAllReady = () => {
+    if (slots.length === workerCount && slots.every((s) => s.ready && s.sock)) {
+      while (readyWaiters.length > 0) {
+        const fn = readyWaiters.shift();
+        try { fn?.(); } catch {}
+      }
+    }
+  };
 
-  const takeNextJob = (workerId: number): SegmentJob | undefined => {
-    const own = workerQueues[workerId];
+  const takeNextJob = (job: ActiveJobState, workerId: number): SegmentJob | undefined => {
+    const own = job.workerQueues[workerId];
     if (own && own.length > 0) return own.shift();
     let bestIdx = -1;
     let bestFrames = 0;
-    for (let j = 0; j < workerQueues.length; j++) {
-      const q = workerQueues[j];
+    for (let j = 0; j < job.workerQueues.length; j++) {
+      const q = job.workerQueues[j];
       if (!q || q.length === 0) continue;
       const rem = q.reduce((s, seg) => s + seg.frames, 0);
       if (rem > bestFrames) {
@@ -256,28 +377,30 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
         bestIdx = j;
       }
     }
-    if (bestIdx !== -1) return workerQueues[bestIdx].pop();
+    if (bestIdx !== -1) return job.workerQueues[bestIdx].pop();
     return undefined;
   };
 
   const dispatchNext = (slot: WorkerSlot) => {
-    if (aborted || !slot.ready || !slot.sock || slot.busy) return;
-    const job = takeNextJob(slot.id);
-    if (!job) {
-      slot.shuttingDown = true;
-      try { slot.sock.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+    if (closed || poolFatal || !activeJob || activeJob.settled || !slot.ready || !slot.sock || slot.busy) return;
+    const seg = takeNextJob(activeJob, slot.id);
+    if (!seg) {
+      if (activeJob.shutdownWhenIdle) {
+        slot.shuttingDown = true;
+        try { slot.sock.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+      }
       return;
     }
     slot.busy = true;
-    slot.pendingSegs.add(job.index);
+    slot.pendingSegs.add(seg.index);
     slot.sock.write(
       JSON.stringify({
         type: 'segment',
-        segIndex: job.index,
-        frames: job.frames,
-        times: job.times,
-        ffmpegArgs: job.ffmpegArgs,
-        ...(job.rawH264Path ? { rawH264Path: job.rawH264Path } : {})
+        segIndex: seg.index,
+        frames: seg.frames,
+        times: seg.times,
+        ffmpegArgs: seg.ffmpegArgs,
+        ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {})
       }) + '\n'
     );
   };
@@ -309,6 +432,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
           }
           if (!target.sock && !target.exited) {
             target.sock = sock;
+            checkAllReady();
             dispatchNext(target);
             return;
           }
@@ -320,10 +444,10 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     sock.on('error', () => {});
   });
 
-  const emitProgress = () => {
-    if (!opts.onProgress) return;
-    const done = segFrameProgress.reduce((a, b) => a + b, 0);
-    opts.onProgress(Math.min(done, totalFrames), totalFrames);
+  const emitProgress = (job: ActiveJobState) => {
+    if (!job.onProgress) return;
+    const done = job.segFrameProgress.reduce((a, b) => a + b, 0);
+    job.onProgress(Math.min(done, job.totalFrames), job.totalFrames);
   };
 
   const attachHostProcess = (proc: ChildProcess, hostedIds: number[]) => {
@@ -345,19 +469,34 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
 
         if (ev.type === 'ready') {
           slot.ready = true;
+          if (ev.gpuRenderer) {
+            slot.gpuRenderer = String(ev.gpuRenderer);
+            if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
+          }
+          checkAllReady();
           dispatchNext(slot);
+        } else if (ev.type === 'navigated') {
+          if (ev.gpuRenderer) {
+            slot.gpuRenderer = String(ev.gpuRenderer);
+            if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
+          }
+          const fn = navWaiters?.get(targetId);
+          if (fn) {
+            navWaiters!.delete(targetId);
+            fn();
+          }
         } else if (ev.type === 'ffmpeg' && typeof ev.pid === 'number') {
           slot.ffmpegPids.add(ev.pid);
-        } else if (ev.type === 'progress' && typeof ev.segIndex === 'number' && typeof ev.frame === 'number') {
-          segFrameProgress[ev.segIndex] = ev.frame;
-          emitProgress();
+        } else if (ev.type === 'progress' && activeJob && typeof ev.segIndex === 'number' && typeof ev.frame === 'number') {
+          activeJob.segFrameProgress[ev.segIndex] = ev.frame;
+          emitProgress(activeJob);
         } else if (ev.type === 'seg-captured') {
           slot.busy = false;
           dispatchNext(slot);
-        } else if (ev.type === 'seg-done' && typeof ev.segIndex === 'number') {
+        } else if (ev.type === 'seg-done' && activeJob && typeof ev.segIndex === 'number') {
           slot.pendingSegs.delete(ev.segIndex);
           const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-          results[ev.segIndex] = {
+          activeJob.results[ev.segIndex] = {
             segIndex: ev.segIndex,
             worker: targetId,
             frames: num(ev.frames),
@@ -374,22 +513,27 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
             drainMs: num(ev.drainMs),
             totalMs: num(ev.totalMs),
             gpuRenderer: String(ev.gpuRenderer || ''),
-            ...(ev.rawH264 ? { rawH264: true } : {})
+            ...(ev.rawH264 ? { rawH264: true } : {}),
+            ...(ev.inMemoryAvcc ? { inMemoryAvcc: true } : {})
           };
-          segFrameProgress[ev.segIndex] = ev.frames;
-          emitProgress();
-          completedSegs++;
-          if (completedSegs === segments.length && !aborted) {
-            aborted = true;
-            signal?.removeEventListener('abort', onAbort);
-            try { server.close(); } catch {}
-            for (const s of slots) {
-              try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+          activeJob.segFrameProgress[ev.segIndex] = ev.frames;
+          emitProgress(activeJob);
+          activeJob.completedSegs++;
+          if (activeJob.completedSegs === activeJob.segments.length && !activeJob.settled) {
+            const finished = activeJob;
+            activeJob = null;
+            finished.settled = true;
+            finished.cleanupAbort();
+            if (finished.shutdownWhenIdle) {
+              for (const s of slots) {
+                s.shuttingDown = true;
+                try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+              }
             }
-            resolveAll(results);
+            finished.resolve({ stats: finished.results, avccSegments: finished.avccSegments });
           }
         } else if (ev.type === 'error') {
-          fail(new Error(ev.message || `Worker ${targetId} failed`));
+          failPool(new Error(ev.message || `Worker ${targetId} failed`));
         }
       }
     });
@@ -406,56 +550,63 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
 
     proc.on('error', (err) => {
       for (const id of hostedIds) if (slots[id]) slots[id].exited = true;
-      fail(new Error(`Worker ${hostedIds[0]} failed to start: ${err.message}`));
+      failPool(new Error(`Worker ${hostedIds[0]} failed to start: ${err.message}`));
     });
 
     proc.on('close', (code) => {
       for (const id of hostedIds) if (slots[id]) slots[id].exited = true;
-      if (aborted || completedSegs >= segments.length) return;
+      if (closed || poolFatal) return;
+      if (!activeJob && hostedIds.every((id) => slots[id]?.shuttingDown)) return;
       const firstSlot = slots[hostedIds[0]];
       const detail = firstSlot?.stderr.trim() ? `\nWorker stderr\n${firstSlot.stderr.trim()}` : '';
       const anyNotShuttingDown = hostedIds.some((id) => slots[id] && !slots[id].shuttingDown);
       const pendingList = hostedIds.flatMap((id) => (slots[id] ? [...slots[id].pendingSegs] : []));
       if (anyNotShuttingDown || code !== 0) {
-        fail(new Error(`Worker ${hostedIds[0]} exited unexpectedly with code ${code ?? -1}${detail}`));
+        failPool(new Error(`Worker ${hostedIds[0]} exited unexpectedly with code ${code ?? -1}${detail}`));
       } else if (pendingList.length > 0) {
-        fail(new Error(`Worker ${hostedIds[0]} shut down before finishing segment(s) ${pendingList.join(', ')}${detail}`));
-      } else if (slots.every((s) => s.exited)) {
-        fail(new Error(`All workers exited but only ${completedSegs} of ${segments.length} segments completed`));
+        failPool(new Error(`Worker ${hostedIds[0]} shut down before finishing segment(s) ${pendingList.join(', ')}${detail}`));
+      } else if (activeJob && slots.every((s) => s.exited)) {
+        failPool(new Error(`All workers exited but only ${activeJob.completedSegs} of ${activeJob.segments.length} segments completed`));
       }
     });
   };
+
+  const buildCfg = (
+    userDataDir: string,
+    profile: { chromiumArgs: string[]; persistentCache: boolean },
+    workerId: number,
+    workerIds: number[]
+  ) => ({
+    url: currentUrl,
+    W: opts.width,
+    H: opts.height,
+    fps: opts.fps,
+    sub: opts.subframes,
+    seekMode: currentSeekMode,
+    atlas: Boolean(opts.atlas),
+    blurMode: opts.blurMode || 'subframe',
+    shutter: opts.shutter ?? 0.5,
+    encoder: opts.encoder || 'nvenc',
+    preset: opts.preset || 'balanced',
+    qp: opts.qp ?? 14,
+    ditherSeed: opts.ditherSeed,
+    chromiumArgs: profile.chromiumArgs,
+    persistentCache: profile.persistentCache,
+    userDataDir,
+    ipcPort,
+    binPort,
+    ipcToken,
+    workerId,
+    workerIds,
+    parentPid: process.pid
+  });
 
   if (useSharedHost) {
     const workerIds = Array.from({ length: workerCount }, (_, i) => i);
     const userDataDir = path.join(tmpDir, 'electron-host');
     const profile = prepareProfile(userDataDir, workerIds);
     const cfgPath = path.join(tmpDir, 'cfg-host.json');
-    fs.writeFileSync(
-      cfgPath,
-      JSON.stringify({
-        url: opts.url,
-        W: opts.width,
-        H: opts.height,
-        fps: opts.fps,
-        sub: opts.subframes,
-        seekMode: opts.seekMode || 'auto',
-        atlas: Boolean(opts.atlas),
-        blurMode: opts.blurMode || 'subframe',
-        shutter: opts.shutter ?? 0.5,
-        encoder: opts.encoder || 'nvenc',
-        qp: opts.qp ?? 14,
-        ditherSeed: opts.ditherSeed,
-        chromiumArgs: profile.chromiumArgs,
-        persistentCache: profile.persistentCache,
-        userDataDir,
-        ipcPort,
-        ipcToken,
-        workerId: 0,
-        workerIds,
-        parentPid: process.pid
-      })
-    );
+    fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, 0, workerIds)));
     const proc = spawn(opts.electronBin, [workerScript], {
       env: { ...process.env, SEEK2MP4_CFG: cfgPath },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -465,7 +616,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     for (const id of workerIds) {
       const slot: WorkerSlot = {
         id, proc, sock: null, ready: false, busy: false, shuttingDown: false,
-        exited: false, stderr: '', ffmpegPids: new Set(), pendingSegs: new Set()
+        exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
       const earlySock = pendingAuthSockets.get(id);
@@ -480,31 +631,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
       const userDataDir = path.join(tmpDir, `electron-${i}`);
       const profile = prepareProfile(userDataDir, [i]);
       const cfgPath = path.join(tmpDir, `cfg-${i}.json`);
-      fs.writeFileSync(
-        cfgPath,
-        JSON.stringify({
-          url: opts.url,
-          W: opts.width,
-          H: opts.height,
-          fps: opts.fps,
-          sub: opts.subframes,
-          seekMode: opts.seekMode || 'auto',
-          atlas: Boolean(opts.atlas),
-          blurMode: opts.blurMode || 'subframe',
-          shutter: opts.shutter ?? 0.5,
-          encoder: opts.encoder || 'nvenc',
-          qp: opts.qp ?? 14,
-          ditherSeed: opts.ditherSeed,
-          chromiumArgs: profile.chromiumArgs,
-          persistentCache: profile.persistentCache,
-          userDataDir,
-          ipcPort,
-          ipcToken,
-          workerId: i,
-          workerIds: [i],
-          parentPid: process.pid
-        })
-      );
+      fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, i, [i])));
       const proc = spawn(opts.electronBin, [workerScript], {
         env: { ...process.env, SEEK2MP4_CFG: cfgPath },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -513,7 +640,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
       releaseCacheOnExit(proc, profile.lease);
       const slot: WorkerSlot = {
         id: i, proc, sock: null, ready: false, busy: false, shuttingDown: false,
-        exited: false, stderr: '', ffmpegPids: new Set(), pendingSegs: new Set()
+        exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
       const earlySock = pendingAuthSockets.get(i);
@@ -525,19 +652,116 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     }
   }
 
-  try {
-    const stats = await donePromise;
-    // Overlap graceful Electron shutdown (capped at 400 ms) with the caller's ffmpeg mux.
-    const shutdown = Promise.race([
+  const waitAllReady = async (): Promise<void> => {
+    if (poolFatal) throw poolFatal;
+    if (slots.every((s) => s.ready && s.sock)) return;
+    await new Promise<void>((resolve) => {
+      readyWaiters.push(resolve);
+      checkAllReady();
+    });
+    if (poolFatal) throw poolFatal;
+  };
+
+  if (opts.waitReady) {
+    await waitAllReady();
+  }
+
+  const navigateAll = async (url: string, seekMode: string): Promise<void> => {
+    await waitAllReady();
+    if (url === currentUrl && seekMode === currentSeekMode) return;
+    currentUrl = url;
+    currentSeekMode = seekMode;
+    navWaiters = new Map();
+    const promises: Promise<void>[] = [];
+    for (const s of slots) {
+      promises.push(new Promise<void>((res) => navWaiters!.set(s.id, res)));
+      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode }) + '\n');
+    }
+    await Promise.all(promises);
+    navWaiters = null;
+    if (poolFatal) throw poolFatal;
+  };
+
+  const runJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
+    if (closed || poolFatal) throw poolFatal || new Error('Renderer pool is closed');
+    if (activeJob) throw new Error('Renderer pool only supports one active render job at a time');
+    if (jobOpts.segments.length === 0) return { stats: [], avccSegments: [] };
+    if (jobOpts.signal?.aborted) throw new Error('Render aborted');
+
+    const nextSeek = jobOpts.seekMode || 'auto';
+    if (jobOpts.url && (jobOpts.url !== currentUrl || nextSeek !== currentSeekMode)) {
+      await navigateAll(jobOpts.url, nextSeek);
+    }
+
+    const totalFrames = jobOpts.segments.reduce((sum, s) => sum + s.frames, 0);
+    const workerQueues = buildContiguousQueues(jobOpts.segments, workerCount);
+
+    return await new Promise<PoolJobResult>((resolve, reject) => {
+      const onAbort = () => failPool(new Error('Render aborted'));
+      jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
+      activeJob = {
+        segments: jobOpts.segments,
+        totalFrames,
+        workerQueues,
+        segFrameProgress: new Array<number>(jobOpts.segments.length).fill(0),
+        results: new Array<SegmentStats>(jobOpts.segments.length),
+        avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
+        completedSegs: 0,
+        shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
+        onProgress: jobOpts.onProgress,
+        resolve,
+        reject,
+        settled: false,
+        cleanupAbort: () => jobOpts.signal?.removeEventListener('abort', onAbort)
+      };
+      for (const s of slots) dispatchNext(s);
+    });
+  };
+
+  const close = async (): Promise<void> => {
+    if (closed) {
+      hardCleanup();
+      return;
+    }
+    closed = true;
+    for (const s of slots) {
+      s.shuttingDown = true;
+      try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+    }
+    await Promise.race([
       Promise.all([...procs].map((p) => p.exitCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once('close', () => r())))),
       new Promise<void>((r) => setTimeout(r, 400))
-    ]).then(() => {
-      cleanup();
+    ]);
+    hardCleanup();
+  };
+
+  return {
+    get workerCount() { return workerCount; },
+    get gpuRenderer() { return detectedGpuRenderer; },
+    runJob,
+    close
+  };
+}
+
+export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
+  if (opts.segments.length === 0) return { stats: [], avccSegments: [], shutdown: Promise.resolve() };
+  if (opts.signal?.aborted) throw new Error('Render aborted');
+
+  const workerCount = Math.max(1, Math.min(opts.workers, opts.segments.length));
+  const pool = await createPersistentPool({ ...opts, workers: workerCount, waitReady: false });
+  try {
+    const res = await pool.runJob({
+      url: opts.url,
+      seekMode: opts.seekMode,
+      segments: opts.segments,
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      shutdownWhenIdle: true
     });
-    return { stats, shutdown };
+    const shutdown = pool.close();
+    return { ...res, shutdown };
   } catch (err) {
-    signal?.removeEventListener('abort', onAbort);
-    cleanup();
-    throw fatalError || err;
+    await pool.close().catch(() => {});
+    throw err;
   }
 }
