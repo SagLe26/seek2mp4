@@ -4,8 +4,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { probeNvenc, render, resolveFfmpeg } from '../dist/index.js';
+import { getGpuCapabilities, probeNvenc, render, resolveFfmpeg } from '../dist/index.js';
 
 const W = 540;
 const H = 960;
@@ -19,6 +20,9 @@ let motionHtml;
 let noSeekHtml;
 let readySeekHtml;
 let jitterHtml;
+let videoPageHtml;
+let remotionHtml;
+let hyperframesHtml;
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -113,6 +117,71 @@ before(() => {
   fs.writeFileSync(noSeekHtml, '<!doctype html><html><body>no seek here</body></html>');
 
   // Defines window.seek only after window.ready resolves, later than the 3 s post-load grace period.
+  // Deterministic 2s 30fps test MP4 with red -> green color change at t = 1s for <video> auto-seek test.
+  const clipMp4 = path.join(tmpDir, 'clip.mp4');
+  execFileSync(
+    ffmpegBin,
+    [
+      '-v', 'error', '-y',
+      '-f', 'lavfi', '-i', 'color=c=0xe02020:s=256x256:r=30:d=1',
+      '-f', 'lavfi', '-i', 'color=c=0x20d040:s=256x256:r=30:d=1',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+      '-map', '[v]',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '30', '-movflags', '+faststart',
+      clipMp4
+    ],
+    { windowsHide: true }
+  );
+
+  // Page with NO window.seek: only a <video> + seeked listener + CSS @keyframes animation.
+  videoPageHtml = path.join(tmpDir, 'video-page.html');
+  fs.writeFileSync(videoPageHtml, `<!doctype html>
+<html><head><style>
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101018;}
+  video{display:block;width:100%;height:50%;object-fit:fill;}
+  #bar{position:absolute;left:0;bottom:0;height:20px;width:100%;background:#38bdf8;transform-origin:left;transform:scaleX(0);}
+  #anim{position:absolute;left:0;top:55%;width:80px;height:80px;background:#f59e0b;animation:slide 2s linear forwards;}
+  @keyframes slide{from{transform:translateX(0px)}to{transform:translateX(400px)}}
+</style></head><body>
+  <video id="v" src="clip.mp4" controls preload="metadata"></video>
+  <div id="anim"></div>
+  <div id="bar"></div>
+  <script>
+    const v = document.getElementById('v');
+    const bar = document.getElementById('bar');
+    v.addEventListener('seeked', () => { bar.style.transform = 'scaleX(' + Math.min(1, v.currentTime / 2) + ')'; });
+  </script>
+</body></html>`);
+
+  // Remotion-style page exposing window.remotion_setFrame(frame).
+  remotionHtml = path.join(tmpDir, 'remotion-page.html');
+  fs.writeFileSync(remotionHtml, `<!doctype html>
+<html><head><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;}</style></head>
+<body><script>
+  window.remotion_setFrame = (frame) => {
+    const r = ((frame * 3) % 240) + 8;
+    const g = ((frame * 7) % 240) + 8;
+    const b = 240 - ((frame * 2) % 220);
+    document.body.style.background = 'rgb(' + r + ',' + g + ',' + b + ')';
+  };
+</script></body></html>`);
+
+  // Hyperframes-style page exposing window.__hf.seek(t).
+  hyperframesHtml = path.join(tmpDir, 'hyperframes-page.html');
+  fs.writeFileSync(hyperframesHtml, `<!doctype html>
+<html><head><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;}</style></head>
+<body><script>
+  window.__hf = {
+    seek: (t) => {
+      const i = Math.round(t * ${FPS});
+      const r = ((i * 3) % 240) + 8;
+      const g = ((i * 7) % 240) + 8;
+      const b = 240 - ((i * 2) % 220);
+      document.body.style.background = 'rgb(' + r + ',' + g + ',' + b + ')';
+    }
+  };
+</script></body></html>`);
+
   readySeekHtml = path.join(tmpDir, 'ready-seek.html');
   fs.writeFileSync(readySeekHtml, `<!doctype html>
 <html><head><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;}</style></head>
@@ -272,6 +341,28 @@ describe('seek2mp4 render integration', () => {
     assert.ok(mid8 > mid1 + 4, `expected subframes=8 to produce more intermediate pixels than subframes=1 (mid8=${mid8}, mid1=${mid1})`);
   });
 
+  it('atlas mode matches the normal render on flat content, for 1 and 2 workers (subframes=8)', async () => {
+    const outNormal = path.join(tmpDir, 'atlas-normal.mp4');
+    const outAtlas1 = path.join(tmpDir, 'atlas-w1.mp4');
+    const outAtlas2 = path.join(tmpDir, 'atlas-w2.mp4');
+    const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 2, subframes: 8, shutter: 0.9, segmentSeconds: 1 };
+    await render({ ...base, output: outNormal, workers: 1 });
+    const a1 = await render({ ...base, output: outAtlas1, workers: 1, atlas: true });
+    const a2 = await render({ ...base, output: outAtlas2, workers: 2, atlas: true });
+    assert.equal(a1.frames, 2 * FPS);
+    assert.equal(a2.frames, 2 * FPS);
+    // No gradients on this page, so where GPU raster tiles start does not change any pixel.
+    assert.equal(sha256File(outAtlas1), sha256File(outNormal), 'atlas render must match the normal render on flat content');
+    assert.equal(sha256File(outAtlas2), sha256File(outAtlas1), 'atlas render must not depend on the worker count');
+  });
+
+  it('rejects atlas mode for an http(s) entry', async () => {
+    await assert.rejects(
+      render({ entry: 'http://127.0.0.1:9/page.html', output: path.join(tmpDir, 'atlas-http.mp4'), width: W, height: H, fps: FPS, duration: 1, subframes: 8, atlas: true }),
+      /local file entry/
+    );
+  });
+
   it('supports async window.seek(t) returning a Promise', async () => {
     const out = path.join(tmpDir, 'async-seek.mp4');
     const res = await render({
@@ -327,6 +418,145 @@ describe('seek2mp4 render integration', () => {
       assert.ok(Math.abs(r - (((i * 3) % 240) + 8)) <= 4, `ready frame ${i} R=${r}`);
       assert.ok(Math.abs(g - (((i * 7) % 240) + 8)) <= 4, `ready frame ${i} G=${g}`);
       assert.ok(Math.abs(b - (240 - ((i * 2) % 220))) <= 4, `ready frame ${i} B=${b}`);
+    }
+  });
+
+  it('auto-renders HTML5 <video> + WAAPI pages without window.seek deterministically across workers', async () => {
+    const out1 = path.join(tmpDir, 'video-w1.mp4');
+    const out2 = path.join(tmpDir, 'video-w2.mp4');
+    const base = { entry: videoPageHtml, width: W, height: H, fps: FPS, duration: 2, subframes: 1, segmentSeconds: 1 };
+    const r1 = await render({ ...base, output: out1, workers: 1 });
+    const r2 = await render({ ...base, output: out2, workers: 2 });
+    assert.equal(r1.frames, 60);
+    assert.equal(r2.frames, 60);
+    assert.equal(sha256File(out1), sha256File(out2), '<video> page must be byte-identical across workers=1 vs workers=2');
+
+    const decoded = decodeRgbFrames(out1, W, H);
+    // Sample top quarter (inside <video>): frame 5 should be red (~224,32,32), frame 45 should be green (~32,208,64).
+    const sampleAt = (frameIdx, x, y) => {
+      const off = frameIdx * decoded.frameSize + (y * W + x) * 3;
+      return [decoded.buf[off], decoded.buf[off + 1], decoded.buf[off + 2]];
+    };
+    const [rEarly, gEarly] = sampleAt(5, W >> 1, H >> 2);
+    const [rLate, gLate] = sampleAt(45, W >> 1, H >> 2);
+    assert.ok(rEarly > 180 && gEarly < 80, `expected red video frame at f=5, got R=${rEarly} G=${gEarly}`);
+    assert.ok(gLate > 160 && rLate < 80, `expected green video frame at f=45, got R=${rLate} G=${gLate}`);
+  });
+
+  it('auto-adapts Remotion (remotion_setFrame) and Hyperframes (__hf.seek) pages', async () => {
+    const outRem = path.join(tmpDir, 'remotion.mp4');
+    const outHf = path.join(tmpDir, 'hyperframes.mp4');
+    await render({ entry: remotionHtml, output: outRem, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    await render({ entry: hyperframesHtml, output: outHf, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    assert.equal(sha256File(outRem), sha256File(outHf), 'Remotion and Hyperframes adapters must produce identical frames for identical colors');
+    const decoded = decodeRgbFrames(outRem, W, H);
+    for (const i of [0, 15, 29]) {
+      const [r, g, b] = sampleCenterRgb(decoded.buf, i, W, H);
+      assert.ok(Math.abs(r - (((i * 3) % 240) + 8)) <= 4, `adapter frame ${i} R=${r}`);
+      assert.ok(Math.abs(g - (((i * 7) % 240) + 8)) <= 4, `adapter frame ${i} G=${g}`);
+      assert.ok(Math.abs(b - (240 - ((i * 2) % 220))) <= 4, `adapter frame ${i} B=${b}`);
+    }
+  });
+
+  it('renders the default motion-reel benchmark deterministically across worker counts', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const reelEntry = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const out1 = path.join(tmpDir, 'reel-bench-w1.mp4');
+    const out2 = path.join(tmpDir, 'reel-bench-w2.mp4');
+    const base = { entry: reelEntry, width: 1280, height: 720, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1 };
+    const r1 = await render({ ...base, output: out1, workers: 1 });
+    const r2 = await render({ ...base, output: out2, workers: 2 });
+    assert.equal(r1.frames, 120);
+    assert.equal(r2.frames, 120);
+    assert.equal(r1.segmentStats.reduce((n, s) => n + s.rewinds, 0), 0);
+    assert.equal(r2.segmentStats.reduce((n, s) => n + s.rewinds, 0), 0);
+    assert.equal(sha256File(out1), sha256File(out2), 'motion-reel benchmark must be byte-identical across workers=1 vs workers=2');
+  });
+
+  it('native D3D11 HLSL compute matches WebGL2 fallback bit-for-bit (subframes=8)', async () => {
+    const outWebgl = path.join(tmpDir, 'parity-webgl.mp4');
+    const outNativeYuv = path.join(tmpDir, 'parity-native-yuv.mp4');
+    const outNativeNvenc = path.join(tmpDir, 'parity-native-nvenc.mp4');
+    const prevBackend = process.env.SEEK2MP4_BACKEND;
+    const prevNvenc = process.env.SEEK2MP4_NVENC;
+    try {
+      process.env.SEEK2MP4_BACKEND = 'webgl';
+      delete process.env.SEEK2MP4_NVENC;
+      const rWebgl = await render({ entry: indexHtml, output: outWebgl, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
+      process.env.SEEK2MP4_BACKEND = 'native';
+      process.env.SEEK2MP4_NVENC = 'ffmpeg';
+      const rNativeYuv = await render({ entry: indexHtml, output: outNativeYuv, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
+      delete process.env.SEEK2MP4_NVENC;
+      const rNativeNvenc = await render({ entry: indexHtml, output: outNativeNvenc, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
+      assert.equal(rWebgl.frames, 30);
+      assert.equal(rNativeYuv.frames, 30);
+      assert.equal(rNativeNvenc.frames, 30);
+      assert.equal(sha256File(outNativeYuv), sha256File(outWebgl), 'native D3D11 HLSL YUV420p must match WebGL2 fallback byte-for-byte');
+      assert.match(rNativeNvenc.gpuRenderer, /D3D11 Native/i);
+      const decoded = decodeRgbFrames(outNativeNvenc, W, H);
+      assert.equal(decoded.count, 30);
+    } finally {
+      if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
+      if (prevNvenc === undefined) delete process.env.SEEK2MP4_NVENC; else process.env.SEEK2MP4_NVENC = prevNvenc;
+    }
+  });
+
+  it('renders hardware NVOF optical-flow motion blur deterministically across worker counts', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvofAvailable) {
+      t.skip('Hardware NVIDIA Optical Flow (nvofapi64.dll) unavailable on this machine');
+      return;
+    }
+    const outCrisp = path.join(tmpDir, 'nvof-crisp.mp4');
+    const out1 = path.join(tmpDir, 'nvof-w1.mp4');
+    const out2 = path.join(tmpDir, 'nvof-w2.mp4');
+    await render({ entry: motionHtml, output: outCrisp, width: W, height: H, fps: FPS, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 2, blurMode: 'optical-flow', shutter: 0.9, segmentSeconds: 1 };
+    const r1 = await render({ ...base, output: out1, workers: 1 });
+    const r2 = await render({ ...base, output: out2, workers: 2 });
+    assert.equal(r1.frames, 60);
+    assert.equal(r2.frames, 60);
+    assert.equal(r1.blurMode, 'optical-flow');
+    assert.match(r1.gpuRenderer, /NVOF/i);
+    assert.equal(sha256File(out1), sha256File(out2), 'NVOF optical-flow output must be byte-identical across workers=1 vs workers=2');
+
+    const crisp = decodeRgbFrames(outCrisp, W, H);
+    const blurred = decodeRgbFrames(out1, W, H);
+    const countIntermediate = (dec) => {
+      const f = 15;
+      const y = H >> 1;
+      let mid = 0;
+      for (let x = 0; x < W; x++) {
+        const off = f * dec.frameSize + (y * W + x) * 3;
+        const r = dec.buf[off];
+        if (r > 40 && r < 200) mid++;
+      }
+      return mid;
+    };
+    const crispMid = countIntermediate(crisp);
+    const nvofMid = countIntermediate(blurred);
+    assert.ok(nvofMid > crispMid + 3, `expected NVOF blur edge to have more intermediate pixels than crisp (crisp=${crispMid}, nvof=${nvofMid})`);
+  });
+
+  it('auto-scales default workers to utilize all detected NVENC engines (SEEK2MP4_NVENC_ENGINES=3)', async (t) => {
+    if (!probeNvenc(ffmpegBin)) {
+      t.skip('h264_nvenc not available on this machine');
+      return;
+    }
+    const prev = process.env.SEEK2MP4_NVENC_ENGINES;
+    const out1 = path.join(tmpDir, 'nvenc3-w1.mp4');
+    const outAuto = path.join(tmpDir, 'nvenc3-auto.mp4');
+    try {
+      const r1 = await render({ entry: indexHtml, output: out1, width: W, height: H, fps: FPS, duration: 3, subframes: 1, segmentSeconds: 1, workers: 1, encoder: 'nvenc' });
+      process.env.SEEK2MP4_NVENC_ENGINES = '3';
+      const rAuto = await render({ entry: indexHtml, output: outAuto, width: W, height: H, fps: FPS, duration: 3, subframes: 1, segmentSeconds: 1, encoder: 'nvenc' });
+      assert.equal(rAuto.nvencEngines, 3);
+      assert.equal(rAuto.workers, 3);
+      assert.equal(rAuto.frames, r1.frames);
+      assert.equal(sha256File(outAuto), sha256File(out1), 'auto multi-NVENC render must be byte-identical to workers=1');
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_NVENC_ENGINES;
+      else process.env.SEEK2MP4_NVENC_ENGINES = prev;
     }
   });
 });

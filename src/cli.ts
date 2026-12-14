@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { render, type EncoderChoice, type RenderResult, type SegmentStats } from './index.js';
+import { render, type BlurMode, type EncoderChoice, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -30,8 +30,14 @@ Render options:
   --duration <sec>            Duration in seconds (required)
   --subframes <n>             Motion-blur subframes per frame, 1-16 (default: 1)
   --shutter <n>               Shutter angle fraction, 0-1 (default: 0.5)
-  --workers <n>               Parallel worker processes (default: min(4, cores/2))
+  --blur-mode <mode>          subframe | optical-flow (default: subframe)
+  --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
+  --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
   --segment-seconds <sec>     Canonical segment length in seconds (default: 2)
+  --seek <mode>               auto | custom | media | remotion | hyperframes (default: auto)
+  --atlas                     With --subframes 2+, paint up to 8 subframes at once in a grid of
+                              page copies (local files only; output differs slightly; slower
+                              on pages that decode video)
   --encoder <mode>            auto | nvenc | x264 (default: auto)
   --qp <n>                    NVENC constqp value (default: 14)
   --crf <n>                   x264 CRF value (default: 16)
@@ -70,13 +76,16 @@ function parseArgs(argv: string[]) {
   let duration = NaN;
   let subframes: number | undefined;
   let shutter: number | undefined;
+  let blurMode: BlurMode | undefined;
   let workers: number | undefined;
   let segmentSeconds: number | undefined;
+  let seek: SeekMode | undefined;
   let encoder: EncoderChoice | undefined;
   let qp: number | undefined;
   let crf: number | undefined;
   let ffmpegPath: string | undefined;
   let stats = false;
+  let atlas = false;
 
   const take = (i: number, flag: string): string => {
     if (i + 1 >= argv.length) {
@@ -94,13 +103,17 @@ function parseArgs(argv: string[]) {
     else if (a === '--duration') { duration = Number(take(i++, a)); }
     else if (a === '--subframes') { subframes = Number(take(i++, a)); }
     else if (a === '--shutter') { shutter = Number(take(i++, a)); }
+    else if (a === '--blur-mode') { blurMode = take(i++, a) as BlurMode; }
+    else if (a === '--nvof') { blurMode = 'optical-flow'; }
     else if (a === '--workers') { workers = Number(take(i++, a)); }
     else if (a === '--segment-seconds') { segmentSeconds = Number(take(i++, a)); }
+    else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
     else if (a === '--stats') { stats = true; }
+    else if (a === '--atlas') { atlas = true; }
     else if (a.startsWith('-')) {
       throw new Error(`Unknown option: ${a}`);
     } else if (!entry) {
@@ -110,7 +123,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, workers, segmentSeconds, encoder, qp, crf, ffmpegPath, stats };
+  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, qp, crf, ffmpegPath, stats, atlas };
 }
 
 function printStats(res: RenderResult): void {
@@ -156,9 +169,11 @@ async function main(): Promise<void> {
     }
     const res = await render(opts);
     const kb = (res.outputBytes / 1024).toFixed(1);
+    const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
+    const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';
     console.log(
       `Rendered ${res.frames} frames (${res.segments} segment${res.segments === 1 ? '' : 's'}, `
-      + `${res.workers} worker${res.workers === 1 ? '' : 's'}, ${res.encoder}) -> ${opts.output} `
+      + `${res.workers} worker${res.workers === 1 ? '' : 's'}, ${res.encoder}${nvInfo}${blurInfo}) -> ${opts.output} `
       + `(${kb} KB in ${(res.wallMs / 1000).toFixed(2)}s)`
     );
     if (opts.stats) printStats(res);

@@ -4,7 +4,7 @@ Expose `window.seek(t)` as a pure function of time `t` (in seconds) on any HTML 
 
 ## How it works
 
-Each worker runs an offscreen Electron window that captures D3D11 shared textures directly into a WebGL2 accumulator for subframe motion blur, seeded dithering, and BT.709 TV-range YUV420p packing, then pipes raw frames to `ffmpeg` and concatenates canonical segments into the final MP4.
+Each worker slot runs an offscreen Electron window whose D3D11 shared textures are opened zero-copy in-process by a native Direct3D 11 + HLSL Compute addon (`native/seek2mp4_gpu.node`, precompiled DXBC shaders) for subframe motion blur, seeded PCG3D dithering, and BT.709 TV-range NV12 packing — encoding directly in VRAM via NVIDIA NVENC (`nvEncodeAPI64.dll`) into canonical `.h264` segments before a single `ffmpeg` remux pass. Non-NVIDIA GPUs, `--encoder x264`, or `SEEK2MP4_BACKEND=webgl` fall back cleanly to planar YUV420p / WebGL2 `acc.html` + `ffmpeg`.
 
 ## Quick start (Windows)
 
@@ -75,7 +75,7 @@ Save this as `page.html` in the same folder:
 node dist/cli.js render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
-`examples/` has two larger pages to try (`dom-motion.html`, `canvas.html`). Elsewhere in this README, `seek2mp4 <command>` means `node dist/cli.js <command>` run from the seek2mp4 folder.
+`examples/` includes the default real-world self-benchmark (`examples/motion-reel/index.html`, a 15 s 1080p60 showcase page with embedded H.264 `<video>`, live timeline UI, and Google Fonts) plus two synthetic pages (`dom-motion.html`, `canvas.html`). Run `npm run bench` to benchmark your machine immediately. Elsewhere in this README, `seek2mp4 <command>` means `node dist/cli.js <command>` run from the seek2mp4 folder.
 
 ## Requirements
 
@@ -119,7 +119,7 @@ console.log(result);
 
 ## Page contract
 
-1. Define a global `window.seek(t)` function where `t` is the timestamp in seconds (`0 <= t < duration`). It must exist by the page's `load` event, or once `window.ready` resolves; otherwise the render fails after a 3 s grace period.
+1. Define a global `window.seek(t)` function where `t` is the timestamp in seconds (`0 <= t < duration`). When `window.seek` is not defined (in default `--seek auto` mode), `seek2mp4` automatically adapts Remotion (`window.remotion_setFrame`), Hyperframes (`window.__hf.seek` / `window.seekTo`), or pages with HTML5 `<video>` elements (accelerated by an in-renderer ISO-BMFF demuxer + WebCodecs GPU sequential `VideoDecoder`) and CSS Web Animations (WAAPI). Pages with none of these fail fast after a 3 s grace period.
 2. `window.seek(t)` must be a pure function of `t` (calling it with any timestamp must produce the same visual output regardless of call order, because segments render in parallel across workers).
 3. `window.seek(t)` may be synchronous or return a `Promise` (awaited before the frame marker is committed).
 4. Optional `window.ready`: if present and thenable, `seek2mp4` awaits it before rendering begins. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited.
@@ -137,8 +137,11 @@ console.log(result);
 | `duration` | `--duration` | *(required)* | Duration in seconds (`> 0`) |
 | `subframes` | `--subframes` | `1` | Motion-blur subframes per frame (`1..16`) |
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
-| `workers` | `--workers` | `min(4, cores/2)` | Parallel Electron worker processes |
+| `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (`--nvof`: NVIDIA Hardware Optical Flow motion blur) |
+| `workers` | `--workers` | auto (scales to all NVENC engines) | Parallel Electron workers (uses all detected hardware NVENC engines by default) |
 | `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds |
+| `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, or `'hyperframes'` |
+| `atlas` | `--atlas` | off | With `subframes >= 2`: paint up to 8 subframes at once (see [Atlas mode](#atlas-mode)) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'`, `'nvenc'`, or `'x264'` |
 | `qp` | `--qp` | `14` | `h264_nvenc` constant QP |
 | `crf` | `--crf` | `16` | `libx264` CRF (encoded with fixed `-threads 2`) |
@@ -150,6 +153,43 @@ console.log(result);
 ## Determinism
 
 Output MP4s are partitioned into canonical fixed-length segments starting from frame 0, independent of `workers`. Chromium rasterization flags (`--force-color-profile=srgb`, `--disable-lcd-text`, `--run-all-compositor-stages-before-draw`, `--disable-new-content-rendering-timeout`, `--disable-partial-raster`, `--disable-checker-imaging`), static seeded dithering (`DITHER_SEED = 1701`), and fixed encoder threading (`-threads 2` for `libx264`) give byte-identical MP4 output across runs and across different `workers` counts. This holds on one machine with the same GPU, driver, Electron and `ffmpeg` build; a different GPU driver or encoder build can produce different bytes. It also depends on the page: `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations and assets that load after `window.ready` break it.
+
+## Caching between renders
+
+Chromium's HTTP, script code and GPU shader caches persist between renders in `%LOCALAPPDATA%\seek2mp4\chromium-cache`, so web fonts and other remote assets are not downloaded again and shaders are not recompiled. Each render still starts with a fresh browser profile: cookies, storage and service workers do not carry over. Remote assets follow normal HTTP caching rules, as in a browser. Set `SEEK2MP4_CACHE_DIR` to another folder to move the cache, or `SEEK2MP4_CACHE_DIR=off` to disable it. Deleting the folder is safe when no render is running.
+
+Fonts loaded from Google Fonts can make renders differ. For the same CSS URL, Google sometimes returns a different font file: in about 1 in 20 renders of `examples/motion-reel` that downloaded the fonts, one worker got a different Archivo file, which moved a few glyphs by 1/64 px and changed the output hash. With the cache, the CSS is reused for 24 hours (and for up to 7 more days while it is revalidated), so repeated renders on one machine match, but the first render after it expires can differ. For byte-identical output on every machine, serve fonts as files next to the page.
+
+## Atlas mode
+
+With motion blur, most of the time goes into Chromium's fixed cost per paint: one paint per subframe. `--atlas` loads up to 8 copies of the page into one window, laid out as a grid, and shows a different subframe of the same frame in each copy, so one paint carries up to 8 subframes. It needs `--subframes 2` or more and a local file entry (the grid page must be able to script every copy).
+
+On a laptop RTX 3060, 3 alternating runs each:
+
+| Workload (8 subframes, 60 fps) | Normal | `--atlas` |
+| --- | --- | --- |
+| `examples/dom-motion.html` 1080x1920, 2 s, 1 worker | 2.41–2.85 s | 1.44–1.58 s |
+| `examples/dom-motion.html` 1080x1920, 8 s | 4.08–4.94 s (4 workers) | 2.58–3.21 s (2 workers) |
+| `examples/canvas.html` 1920x1080, 4 s, 2 workers | 3.08–3.57 s | 1.61–1.78 s |
+
+Trade-offs:
+
+- **Output differs slightly.** GPU raster tiles start at other offsets inside the grid, so gradients can come out one level apart: the dom-motion render matches the normal render at about 54 dB PSNR on every frame. Atlas output is repeatable and does not depend on `--workers`. Pages without gradients render byte-identical to normal mode.
+- **Pages that decode video get slower.** Every copy decodes its own video: `examples/motion-reel` with 8 subframes took 6.4 s instead of 3.8 s.
+- Each copy of the page loads separately, which adds ~0.15 s of startup, and every copy runs the page's scripts.
+- With 2 or more workers the GPU is the limit (98–99% busy, against a saturated CPU in normal mode), so more workers stop helping sooner than in normal mode.
+
+## Hardware NVOF motion blur (`--nvof`)
+
+On NVIDIA Turing+ (RTX 20/30/40/50) GPUs with `nvofapi64.dll`, `--nvof` (or `--blur-mode optical-flow` / `blurMode: 'optical-flow'`) synthesizes directional motion blur from **1 Chromium capture per frame** (+1 lookahead frame per segment) using NVIDIA's dedicated Optical Flow Accelerator (OFA) and precompiled HLSL compute shaders:
+
+```bash
+seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10 --nvof --shutter 0.5
+```
+
+- **Works everywhere:** unlike `--atlas`, `--nvof` supports `http(s)://` URLs and HTML5 `<video>` pages (such as `examples/motion-reel`) without multiplying page copies or video decoders.
+- **Deterministic:** NVOF resets cleanly at canonical segment boundaries with `disableTemporalHints = 1`, producing byte-identical MP4s across `--workers 1` and `--workers N`.
+- **Multi-NVENC auto-scaling:** `getGpuCapabilities()` detects physical NVIDIA GPUs via `nvml.dll` and reports total hardware NVENC engines (e.g. 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090/L40/RTX 6000 Ada; override with `SEEK2MP4_NVENC_ENGINES=<n>`). Each native engine encodes on its own dedicated C++ background NVENC thread, and default worker counts automatically scale to saturate all detected NVENC engines.
 
 ## Limitations
 
@@ -163,6 +203,24 @@ Output MP4s are partitioned into canonical fixed-length segments starting from f
 - **NVENC sessions**: each worker opens one NVENC session, and NVIDIA limits concurrent sessions on consumer GPUs. If encoding fails to start with many workers or while another app is recording, lower `--workers` or use `--encoder x264`.
 
 ## Benchmarks
+
+### Self-benchmark (default workload)
+
+Run the built-in real-world benchmark (`examples/motion-reel/index.html`: 15 s of `1920x1080 @ 60 fps` = 900 frames combining an embedded H.264 `<video>`, synced scene-timeline DOM animations, and web fonts — rendered directly with zero changes to the page):
+
+```powershell
+npm run bench
+```
+
+Pass options after `--` to test different worker counts, motion blur, or save the output MP4:
+
+```powershell
+npm run bench -- --workers 4 --subframes 4 -o motion-reel-out.mp4
+```
+
+On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`.
+
+### Reference GPU numbers
 
 Measured on one machine: Windows 11, NVIDIA GeForce RTX 5060 (driver 617.42), Intel Core i5-12400F (12 threads), 32 GB RAM, Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build). Page `examples/dom-motion.html`, `h264_nvenc` at QP 14, Electron runtime already downloaded. Wall times include browser or Electron startup. Results on other GPUs and pages will differ.
 

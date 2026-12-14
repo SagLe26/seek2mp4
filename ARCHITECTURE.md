@@ -1,43 +1,49 @@
-# Architecture
+﻿# Architecture
 
-`seek2mp4` separates orchestration (Node.js) from GPU capture, accumulation, and encoding (Electron worker processes).
+`seek2mp4` separates orchestration (Node.js) from GPU capture, accumulation, and encoding (Electron worker host + native Direct3D 11 / NVENC addon, with automatic WebGL2 fallback).
 
-## Process model
+## Process & GPU model
 
 1. **Orchestrator (`src/index.ts`, `src/pool.ts`)**:
-   - Validates options, resolves `ffmpeg` and `electron`, probes `h264_nvenc` when `encoder === 'auto'`.
-   - Partitions the timeline `[0, duration)` into canonical segments of `segmentSeconds` frames starting at frame 0.
-   - Starts a loopback TCP server (`127.0.0.1`, ephemeral port, 128-bit random `ipcToken`) and spawns `workers` persistent Electron processes (`electron/worker.cjs`).
-   - Dispatches segments in longest-processing-time-first order. When all segments finish, concatenates them with `ffmpeg -f concat -safe 0 -c copy -movflags +faststart`.
+   - Validates options, resolves `ffmpeg` and `electron`, and checks native NVENC (`hasNativeNvenc()`) or `probeNvenc(ffmpegBin)` when `encoder === 'auto'`.
+   - Partitions `[0, duration)` into canonical segments of `segmentSeconds` frames starting at frame 0.
+   - Starts a loopback TCP server (`127.0.0.1`, ephemeral port, 128-bit random `ipcToken`) and partitions segments into contiguous per-worker queues with tail work-stealing (keeping sequential `<video>` decoders on contiguous GOPs while maintaining load balance).
+   - When `native/seek2mp4_gpu.node` is available and `SEEK2MP4_BACKEND !== 'webgl'`, host mode is chosen from the workload (`shouldUseSharedHost`): with `workers >= 2` and `subframes >= 3`, spawns one Electron process per worker to avoid saturating Chromium's single GPU/Browser process; for `subframes < 3`, spawns a **single Electron host process** hosting `workers` isolated `BrowserWindow` slots (`partition: 'seek2mp4-slot-' + i` gives each slot its own isolated Renderer process while sharing one Browser process, one Chromium GPU process, one D3D11 device, and precompiled DXBC shaders). `SEEK2MP4_MULTI_PROCESS=1` forces multi-process and `SEEK2MP4_MULTI_PROCESS=0` forces the shared host.
+   - Gives every Electron process a fresh `userDataDir`, but links its Chromium cache folders as directory junctions into a persistent cache set (`src/cache.ts`). The linked folders are the HTTP `Cache`, `Code Cache`, `GPUCache` and Dawn caches of each slot partition, plus the profile-level `GrShaderCache`, `ShaderCache` and `GPUPersistentCache`. The cache root is `%LOCALAPPDATA%\seek2mp4\chromium-cache`; `SEEK2MP4_CACHE_DIR=<dir>` moves it and `SEEK2MP4_CACHE_DIR=off` disables it. Each running Electron process locks its own set (`set-<n>.lock` holds `pid:token`; a lock whose owner process is gone is reclaimed) and releases it after the process exits. Slots then use `persist:seek2mp4-slot-<i>` partitions, and the HTTP cache is capped with `--disk-cache-size` (64 MB per partition). Cookies, storage and service workers are not linked, so every render still starts from an empty profile; remote assets follow normal HTTP caching rules.
+   - When segments finish, either streams raw `.h264` Annex-B segments directly into one `ffmpeg -f h264 -r <fps> -i pipe:0 -c:v copy -movflags +faststart` mux pass (Direct NVENC path) or concatenates `.mp4` segments with `-f concat -safe 0 -c copy -movflags +faststart`.
 
-2. **Electron worker (`electron/worker.cjs`)**:
-   - Owns two hidden `BrowserWindow` instances:
-     - **Source (`src`)**: Offscreen window (`W x (H + 1)`, DPR 1, `offscreen: { useSharedTexture: true }`, `preload.cjs`).
-     - **Accumulator (`acc`)**: Hidden WebGL2 window (`acc.html`, `nodeIntegration: true`).
-   - Connects to the orchestrator over loopback TCP, emits `__SEEK2MP4_EVENT__ ` JSON lines on `stdout`, and relays shared textures from `src`'s `paint` event to `acc` via `sharedTexture.importSharedTexture` / `sendSharedTexture`.
-   - Tracks every captured texture token and enforces zero leaks at segment boundaries.
+2. **Electron worker host (`electron/worker.cjs`, `electron/native-acc.cjs`)**:
+   - Each slot opens an offscreen source `BrowserWindow` (`W x (H + 1)`, DPR 1, `offscreen: { useSharedTexture: true }`, `preload.cjs`) and kicks off `wc.loadURL(cfg.url)` first so page/font/media-header loading overlaps with D3D11/NVENC initialization.
+   - **Native D3D11 + Direct NVENC path (default on Windows when `native/seek2mp4_gpu.node` is built)**:
+     - Opens Electron's shared NT texture handle (`e.texture.textureInfo.handle.ntHandle`) directly in-process via `ID3D11Device1::OpenSharedResource1` — zero second renderer process, zero ANGLE/WebGL2, zero `sendSharedTexture` IPC, zero `texSubImage2D` copy.
+     - Reads the 8x1 px RGB consensus marker row (`y = H`), accumulates subframes in `DXGI_FORMAT_R16G16B16A16_UINT` via precompiled CS 5.0 DXBC compute shaders (`scripts/build-native.mjs` compiles with `fxc.exe` at build time), and packs deterministic PCG3D-dithered BT.709 TV-range YUV directly into a 6-slot GPU-resident `DXGI_FORMAT_NV12` texture ring (`R8_UNORM` Y UAV + `R8G8_UNORM` UV UAV).
+     - On NVIDIA GPUs with `encoder === 'nvenc'` (and `SEEK2MP4_NVENC !== 'ffmpeg'`), registers the `NV12` textures directly with `nvEncodeAPI64.dll` (`NV_ENC_DEVICE_TYPE_DIRECTX`, H.264 High, P4 HQ default / `SEEK2MP4_NVENC_PRESET`, ConstQP, IPPP, spatial AQ, BT.709 TV VUI, `repeatSPSPPS = 1`) and encodes on a **dedicated per-Engine C++ background NVENC thread** (`ID3D10Multithread::SetMultithreadProtected(TRUE)` + per-slot `D3D11_QUERY_EVENT` fences) so multiple workers saturate all hardware NVENC engines concurrently with zero main-thread blocking. `getGpuCapabilities()` queries `nvml.dll` to auto-scale default worker counts to the GPU's total NVENC engine count (`SEEK2MP4_NVENC_ENGINES=<n>` override). Between segments, `nvEncReconfigureEncoder(resetEncoder = 1, forceIDR = 1)` resets session state to guarantee byte-identical output across worker counts.
+     - **Hardware NVOF motion blur (`--nvof` / `blurMode: 'optical-flow'`)**: loads `nvofapi64.dll` (D3D11 API v5.0, `NV_OF_PERF_LEVEL_MEDIUM` default / `SEEK2MP4_NVOF_PERF`, 4x4 grid, `disableTemporalHints = 1`), captures 1 frame per step (+1 segment lookahead frame matching the next segment's first frame), runs hardware optical flow with WDDM cross-engine fencing followed by precompiled HLSL compute passes (warp-consistency + bidirectional motion-evidence flow cleaning, separable max-velocity dilation, and 16-tap bilinear disocclusion-aware directional blur + PCG3D dither + BT.709 NV12/YUV packing), and resets the NVOF session cleanly between segments for byte-identical determinism across worker counts.
+     - For `--encoder x264`, non-NVIDIA GPUs, or `SEEK2MP4_NVENC=ffmpeg`, packs BT.709 TV-range YUV420p via HLSL Compute into a 6-slot async D3D11 staging ring and pipes to `ffmpeg`.
+     - Releases each Electron shared texture only after its `D3D11_QUERY_EVENT` signals GPU shader completion, enforcing zero leaks at every segment boundary.
+   - **Atlas mode (`--atlas`, `electron/atlas.html`, `electron/atlas-grid.cjs`)**: with `subframes >= 2`, the source window is `cols * W x rows * (H + 1)` and loads `atlas.html`, which holds one same-origin `<iframe>` per cell (row-major, no gaps). `chooseAtlasGrid` picks the largest cell count up to 8 that divides `subframes` and fits 8192 px per side and 17 Mpx, in the layout with the shortest longest side. `nodeIntegrationInSubFrames` runs `preload.cjs` in every cell for the seek adapters; only the top frame drives the capture loop. The worker prepares every cell like a normal page (`window.ready`, adapter, fonts, size CSS, marker divs) and sets the host's `window.__mk` / `__mk2` to objects that write every cell's marker, so the run loop is unchanged: it receives `times` grouped into steps of `cells` subframes (cell `k` of step `i` shows subframe `i * cells + k`) and `sub = subframes / cells` paints per frame, and the host's `window.seek(arr)` seeks every cell in one task. The native engine (`init(..., cols, rows)`) checks the size of the whole grid, reads all cell markers into one `MK x cells` staging texture and accepts a paint only when they agree, and `AccumCS` sums all cells of a paint in one dispatch. Integer sums do not depend on order, so pages without gradients render byte-identical to normal mode.
+   - Before each segment the slot seeks to its first frame and waits for two page frames. Slots in one host take turns for their first warm-up: twice, two slots starting within ~30 ms left one page's compositor stalled for good. If that wait or the reset between segments produces no frame for 30 s, the worker fails with a `stalled` error instead of waiting forever.
+   - **WebGL2 fallback path (`electron/acc.html`, used when `SEEK2MP4_BACKEND=webgl` or native addon is unavailable)**:
+     - Hidden WebGL2 `BrowserWindow` receiving shared textures over a serialized FIFO `sharedTexture.sendSharedTexture` chain, using async PBO marker/YUV readbacks with `node:timers` fence polling and a direct `sub === 1` YUV shader.
 
-3. **Source renderer (`electron/preload.cjs`)**:
-   - Runs a bounded run-ahead controller (`maxInFlight = 2`, cap 4).
-   - Calls `window.seek(t)` (awaiting if it returns a `Promise`), then paints a 24-bit marker `(epoch << 20) | seqId` into an 8x1 px non-composited `<div id="__mk">` at `y = H`.
-   - Handles `captured`, `copied`, `ack`, `rewind`, and `abort` control messages.
-
-4. **WebGL2 accumulator (`electron/acc.html`)**:
-   - Imports each shared texture as a `VideoFrame`, uploads it to a ring-buffered `RGBA8` texture, and reads back the 8x1 px marker row via a PBO + `gl.fenceSync` (or synchronously at barriers).
-   - Releases the `VideoFrame` and `importedSharedTexture` only after the GPU fence signals.
+3. **Source renderer (`electron/preload.cjs`, `electron/media-seek.cjs`)**:
+   - Runs a bounded, adaptive `requestAnimationFrame`-pipelined run-ahead controller (`maxInFlight = 3`, cap 8) that commits at most one `window.seek(t)` per `BeginMainFrame` with AIMD rewind backoff down to lockstep when needed.
+   - Resolves the page seek driver via `electron/media-seek.cjs` (`window.seek(t)` first, then Remotion `remotion_setFrame`, Hyperframes `__hf.seek` / `seekTo`, or an automatic HTML5 `<video>` + Web Animations driver backed by a zero-dependency ISO-BMFF demuxer and WebCodecs hardware sequential `VideoDecoder` with synchronous lookahead).
+   - Calls `window.seek(t)` (awaiting if it returns a `Promise`), then paints a 24-bit little-endian RGB marker `(epoch << 20) | seqId` into an 8x1 px non-composited `<div id="__mk">` at `y = H`.
 
 ## Marker protocol & epoch rewind
 
 Chromium's offscreen `paint` events can arrive out of order, duplicate a prior frame, or skip an intermediate frame under load. To guarantee exact subframe ordering:
 
 - The marker encodes a 4-bit `epoch` and a 20-bit 1-based `seqId` in the RGB channels of `#__mk` (`8x1` px at `y = H`).
-- `decodeMarker` requires exact RGB consensus across all 8 pixels; any disagreement rejects the frame as stale.
+- Marker decoding requires exact RGB consensus across all 8 pixels; any disagreement rejects the frame as stale.
 - If `id < nextExpected` or `ep !== epoch`, the frame is ignored.
-- If `id > nextExpected`, `acc` discards the partial frame accumulation, increments `epoch = (epoch + 1) & 0xf`, and sends a `rewind` message to `src` to restart the current frame cleanly.
+- If `id > nextExpected`, the accumulator discards the partial frame, increments `epoch = (epoch + 1) & 0xf`, and sends a `rewind` message to `src` to restart the current frame cleanly.
 
 ## Accumulation and colour math
 
-1. **Subframe accumulation (`addP`)**: Each verified subframe is converted to exact integer 8-bit values (`floor(texel * 255.0 + 0.5)`) and additively blended (`GL_ONE, GL_ONE`) into an `RGBA32F` accumulation buffer. A per-frame bitmask verifies every subframe `0..sub-1` is accumulated exactly once.
-2. **Rounding & dither (`yuvFinP`)**: The integer sum is rounded with `(sum + (sub >> 1)) / sub` (matching integer box-filter rounding). A static, deterministic `{-1, 0, +1}` per-channel dither derived from a 3D PCG hash (`uSeed = 1701`) is added before clamping to `[0, 255]`.
-3. **BT.709 TV-range YUV420p packing**: The same shader packs Y (`[16, 235]`), U (`[16, 240]`), and V (`[16, 240]`) planes into an `R8` texture of size `W x (H * 3 / 2)` using 2x2 box-averaged chroma and BT.709 coefficients.
-4. **Async PBO readback & pipe**: A 2-slot `PIXEL_PACK_BUFFER` ring reads back packed YUV frames asynchronously via `gl.fenceSync` and streams them through a pooled buffer ring into `ffmpeg`'s `stdin`.
+Both the Native D3D11 HLSL Compute backend and the WebGL2 `acc.html` fallback implement identical bit-for-bit integer/float math (verified by `test/render.test.mjs`):
+
+1. **Subframe accumulation**: Each verified subframe is converted to exact integer 8-bit values (`floor(texel * 255.0 + 0.5)`) and summed into an accumulation texture (`R16G16B16A16_UINT` in D3D11, `RGBA32F` in WebGL2). A per-frame bitmask verifies every subframe `0..sub-1` is accumulated exactly once.
+2. **Rounding & dither**: The integer sum is rounded with `(sum + (sub >> 1)) / sub`. A static, deterministic `{-1, 0, +1}` per-channel dither derived from a 3D PCG hash (`uSeed = 1701`) is added before clamping to `[0, 255]`.
+3. **BT.709 TV-range YUV**: Luma Y (`[16, 235]`) and 2x2 box-averaged chroma U/V (`[16, 240]`) are computed with identical BT.709 TV coefficients and written directly into `DXGI_FORMAT_NV12` (Direct NVENC) or packed planar YUV420p (`ffmpeg`).

@@ -1,23 +1,30 @@
 'use strict';
 const hasElectron = typeof process !== 'undefined' && Boolean(process.versions && process.versions.electron);
 const ipcRenderer = hasElectron ? require('electron').ipcRenderer : null;
+const mediaSeek = hasElectron ? require('./media-seek.cjs') : null;
 
 // Production run-ahead & rewind state controller (pure & exported for unit testing).
 // Enforces: 0 <= inFlight <= effectiveInFlight <= maxInFlight, epoch monotonicity,
 // and lockstep fallback on repeated same-frame rewinds.
-const MAX_IN_FLIGHT_CAP = 4;
+const MAX_IN_FLIGHT_CAP = 8;
+// 3, not 5: dom-motion sub=8 (2 s, 1 worker) busiest time ~2.75 s -> ~1.6 s; motion-reel
+// at preset P1 with 2 workers is ~3% slower (2.86 vs 2.76 s). Bytes do not depend on depth.
+const DEFAULT_MAX_IN_FLIGHT = 3;
+const CLEAN_ACKS_PER_RECOVERY = 64;
 
 function createRunAheadController(opts = {}) {
-  const maxInFlight = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(opts.maxInFlight) || 2));
+  const maxInFlight = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(opts.maxInFlight) || DEFAULT_MAX_IN_FLIGHT));
   let epoch = (Number(opts.initialEpoch) || 0) & 0xf;
   let awaitingPaint = false;
   let lastSentId = 0;
   let rewinds = 0;
   let sameFrameRewinds = 0;
   let lastRewindId = -1;
+  let adaptiveCap = maxInFlight;
+  let cleanAcksSinceRewind = 0;
   const inFlight = [];
 
-  const effectiveInFlight = () => (sameFrameRewinds >= 2 ? 1 : maxInFlight);
+  const effectiveInFlight = () => (sameFrameRewinds >= 2 ? 1 : adaptiveCap);
 
   const assertBoundedFlight = () => {
     const cap = effectiveInFlight();
@@ -32,12 +39,20 @@ function createRunAheadController(opts = {}) {
     && !ctx.isBarrier
   );
 
-  const canPump = (ctx = {}) => (
-    !ctx.busy
-    && !awaitingPaint
-    && inFlight.length < effectiveInFlight()
-    && Boolean(ctx.canPaint)
-  );
+  // Inside requestAnimationFrame (one call per Chromium BeginMainFrame), Blink will not
+  // coalesce distinct seeks into the same frame, so we can overlap Blink layout/paint
+  // with GPU raster/CopyOutput/accumulation without draining the pipeline every subframe.
+  const canPipelineRaf = () => effectiveInFlight() > 1 && sameFrameRewinds === 0;
+
+  const canPump = (ctx = {}) => {
+    const needPaintWait = ctx.inRaf ? !canPipelineRaf() : true;
+    return (
+      !ctx.busy
+      && (!needPaintWait || !awaitingPaint)
+      && inFlight.length < effectiveInFlight()
+      && Boolean(ctx.canPaint)
+    );
+  };
 
   const onSent = (item, trackInFlight = true) => {
     if (trackInFlight) {
@@ -75,12 +90,20 @@ function createRunAheadController(opts = {}) {
     if (pos !== -1) inFlight.splice(pos, 1);
     if (msg.id === lastSentId) awaitingPaint = false;
     if (msg.id > lastRewindId) sameFrameRewinds = 0;
+    if (adaptiveCap < maxInFlight) {
+      cleanAcksSinceRewind++;
+      if (cleanAcksSinceRewind >= CLEAN_ACKS_PER_RECOVERY) {
+        adaptiveCap = Math.min(maxInFlight, adaptiveCap + 1);
+        cleanAcksSinceRewind = 0;
+      }
+    }
     assertBoundedFlight();
     return { accepted: true, empty: inFlight.length === 0 };
   };
 
   const onRewind = (msg, sub) => {
     rewinds++;
+    cleanAcksSinceRewind = 0;
     epoch = (Number(msg.epoch) || 0) & 0xf;
     const rewindFrame = typeof msg.rewindFrame === 'number'
       ? msg.rewindFrame
@@ -91,6 +114,13 @@ function createRunAheadController(opts = {}) {
     } else {
       lastRewindId = rewindId;
       sameFrameRewinds = 1;
+    }
+    // Step down run-ahead depth if rewinds recur under heavy GPU load (or unstable flags),
+    // down to lockstep (1) if frames keep dropping even at depth 2.
+    if (rewinds >= 2 && adaptiveCap > 2) {
+      adaptiveCap--;
+    } else if (rewinds >= 6 && adaptiveCap > 1) {
+      adaptiveCap = 1;
     }
     inFlight.length = 0;
     awaitingPaint = false;
@@ -110,6 +140,7 @@ function createRunAheadController(opts = {}) {
     get inFlight() { return inFlight; },
     effectiveInFlight,
     canEarlyUnblock,
+    canPipelineRaf,
     canPump,
     onSent,
     onCaptured,
@@ -124,7 +155,7 @@ function createRunAheadController(opts = {}) {
 const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   const times = Array.isArray(segCfg.times) ? segCfg.times : [];
   const sub = Number(segCfg.sub) || 1;
-  const maxInFlight = Number(segCfg.maxInFlight) || 2;
+  const maxInFlight = Number(segCfg.maxInFlight) || DEFAULT_MAX_IN_FLIGHT;
   if (times.length === 0) {
     resolve({ producerMs: 0, rewinds: 0, seekAvgMs: 0 });
     return;
@@ -134,6 +165,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let ackedIdx = 0;
   const ctrl = createRunAheadController({ maxInFlight, initialEpoch: segCfg.initialEpoch });
   let busy = false;
+  // When an async window.seek Promise resolves outside a rAF turn in pipelined mode,
+  // let the next BeginMainFrame paint that state before mutating the DOM for idx + 1.
+  let skipNextRaf = false;
   // The async window.seek call currently pending, for the stall message.
   let pendingSeek = { idx: -1, startedAt: 0 };
   let pokeCount = 0;
@@ -146,7 +180,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let lastAck = tStart;
 
   const schedulePump = () => {
-    if (finished || pumpScheduled) return;
+    if (finished || pumpScheduled || ctrl.canPipelineRaf()) return;
     pumpScheduled = true;
     queueMicrotask(() => {
       pumpScheduled = false;
@@ -172,17 +206,19 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     });
   };
 
-  const paintIdx = (idx) => {
+  const paintIdx = (idx, fromRaf) => {
     const a = performance.now();
     const res = window.seek(times[idx]);
     if (res && typeof res.then === 'function') {
       const myEpoch = ctrl.epoch;
       busy = true;
       pendingSeek = { idx, startedAt: a };
+      let sameRafMicrotask = Boolean(fromRaf);
       res.then(() => {
         seekTotalMs += performance.now() - a;
         busy = false;
         if (finished || myEpoch !== ctrl.epoch) return;
+        if (!sameRafMicrotask && ctrl.canPipelineRaf()) skipNextRaf = true;
         commitPaint(idx);
         nextIdx = idx + 1;
         lastProgress = performance.now();
@@ -195,6 +231,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       });
+      if (sameRafMicrotask) queueMicrotask(() => { sameRafMicrotask = false; });
       return false;
     }
     seekTotalMs += performance.now() - a;
@@ -251,6 +288,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       nextIdx = rw.rewindId - 1;
       ackedIdx = rw.rewindId - 1;
       pokeCount = 0;
+      skipNextRaf = false;
       lastAck = now;
       schedulePump();
     }
@@ -266,15 +304,18 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       cleanup();
       // A pending window.seek Promise means the page is stuck, not the capture pipeline.
       reject(new Error(busy
-        ? `window.seek(${Number(times[pendingSeek.idx].toFixed(6))}) returned a Promise that has not resolved after `
+        ? `window.seek(${Array.isArray(times[pendingSeek.idx]) ? JSON.stringify(times[pendingSeek.idx]) : Number(times[pendingSeek.idx].toFixed(6))}) returned a Promise that has not resolved after `
           + `${Math.round((now - pendingSeek.startedAt) / 1000)} s (subframe ${pendingSeek.idx + 1}/${times.length}). `
           + 'An async window.seek must resolve for every t.'
         : 'seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
       return;
     }
-    if (ctrl.canPump({ busy, canPaint: nextIdx < times.length })) {
+    const inRaf = fromImmediate !== true;
+    if (skipNextRaf && inRaf) {
+      skipNextRaf = false;
+    } else if (ctrl.canPump({ busy, canPaint: nextIdx < times.length, inRaf })) {
       try {
-        const sync = paintIdx(nextIdx);
+        const sync = paintIdx(nextIdx, inRaf);
         if (sync) {
           nextIdx++;
           lastProgress = now;
@@ -296,6 +337,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         nextIdx = ackedIdx;
         ctrl.inFlight.length = 0;
         pokeCount = 0;
+        skipNextRaf = false;
         ctrl.clearAwaiting();
       }
       lastProgress = now;
@@ -307,7 +349,23 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 });
 
 if (typeof window !== 'undefined') {
-  window.__runSegment = runSegmentImpl;
+  // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
+  // frame drives the capture loop.
+  if (window === window.top) window.__runSegment = runSegmentImpl;
+  let activeSeekAdapter = null;
+  window.__seek2mp4InstallAdapter = async (opts) => {
+    if (!mediaSeek) return { installed: typeof window.seek === 'function', driver: typeof window.seek === 'function' ? 'window.seek' : null };
+    if (activeSeekAdapter) return { installed: true, driver: activeSeekAdapter.driver };
+    const res = await mediaSeek.installSeekAdapter(opts);
+    if (res && res.installed) activeSeekAdapter = res;
+    return { installed: Boolean(res && res.installed), driver: res ? res.driver : null };
+  };
+  window.__seek2mp4CleanupAdapter = () => {
+    if (activeSeekAdapter) {
+      try { activeSeekAdapter.destroy(); } catch {}
+      activeSeekAdapter = null;
+    }
+  };
 }
 
 if (typeof module !== 'undefined' && module.exports) {

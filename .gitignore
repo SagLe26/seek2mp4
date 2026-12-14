@@ -2,4 +2,6 @@ node_modules/
 dist/
 .tmp/
 *.mp4
+!examples/motion-reel/reel.mp4
 .agent-dispatch/
+test-results/

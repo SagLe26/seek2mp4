@@ -1,0 +1,515 @@
+﻿'use strict';
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+
+// Native D3D11 + HLSL Compute + Direct NVENC accumulator wrapper running directly inside worker.cjs.
+// Zero-copy path (encoder === 'nvenc' on NVIDIA): OpenSharedResource1 -> HLSL NV12 Compute
+// -> NVENC hardware H.264 directly in VRAM -> .h264 Annex-B segment file (no PCIe YUV round-trip,
+// no per-segment ffmpeg spawn). Falls back cleanly to D3D11 YUV420p staging -> ffmpeg (x264 / non-NVIDIA).
+
+function tryLoadNativeAddon() {
+  if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return null;
+  const addonPath = path.resolve(__dirname, '..', 'native', 'seek2mp4_gpu.node');
+  try {
+    return require(addonPath);
+  } catch {
+    return null;
+  }
+}
+
+function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, hasPendingGpu }) {
+  const pool = [];
+  for (let i = 0; i < poolSize; i++) pool.push(Buffer.allocUnsafe(frameBytes));
+  const queue = [];
+  let writePaused = false;
+  let inFlightWrites = 0;
+  let aborted = false;
+  let drainEpoch = 0;
+  const idleResolvers = [];
+
+  const borrow = () => (pool.length > 0 ? pool.pop() : Buffer.allocUnsafe(frameBytes));
+  const release = (buf) => {
+    if (buf && buf.length === frameBytes && pool.length < poolSize) pool.push(buf);
+  };
+  const maybeResolveIdle = () => {
+    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+      while (idleResolvers.length > 0) {
+        const fn = idleResolvers.shift();
+        try { fn(); } catch {}
+      }
+    }
+  };
+  const pump = () => {
+    if (aborted || isDeferred()) return;
+    while (!writePaused && queue.length > 0 && !aborted) {
+      const w = queue[0];
+      const stream = getStream();
+      if (isClosed() || !stream || !stream.writable) {
+        queue.shift();
+        release(w.buf);
+        if (w.onDone) { const cb = w.onDone; w.onDone = null; cb(); }
+        continue;
+      }
+      queue.shift();
+      inFlightWrites++;
+      const ok = stream.write(w.buf, () => {
+        inFlightWrites--;
+        release(w.buf);
+        maybeResolveIdle();
+      });
+      if (w.onDone) { const cb = w.onDone; w.onDone = null; cb(); }
+      if (!ok) {
+        writePaused = true;
+        const myEpoch = drainEpoch;
+        stream.once('drain', () => {
+          if (myEpoch !== drainEpoch) return;
+          writePaused = false;
+          pump();
+          maybeResolveIdle();
+        });
+        break;
+      }
+    }
+    maybeResolveIdle();
+  };
+  const enqueue = (buf, onDone) => {
+    if (aborted) {
+      release(buf);
+      if (onDone) { try { onDone(); } catch {} }
+      return;
+    }
+    queue.push({ buf, onDone: onDone || null });
+    pump();
+  };
+  const abort = () => {
+    aborted = true;
+    drainEpoch++;
+    while (queue.length > 0) {
+      const w = queue.shift();
+      release(w.buf);
+      if (w.onDone) { const cb = w.onDone; w.onDone = null; try { cb(); } catch {} }
+    }
+    writePaused = false;
+    maybeResolveIdle();
+  };
+  const reset = () => {
+    aborted = false;
+    drainEpoch++;
+    writePaused = false;
+  };
+  const waitIdle = () => {
+    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      idleResolvers.push(resolve);
+      maybeResolveIdle();
+    });
+  };
+  return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
+}
+
+function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal }) {
+  const addon = tryLoadNativeAddon();
+  if (!addon) return null;
+
+  const wantDirectNvenc = encoder === 'nvenc'
+    && String(process.env.SEEK2MP4_NVENC || '').toLowerCase() !== 'ffmpeg';
+  const wantNvof = blurMode === 'optical-flow';
+  const shutterNum = Number.isFinite(Number(shutter)) ? Number(shutter) : 0.5;
+
+  let initRes;
+  try {
+    initRes = addon.init(
+      W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
+      Number(fps) || 60, Number(qp) || 14,
+      atlasCols, atlasRows,
+      wantNvof ? 1 : 0, shutterNum
+    );
+  } catch (err) {
+    if (wantNvof) throw err;
+    return null;
+  }
+  if (!initRes || !initRes.ok) return null;
+
+  const engineId = initRes.id;
+  const yuvBytes = initRes.yuvBytes;
+  const gpuRenderer = initRes.gpuRenderer;
+  const nvencActive = Boolean(initRes.nvencActive);
+  const nvofActive = Boolean(initRes.nvofActive);
+
+  let ff = null;
+  let ffExit = null;
+  let ffErr = '';
+  let ffClosed = false;
+  let drainingFf = null;
+  let pendingFfmpegArgs = null;
+  let pendingFfmpegMeta = null;
+  let liveFfmpegCount = 0;
+  let activeFfEpoch = 0;
+  let currentSegIndex = 0;
+  let totalFrames = 0;
+  let lastProgressSent = 0;
+  let pollTimer = null;
+  let pendingYuvCount = 0;
+  let fatalError = null;
+  const heldTextureCallbacks = [];
+
+  const yuvRing = nvencActive ? null : createYuvRing({
+    frameBytes: yuvBytes,
+    poolSize: 10,
+    getStream: () => (ff ? ff.stdin : null),
+    isDeferred: () => Boolean(pendingFfmpegArgs && !ff),
+    isClosed: () => ffClosed,
+    hasPendingGpu: () => pendingYuvCount > 0
+  });
+
+  const cancelPoll = () => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const failFatal = (msg) => {
+    if (fatalError) return;
+    fatalError = String(msg);
+    cancelPoll();
+    if (onFatal) onFatal(fatalError);
+  };
+
+  const drainTexReleases = (blocking = false) => {
+    if (heldTextureCallbacks.length === 0) return;
+    const n = addon.pollTexReleases(engineId, blocking);
+    for (let i = 0; i < n && heldTextureCallbacks.length > 0; i++) {
+      const releaseFn = heldTextureCallbacks.shift();
+      try { releaseFn(); } catch {}
+    }
+  };
+
+  const drainYuv = (blockingOne = false) => {
+    if (!yuvRing) return 0;
+    let drained = 0;
+    while (pendingYuvCount > 0) {
+      const buf = yuvRing.borrow();
+      const got = addon.readYuvFrame(engineId, buf, blockingOne && drained === 0);
+      if (!got) {
+        yuvRing.release(buf);
+        break;
+      }
+      pendingYuvCount = Math.max(0, pendingYuvCount - 1);
+      drained++;
+      yuvRing.enqueue(buf);
+      if (blockingOne) break;
+    }
+    yuvRing.maybeResolveIdle();
+    return drained;
+  };
+
+  const schedulePoll = () => {
+    if (fatalError || pollTimer !== null) return;
+    if (pendingYuvCount === 0 && heldTextureCallbacks.length === 0) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (fatalError) return;
+      drainTexReleases(false);
+      if (!nvencActive) drainYuv(false);
+      if (pendingYuvCount > 0 || heldTextureCallbacks.length > 0) schedulePoll();
+    }, 1);
+  };
+
+  const spawnFfmpeg = (ffmpegArgs, segIndex, segEpoch) => {
+    if (liveFfmpegCount > 0 || ff || drainingFf) {
+      failFatal('seek2mp4 invariant violation: attempted concurrent ffmpeg spawn (live=' + liveFfmpegCount + ')');
+      return;
+    }
+    const errBox = { text: '' };
+    ffErr = '';
+    ffClosed = false;
+    const proc = spawn(ffmpegArgs[0], ffmpegArgs.slice(1), {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      windowsHide: true
+    });
+    proc.__errBox = errBox;
+    proc.__segEpoch = segEpoch;
+    proc.__segIndex = segIndex;
+    proc.__countedExit = false;
+    liveFfmpegCount++;
+    const markProcExited = () => {
+      if (!proc.__countedExit) {
+        proc.__countedExit = true;
+        liveFfmpegCount = Math.max(0, liveFfmpegCount - 1);
+      }
+    };
+    ff = proc;
+    if (proc.pid && onFfmpegSpawn) onFfmpegSpawn({ pid: proc.pid, segIndex, segEpoch });
+    proc.stderr.on('data', (chunk) => {
+      errBox.text += chunk.toString('utf8');
+      if (errBox.text.length > 16384) errBox.text = errBox.text.slice(-16384);
+      if (ff === proc && proc.__segEpoch === activeFfEpoch) ffErr = errBox.text;
+    });
+    let resolveExit = null;
+    let exitSettled = false;
+    const settleExit = (res) => {
+      markProcExited();
+      if (!exitSettled) {
+        exitSettled = true;
+        if (resolveExit) resolveExit(res);
+      }
+    };
+    ffExit = new Promise((resolve) => { resolveExit = resolve; });
+    proc.on('error', (err) => {
+      errBox.text += '\n' + (err?.message || String(err));
+      if (ff === proc) ffClosed = true;
+      settleExit({ code: -1, sig: null, err: errBox.text });
+    });
+    proc.on('close', (code, sig) => {
+      if (ff === proc) ffClosed = true;
+      settleExit({ code: code ?? -1, sig, err: errBox.text });
+    });
+    proc.stdin.on('error', () => {
+      if (ff === proc) ffClosed = true;
+    });
+  };
+
+  const beginSegment = ({ segIndex, segEpoch, frames, ffmpegArgs, rawH264Path, initialEpoch }) => {
+    cancelPoll();
+    drainTexReleases(true);
+    while (heldTextureCallbacks.length > 0) {
+      const fn = heldTextureCallbacks.shift();
+      try { fn(); } catch {}
+    }
+    if (yuvRing) {
+      yuvRing.abort();
+      if (ff && !ffClosed) { try { ff.kill(); } catch {} }
+      ff = null;
+      ffExit = null;
+      ffClosed = false;
+      yuvRing.reset();
+    }
+    pendingFfmpegArgs = null;
+    pendingFfmpegMeta = null;
+    pendingYuvCount = 0;
+    fatalError = null;
+
+    activeFfEpoch = typeof segEpoch === 'number' ? segEpoch : (activeFfEpoch + 1);
+    currentSegIndex = typeof segIndex === 'number' ? segIndex : currentSegIndex;
+    totalFrames = Number(frames) || 0;
+    lastProgressSent = 0;
+
+    const bRes = addon.beginSegment(
+      engineId,
+      totalFrames,
+      (Number(initialEpoch) || 0) & 0xf,
+      nvencActive ? String(rawH264Path || '') : ''
+    );
+    if (!bRes || !bRes.ok) {
+      return { ok: false, error: (bRes && bRes.error) || 'native beginSegment failed' };
+    }
+
+    if (!nvencActive) {
+      if (drainingFf) {
+        pendingFfmpegArgs = ffmpegArgs;
+        pendingFfmpegMeta = { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
+      } else if (Array.isArray(ffmpegArgs) && ffmpegArgs.length > 0) {
+        spawnFfmpeg(ffmpegArgs, currentSegIndex, activeFfEpoch);
+      }
+    }
+    return { ok: true, nvencActive };
+  };
+
+  const processPaint = (ntHandleBuf, releaseTextureFn) => {
+    if (fatalError) {
+      try { releaseTextureFn(); } catch {}
+      return { status: 'ignore' };
+    }
+    drainTexReleases(false);
+    if (!nvencActive) drainYuv(false);
+
+    let r = addon.processTexture(engineId, ntHandleBuf);
+    if (!nvencActive && r.status === 'need_drain') {
+      drainYuv(true);
+      r = addon.processTexture(engineId, ntHandleBuf);
+    }
+
+    if (r.holdTex) {
+      heldTextureCallbacks.push(releaseTextureFn);
+    } else {
+      try { releaseTextureFn(); } catch {}
+    }
+
+    if (r.status === 'fatal') {
+      failFatal(r.error || 'native D3D11 fatal error');
+      return r;
+    }
+    if (r.status === 'ok') {
+      pendingYuvCount = r.pendingYuv || 0;
+      drainTexReleases(false);
+      if (!nvencActive) drainYuv(false);
+      if (r.emitted) {
+        const now = performance.now();
+        if (r.frames === totalFrames || now - lastProgressSent >= 200) {
+          lastProgressSent = now;
+          if (onProgress) onProgress(r.frames);
+        }
+      }
+      if (pendingYuvCount > 0 || heldTextureCallbacks.length > 0) schedulePoll();
+    }
+    return r;
+  };
+
+  const finishAsyncDrain = async (segIndex, segEpoch) => {
+    const t0 = performance.now();
+    cancelPoll();
+    drainTexReleases(true);
+    while (heldTextureCallbacks.length > 0) {
+      const fn = heldTextureCallbacks.shift();
+      try { fn(); } catch {}
+    }
+
+    const stampEpoch = typeof segEpoch === 'number' ? segEpoch : activeFfEpoch;
+
+    if (nvencActive) {
+      const fRes = addon.finishNvencSegment(engineId);
+      const st = addon.getStats(engineId);
+      const flushMs = performance.now() - t0;
+      if (onDrainDone) {
+        onDrainDone({
+          segIndex,
+          segEpoch: stampEpoch,
+          code: fRes && fRes.ok ? 0 : 1,
+          sig: null,
+          err: fRes && fRes.ok ? '' : 'native NVENC segment flush failed',
+          drainMs: flushMs,
+          rawH264: true
+        });
+      }
+      return {
+        code: fRes && fRes.ok ? 0 : 1,
+        signal: null,
+        err: '',
+        fatalError,
+        frames: st.frames,
+        subframes: st.subframes,
+        paints: st.subframes,
+        rejectedStale: st.rejectedStale,
+        rewinds: st.rewinds,
+        captureGaps: 0,
+        markerDisagreements: st.markerDisagreements,
+        syncsCreated: 0,
+        syncsDeleted: 0,
+        syncsLive: 0,
+        accumMs: st.accumMs,
+        readMs: st.readMs,
+        drainMs: flushMs,
+        gpuRenderer: st.gpuRenderer || gpuRenderer,
+        finalEpoch: st.finalEpoch,
+        rawH264: true
+      };
+    }
+
+    const stBefore = addon.getStats(engineId);
+    pendingYuvCount = stBefore.pendingYuv || 0;
+    while (pendingYuvCount > 0) {
+      if (drainYuv(true) === 0) break;
+    }
+    await yuvRing.waitIdle();
+
+    const proc = ff;
+    const exitP = ffExit;
+    ff = null;
+    ffExit = null;
+    ffClosed = false;
+    if (proc && proc.stdin && proc.stdin.writable) {
+      try { proc.stdin.end(); } catch {}
+    }
+    const st = addon.getStats(engineId);
+    const entry = { segIndex, segEpoch: stampEpoch, proc, donePromise: null };
+    entry.donePromise = (exitP ? exitP : Promise.resolve({ code: 0, sig: null, err: '' })).then((exited) => {
+      const drainMs = performance.now() - t0;
+      if (drainingFf === entry) drainingFf = null;
+      if (onDrainDone) {
+        onDrainDone({
+          segIndex,
+          segEpoch: stampEpoch,
+          code: exited.code,
+          sig: exited.sig,
+          err: String(exited.err || '').slice(-2000),
+          drainMs,
+          rawH264: false
+        });
+      }
+      if (pendingFfmpegArgs && !ff && !fatalError) {
+        const args = pendingFfmpegArgs;
+        const meta = pendingFfmpegMeta || { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
+        pendingFfmpegArgs = null;
+        pendingFfmpegMeta = null;
+        spawnFfmpeg(args, meta.segIndex, meta.segEpoch);
+        yuvRing.pump();
+      }
+      return exited;
+    });
+    drainingFf = entry;
+
+    return {
+      code: 0,
+      signal: null,
+      err: '',
+      fatalError,
+      frames: st.frames,
+      subframes: st.subframes,
+      paints: st.subframes,
+      rejectedStale: st.rejectedStale,
+      rewinds: st.rewinds,
+      captureGaps: 0,
+      markerDisagreements: st.markerDisagreements,
+      syncsCreated: 0,
+      syncsDeleted: 0,
+      syncsLive: 0,
+      accumMs: st.accumMs,
+      readMs: st.readMs,
+      drainMs: performance.now() - t0,
+      gpuRenderer: st.gpuRenderer || gpuRenderer,
+      finalEpoch: st.finalEpoch,
+      rawH264: false
+    };
+  };
+
+  const waitDrainIdle = async () => {
+    if (drainingFf) await drainingFf.donePromise;
+    return true;
+  };
+
+  const abort = () => {
+    cancelPoll();
+    try { drainTexReleases(true); } catch {}
+    while (heldTextureCallbacks.length > 0) {
+      const fn = heldTextureCallbacks.shift();
+      try { fn(); } catch {}
+    }
+    pendingFfmpegArgs = null;
+    pendingFfmpegMeta = null;
+    if (yuvRing) yuvRing.abort();
+    if (ff && !ffClosed) { try { ff.kill(); } catch {} }
+    if (drainingFf && drainingFf.proc) { try { drainingFf.proc.kill(); } catch {} }
+  };
+
+  const destroy = () => {
+    abort();
+    try { addon.destroy(engineId); } catch {}
+  };
+
+  return {
+    gpuRenderer,
+    nvencActive,
+    nvofActive,
+    beginSegment,
+    processPaint,
+    finishAsyncDrain,
+    waitDrainIdle,
+    abort,
+    destroy
+  };
+}
+
+module.exports = { createNativeAccumulator, tryLoadNativeAddon };

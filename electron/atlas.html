@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; }
+  iframe { position: absolute; border: 0; margin: 0; padding: 0; display: block; }
+</style>
+</head>
+<body>
+<script>
+// Atlas host (--atlas): one copy of the page per cell, laid out row-major in a
+// cols x rows grid of w x h cells (h includes the marker row). One paint of this window carries
+// one subframe per cell, so Chromium's per-paint cost is paid once for `cells` subframes.
+(() => {
+  const params = new URLSearchParams(location.search);
+  const cols = Number(params.get('cols'));
+  const rows = Number(params.get('rows'));
+  const w = Number(params.get('w'));
+  const h = Number(params.get('h'));
+  const src = params.get('src');
+  const cells = [];
+  const loaded = [];
+  for (let k = 0; k < cols * rows; k++) {
+    const f = document.createElement('iframe');
+    f.style.left = (k % cols) * w + 'px';
+    f.style.top = Math.floor(k / cols) * h + 'px';
+    f.style.width = w + 'px';
+    f.style.height = h + 'px';
+    loaded.push(new Promise((resolve) => f.addEventListener('load', resolve, { once: true })));
+    f.src = src;
+    document.body.appendChild(f);
+    cells.push(f);
+  }
+  window.__atlasCells = cells;
+  window.__atlasLoaded = Promise.all(loaded).then(() => cells.length);
+  // Cell k shows arg[k]; a number seeks every cell to the same time. Resolves after every cell
+  // when any cell's window.seek returns a Promise, and stays synchronous otherwise.
+  window.seek = (arg) => {
+    let pending = null;
+    for (let k = 0; k < cells.length; k++) {
+      const r = cells[k].contentWindow.seek(Array.isArray(arg) ? arg[k] : arg);
+      if (r && typeof r.then === 'function') (pending || (pending = [])).push(r);
+    }
+    return pending ? Promise.all(pending) : undefined;
+  };
+})();
+</script>
+</body>
+</html>

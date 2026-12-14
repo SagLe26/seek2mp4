@@ -6,6 +6,7 @@
 'use strict';
 const { sharedTexture, ipcRenderer } = require('electron');
 const { spawn } = require('node:child_process');
+const nodeTimers = require('node:timers');
 
 const MK = 8;
 const canvasEl = document.getElementById('c');
@@ -128,6 +129,65 @@ const locYuvH = gl.getUniformLocation(yuvFinP, 'uH');
 const locYuvSub = gl.getUniformLocation(yuvFinP, 'uSub');
 const locYuvSeed = gl.getUniformLocation(yuvFinP, 'uSeed');
 
+// Fast path for sub === 1: samples the RGBA8 capture texture directly into packed BT.709 YUV420p,
+// skipping the 133 MB/frame RGBA32F sumTex blend + read + clear round-trip with identical math.
+const yuvDirectP = createProgram(`#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D tex;
+uniform int uW;
+uniform int uH;
+uniform uint uSeed;
+out float o;
+uvec3 pcg(uvec3 v){
+  v=v*1664525u+1013904223u;
+  v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  v^=v>>16u;
+  v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  return v;
+}
+vec3 sampleRgb(ivec2 p) {
+  vec3 q = floor(texelFetch(tex, p, 0).rgb * 255.0 + 0.5);
+  vec3 n = vec3(pcg(uvec3(uvec2(p), uSeed)) % 3u) - 1.0;
+  return clamp(q + n, 0.0, 255.0);
+}
+void main() {
+  ivec2 fc = ivec2(gl_FragCoord.xy);
+  int yBytes = uW * uH;
+  int halfW = uW >> 1;
+  int cBytes = halfW * (uH >> 1);
+  int off = fc.y * uW + fc.x;
+  if (off < yBytes) {
+    vec3 c = sampleRgb(fc);
+    float y = 16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b);
+    o = clamp(floor(y + 0.5), 16.0, 235.0) / 255.0;
+  } else if (off < yBytes + cBytes) {
+    int idx = off - yBytes;
+    int ux = (idx % halfW) * 2;
+    int uy = (idx / halfW) * 2;
+    vec3 c = 0.25 * (
+      sampleRgb(ivec2(ux, uy)) + sampleRgb(ivec2(ux + 1, uy)) +
+      sampleRgb(ivec2(ux, uy + 1)) + sampleRgb(ivec2(ux + 1, uy + 1))
+    );
+    float u = 128.0 + (-0.100644 * c.r - 0.338572 * c.g + 0.439216 * c.b);
+    o = clamp(floor(u + 0.5), 16.0, 240.0) / 255.0;
+  } else {
+    int idx = off - yBytes - cBytes;
+    int vx = (idx % halfW) * 2;
+    int vy = (idx / halfW) * 2;
+    vec3 c = 0.25 * (
+      sampleRgb(ivec2(vx, vy)) + sampleRgb(ivec2(vx + 1, vy)) +
+      sampleRgb(ivec2(vx, vy + 1)) + sampleRgb(ivec2(vx + 1, vy + 1))
+    );
+    float v = 128.0 + (0.439216 * c.r - 0.398942 * c.g - 0.040274 * c.b);
+    o = clamp(floor(v + 0.5), 16.0, 240.0) / 255.0;
+  }
+}`);
+const locDirTex = gl.getUniformLocation(yuvDirectP, 'tex');
+const locDirW = gl.getUniformLocation(yuvDirectP, 'uW');
+const locDirH = gl.getUniformLocation(yuvDirectP, 'uH');
+const locDirSeed = gl.getUniformLocation(yuvDirectP, 'uSeed');
+
 const mkTex = (fmt, w, h, linear = false) => {
   const t = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, t);
@@ -155,10 +215,10 @@ const vao = gl.createVertexArray();
 const mk = new Uint8Array(MK * 4);
 
 let W = 0, H = 0, yuvH = 0, sub = 8, ditherSeed = 1701;
-const MARKER_RING_SIZE = 2;
-const YUV_PBO_SLOTS = 2;
-const YUV_BUF_POOL_SIZE = 4;
-const MAX_LIVE_SYNCS = MARKER_RING_SIZE + YUV_PBO_SLOTS;
+let markerRingSize = 5;
+const YUV_PBO_SLOTS = 4;
+const YUV_BUF_POOL_SIZE = 6;
+let maxLiveSyncs = markerRingSize + YUV_PBO_SLOTS;
 const FENCE_WATCHDOG_MS = 5000;
 
 let sumTex = null, yuvTex = null, sumF = null, yuvF = null;
@@ -207,7 +267,7 @@ let lastProgressSent = 0;
 
 const cancelFencePoll = () => {
   if (pollTimer !== null) {
-    window.clearTimeout(pollTimer);
+    nodeTimers.clearTimeout(pollTimer);
     pollTimer = null;
   }
 };
@@ -257,8 +317,8 @@ const addTexToSum = (tex, weight = 1, subIdx = -1) => {
 };
 
 const createFenceSync = (kind) => {
-  if (syncsLive >= MAX_LIVE_SYNCS) {
-    failFatal('seek2mp4 WebGL fenceSync live bound exceeded (' + syncsLive + '/' + MAX_LIVE_SYNCS + ') on ' + kind);
+  if (syncsLive >= maxLiveSyncs) {
+    failFatal('seek2mp4 WebGL fenceSync live bound exceeded (' + syncsLive + '/' + maxLiveSyncs + ') on ' + kind);
     return null;
   }
   const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -627,8 +687,10 @@ ipcRenderer.on('init', (_event, cfg) => {
     ditherSeed = cfg.ditherSeed >>> 0;
     yuvBytes = W * yuvH;
 
+    markerRingSize = Math.max(2, Math.min(8, Number(cfg.markerRingSize) || 5));
+    maxLiveSyncs = markerRingSize + YUV_PBO_SLOTS;
     markerSlots = [];
-    for (let i = 0; i < MARKER_RING_SIZE; i++) {
+    for (let i = 0; i < markerRingSize; i++) {
       const tex = mkTex(gl.RGBA8, W, H + 1);
       const fbo = mkFbo(tex);
       const mkPbo = gl.createBuffer();
@@ -874,8 +936,9 @@ const pollFences = () => {
 const scheduleFencePoll = () => {
   if (fatalError || finishing) return;
   if (pollTimer !== null) return;
-  const delayMs = pendingMarkerQueue.length > 0 ? 4 : 8;
-  pollTimer = window.setTimeout(() => pollFences(), delayMs);
+  // Use Node's timer so Chromium's 4 ms HTML5 nested-timer clamp does not delay marker drains.
+  const delayMs = pendingMarkerQueue.length > 0 ? 1 : 4;
+  pollTimer = nodeTimers.setTimeout(() => pollFences(), delayMs);
 };
 
 const processIncomingTexture = (importedSharedTexture, extraData) => {
@@ -930,17 +993,41 @@ const processVerifiedFrame = (frameTex, mkBuf) => {
     return;
   }
 
-  addTexToSum(frameTex, 1, subInFrame);
-  if (fatalError) return;
-
-  nextExpected++;
-  subInFrame++;
-
   let yuvJob = null;
-  if (subInFrame === sub) {
+  if (sub === 1) {
+    nextExpected++;
     ipcRenderer.send('acc-ack', { status: 'copied', id, epoch });
-    yuvJob = emitFrameFromSum(sub, fullSubMask, sub);
-    subInFrame = 0;
+    const tRead = performance.now();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, yuvF);
+    gl.viewport(0, 0, W, yuvH);
+    gl.useProgram(yuvDirectP);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, frameTex);
+    gl.uniform1i(locDirTex, 0);
+    gl.uniform1i(locDirW, W);
+    gl.uniform1i(locDirH, H);
+    gl.uniform1ui(locDirSeed, ditherSeed);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    yuvJob = enqueueYuvPboReadback(tRead, 1);
+    framesEncoded++;
+    const now = performance.now();
+    if (framesEncoded === totalFrames || now - lastProgressSent >= 200) {
+      lastProgressSent = now;
+      ipcRenderer.send('acc-progress', { frame: framesEncoded });
+    }
+  } else {
+    addTexToSum(frameTex, 1, subInFrame);
+    if (fatalError) return;
+
+    nextExpected++;
+    subInFrame++;
+
+    if (subInFrame === sub) {
+      ipcRenderer.send('acc-ack', { status: 'copied', id, epoch });
+      yuvJob = emitFrameFromSum(sub, fullSubMask, sub);
+      subInFrame = 0;
+    }
   }
 
   sendAck({ status: 'ok', id, epoch, done: framesEncoded >= totalFrames }, yuvJob);

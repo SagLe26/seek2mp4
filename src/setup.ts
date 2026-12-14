@@ -10,7 +10,7 @@ import {
   resolveElectronBinary,
   resolveFfmpeg
 } from './env.js';
-import { probeNvenc } from './index.js';
+import { getGpuCapabilities, probeNvenc } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -145,6 +145,11 @@ export async function setup(options: SetupOptions = {}): Promise<boolean> {
     try {
       const renderer = await probeGpu(electronBin);
       log(`  ok    GPU ${renderer}`);
+      const caps = getGpuCapabilities();
+      if (caps.nvencAvailable || caps.nvofAvailable || caps.nvencEngines > 0) {
+        const nvofText = caps.nvofAvailable ? `yes (API ${caps.nvofApiVersion || 'ok'})` : 'no';
+        log(`        hardware: NVENC engines ${caps.nvencEngines} (${caps.nvencEnginesSource}), NVOF optical flow ${nvofText}`);
+      }
     } catch (err) {
       ok = false;
       log(`  FAIL  GPU\n${indent(errorMessage(err))}`);

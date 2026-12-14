@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
+import { getGpuCapabilities, render } from '../dist/index.js';
+import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
+const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
+const { chooseAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 
 function loadYuvBufferRing() {
   const html = fs.readFileSync(path.join(root, 'electron', 'acc.html'), 'utf8');
@@ -76,6 +83,38 @@ describe('run-ahead controller', () => {
     ctrl.onAck({ id: 2, epoch: 2 });
     assert.equal(ctrl.sameFrameRewinds, 0);
     assert.equal(ctrl.effectiveInFlight(), 2);
+  });
+
+  it('pipelines one commit per rAF up to effectiveInFlight and backs off adaptively on rewinds', () => {
+    const ctrl = createRunAheadController({ maxInFlight: 5, initialEpoch: 0 });
+    assert.equal(ctrl.effectiveInFlight(), 5);
+    assert.equal(ctrl.canPipelineRaf(), true);
+
+    ctrl.onSent({ id: 1, frame: 0, k: 0 }, true);
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: false }), false);
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), true);
+    for (let id = 2; id <= 5; id++) ctrl.onSent({ id, frame: 0, k: id - 1 }, true);
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), false);
+
+    ctrl.onRewind({ rewindId: 1, epoch: 1 }, 8);
+    assert.equal(ctrl.canPipelineRaf(), false);
+    assert.equal(ctrl.effectiveInFlight(), 5);
+    ctrl.onSent({ id: 1, frame: 0, k: 0 }, true);
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), false);
+
+    ctrl.onAck({ id: 1, epoch: 1 });
+    ctrl.onAck({ id: 2, epoch: 1 });
+    assert.equal(ctrl.canPipelineRaf(), true);
+    ctrl.onRewind({ rewindId: 9, epoch: 2 }, 8);
+    assert.equal(ctrl.effectiveInFlight(), 4);
+
+    for (let r = 3; r <= 6; r++) ctrl.onRewind({ rewindId: r * 8 + 1, epoch: r }, 8);
+    assert.equal(ctrl.effectiveInFlight(), 1);
+    assert.equal(ctrl.canPipelineRaf(), false);
+
+    for (let i = 0; i < 64; i++) ctrl.onAck({ id: 50 + i, epoch: 6 });
+    assert.equal(ctrl.effectiveInFlight(), 2);
+    assert.equal(ctrl.canPipelineRaf(), true);
   });
 });
 
@@ -148,5 +187,228 @@ describe('8-px marker consensus', () => {
     mk[5 * 4 + 1] = (g + 1) & 255;
     assert.equal(decodeMarker(mk), -1);
     assert.equal(getDisagreements(), 1);
+  });
+});
+
+describe('media-seek MP4 demuxer and object-fit geometry', () => {
+  it('computes contain, cover, and fill rects accurately', () => {
+    const contain = computeObjectFitRect('contain', 1920, 1080, 1000, 1000);
+    assert.equal(contain.dx, 0);
+    assert.equal(contain.dw, 1000);
+    assert.ok(Math.abs(contain.dh - 562.5) < 0.01);
+    assert.ok(Math.abs(contain.dy - 218.75) < 0.01);
+
+    const cover = computeObjectFitRect('cover', 1920, 1080, 1000, 1000);
+    assert.equal(cover.dx, 0);
+    assert.equal(cover.dy, 0);
+    assert.equal(cover.dw, 1000);
+    assert.equal(cover.dh, 1000);
+    assert.equal(cover.sw, 1080);
+    assert.equal(cover.sx, 420);
+
+    const fill = computeObjectFitRect('fill', 1920, 1080, 640, 480);
+    assert.deepEqual(fill, { sx: 0, sy: 0, sw: 1920, sh: 1080, dx: 0, dy: 0, dw: 640, dh: 480 });
+  });
+
+  it('parses ISO-BMFF video track metadata, avcC codec string, and sample timing tables', () => {
+    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0, 0); return b; };
+    const box = (type, ...parts) => {
+      const body = Buffer.concat(parts);
+      return Buffer.concat([u32(body.length + 8), Buffer.from(type, 'ascii'), body]);
+    };
+    const avcC = box('avcC', Buffer.from([1, 0x64, 0x00, 0x28, 0xff]));
+    const avc1Body = Buffer.alloc(78);
+    avc1Body.writeUInt16BE(1280, 24);
+    avc1Body.writeUInt16BE(720, 26);
+    const avc1 = box('avc1', avc1Body, avcC);
+    const stsd = box('stsd', u32(0), u32(1), avc1);
+    const stts = box('stts', u32(0), u32(1), u32(3), u32(1000));
+    const ctts = box('ctts', u32(0), u32(3), u32(1), u32(1000), u32(1), u32(0), u32(1), u32(2000));
+    const stsc = box('stsc', u32(0), u32(1), u32(1), u32(3), u32(1));
+    const stsz = box('stsz', u32(0), u32(0), u32(3), u32(100), u32(50), u32(75));
+    const stco = box('stco', u32(0), u32(1), u32(500));
+    const stss = box('stss', u32(0), u32(1), u32(1));
+    const stbl = box('stbl', stsd, stts, ctts, stsc, stsz, stco, stss);
+    const minf = box('minf', stbl);
+    const mdhd = box('mdhd', Buffer.alloc(12), u32(30000), u32(3000), Buffer.alloc(4));
+    const hdlr = box('hdlr', Buffer.alloc(8), Buffer.from('vide', 'ascii'), Buffer.alloc(12));
+    const mdia = box('mdia', mdhd, hdlr, minf);
+    const trak = box('trak', mdia);
+    const moov = box('moov', trak);
+
+    const track = parseMp4VideoTrack(moov);
+    assert.ok(track);
+    assert.equal(track.codec, 'avc1.640028');
+    assert.equal(track.codedWidth, 1280);
+    assert.equal(track.codedHeight, 720);
+    assert.equal(track.samples.length, 3);
+    assert.deepEqual(track.keyframeIndices, [0]);
+    assert.equal(track.samples[0].offset, 500);
+    assert.equal(track.samples[1].offset, 600);
+    assert.equal(track.samples[2].offset, 650);
+    assert.equal(track.samples[0].isKey, true);
+    assert.equal(track.samples[1].isKey, false);
+    assert.equal(track.samples[0].ptsUs, 0);
+    assert.equal(track.samples[1].ptsUs, 0);
+    assert.equal(track.samples[2].ptsUs, 100000);
+  });
+});
+
+describe('shouldUseSharedHost', () => {
+  it('uses shared host for subframes < 3 and multi-process for subframes >= 3 when unset', () => {
+    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true }), true);
+    assert.equal(shouldUseSharedHost({ workerCount: 4, subframes: 2, hasNativeAddon: true }), true);
+    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 3, hasNativeAddon: true }), false);
+    assert.equal(shouldUseSharedHost({ workerCount: 4, subframes: 8, hasNativeAddon: true }), false);
+  });
+
+  it('respects SEEK2MP4_MULTI_PROCESS=1 and =0 overrides', () => {
+    assert.equal(
+      shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true, multiProcessEnv: '1' }),
+      false
+    );
+    assert.equal(
+      shouldUseSharedHost({ workerCount: 4, subframes: 8, hasNativeAddon: true, multiProcessEnv: '0' }),
+      true
+    );
+  });
+
+  it('requires workerCount > 1, native addon, and non-webgl backend', () => {
+    assert.equal(shouldUseSharedHost({ workerCount: 1, subframes: 1, hasNativeAddon: true }), false);
+    assert.equal(shouldUseSharedHost({ workerCount: 1, subframes: 1, hasNativeAddon: true, multiProcessEnv: '0' }), false);
+    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: false, multiProcessEnv: '0' }), false);
+    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true, backend: 'webgl', multiProcessEnv: '0' }), false);
+  });
+});
+
+describe('chooseAtlasGrid', () => {
+  it('packs up to 8 subframes per paint in the layout with the shortest longest side', () => {
+    assert.deepEqual(chooseAtlasGrid(1080, 1920, 8), { cols: 4, rows: 2, cells: 8, steps: 1 });
+    assert.deepEqual(chooseAtlasGrid(1920, 1080, 8), { cols: 2, rows: 4, cells: 8, steps: 1 });
+    assert.deepEqual(chooseAtlasGrid(1080, 1920, 16), { cols: 4, rows: 2, cells: 8, steps: 2 });
+    assert.deepEqual(chooseAtlasGrid(1080, 1920, 6), { cols: 3, rows: 2, cells: 6, steps: 1 });
+    assert.deepEqual(chooseAtlasGrid(1920, 1080, 7), { cols: 1, rows: 7, cells: 7, steps: 1 });
+  });
+
+  it('uses fewer cells for large frames or a lower cap, and none when no grid fits', () => {
+    assert.deepEqual(chooseAtlasGrid(3840, 2160, 8), { cols: 1, rows: 2, cells: 2, steps: 4 });
+    assert.deepEqual(chooseAtlasGrid(1080, 1920, 8, 4), { cols: 2, rows: 2, cells: 4, steps: 2 });
+    assert.equal(chooseAtlasGrid(1080, 1920, 1), null);
+    assert.equal(chooseAtlasGrid(4000, 4000, 5), null);
+    for (const [W, H, sub] of [[1080, 1920, 8], [1920, 1080, 16], [3840, 2160, 8], [540, 960, 12]]) {
+      const g = chooseAtlasGrid(W, H, sub);
+      assert.equal(g.cols * g.rows, g.cells);
+      assert.equal(g.cells * g.steps, sub);
+      assert.ok(g.cols * W <= ATLAS_MAX_DIM && g.rows * (H + 1) <= ATLAS_MAX_DIM);
+      assert.ok(g.cells * W * (H + 1) <= ATLAS_MAX_PIXELS);
+    }
+  });
+});
+
+describe('persistent Chromium cache sets', () => {
+  const tmpRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-cache-test-'));
+
+  it('resolves the cache root from SEEK2MP4_CACHE_DIR or LOCALAPPDATA, and can be disabled', () => {
+    assert.equal(resolveCacheRoot({ LOCALAPPDATA: 'C:\\L' }), path.join('C:\\L', 'seek2mp4', 'chromium-cache'));
+    assert.equal(resolveCacheRoot({ SEEK2MP4_CACHE_DIR: 'some/dir' }), path.resolve('some/dir'));
+    for (const v of ['off', 'OFF', '0', 'none', 'false', 'no']) {
+      assert.equal(resolveCacheRoot({ SEEK2MP4_CACHE_DIR: v }), null, v);
+    }
+  });
+
+  it('gives each concurrent lease its own set and reuses released sets', () => {
+    const root = tmpRoot();
+    try {
+      const a = acquireCacheSet(root);
+      const b = acquireCacheSet(root);
+      assert.equal(path.basename(a.dir), 'set-0');
+      assert.equal(path.basename(b.dir), 'set-1');
+      a.release();
+      a.release();
+      const c = acquireCacheSet(root);
+      assert.equal(path.basename(c.dir), 'set-0');
+      b.release();
+      c.release();
+      assert.deepEqual(fs.readdirSync(root).filter((n) => n.endsWith('.lock')), []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims locks left by dead processes, by this process or old empty ones, but not live ones', () => {
+    const root = tmpRoot();
+    try {
+      const dead = spawnSync(process.execPath, ['-e', '']).pid;
+      fs.writeFileSync(path.join(root, 'set-0.lock'), `${dead}:old`);
+      fs.writeFileSync(path.join(root, 'set-1.lock'), `${process.pid}:crashed`);
+      fs.writeFileSync(path.join(root, 'set-2.lock'), `${process.ppid}:live`);
+      fs.writeFileSync(path.join(root, 'set-3.lock'), '');  // Its creator is still writing it.
+      fs.writeFileSync(path.join(root, 'set-4.lock'), '');
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(path.join(root, 'set-4.lock'), old, old);
+      const a = acquireCacheSet(root);
+      const b = acquireCacheSet(root);
+      const c = acquireCacheSet(root);
+      assert.deepEqual([a, b, c].map((l) => path.basename(l.dir)), ['set-0', 'set-1', 'set-4']);
+      assert.equal(fs.readFileSync(path.join(root, 'set-2.lock'), 'utf8'), `${process.ppid}:live`);
+      assert.equal(fs.readFileSync(path.join(root, 'set-3.lock'), 'utf8'), '');
+      assert.equal(fs.existsSync(path.join(root, 'reclaim.lock')), false);
+      // A lease never deletes a lock it no longer owns.
+      fs.writeFileSync(path.join(root, 'set-0.lock'), 'someone-else');
+      a.release();
+      assert.equal(fs.readFileSync(path.join(root, 'set-0.lock'), 'utf8'), 'someone-else');
+      b.release();
+      c.release();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('links profile cache folders so deleting the profile keeps the cache', () => {
+    const root = tmpRoot();
+    try {
+      const setDir = path.join(root, 'set-0');
+      const profile = path.join(root, 'profile');
+      fs.mkdirSync(profile);
+      assert.equal(linkProfileCaches(profile, setDir, [3, 5]), true);
+      fs.writeFileSync(path.join(profile, 'GrShaderCache', 'a.bin'), 'x');
+      fs.writeFileSync(path.join(profile, 'Partitions', 'seek2mp4-slot-5', 'Cache', 'b.bin'), 'y');
+      fs.rmSync(profile, { recursive: true, force: true });
+      assert.equal(fs.readFileSync(path.join(setDir, 'GrShaderCache', 'a.bin'), 'utf8'), 'x');
+      assert.equal(fs.readFileSync(path.join(setDir, 'part-1', 'Cache', 'b.bin'), 'utf8'), 'y');
+      assert.ok(fs.existsSync(path.join(setDir, 'part-0', 'Code Cache')));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GPU capabilities, NVOF validation, and multi-NVENC override', () => {
+  it('reports GPU capabilities and honors SEEK2MP4_NVENC_ENGINES override', () => {
+    const prev = process.env.SEEK2MP4_NVENC_ENGINES;
+    try {
+      delete process.env.SEEK2MP4_NVENC_ENGINES;
+      const caps = getGpuCapabilities();
+      assert.equal(typeof caps.gpuRenderer, 'string');
+      assert.equal(typeof caps.nvencAvailable, 'boolean');
+      assert.equal(typeof caps.nvencEngines, 'number');
+      assert.equal(typeof caps.nvofAvailable, 'boolean');
+      assert.ok(Array.isArray(caps.gpus));
+
+      process.env.SEEK2MP4_NVENC_ENGINES = '3';
+      const overridden = getGpuCapabilities();
+      assert.equal(overridden.nvencEngines, 3);
+      assert.equal(overridden.nvencEnginesSource, 'env');
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_NVENC_ENGINES;
+      else process.env.SEEK2MP4_NVENC_ENGINES = prev;
+    }
+  });
+
+  it('rejects invalid blurMode combinations early', async () => {
+    const base = { entry: 'page.html', output: 'out.mp4', width: 640, height: 480, fps: 30, duration: 1 };
+    await assert.rejects(() => render({ ...base, blurMode: 'bogus' }), /Invalid blurMode/);
+    await assert.rejects(() => render({ ...base, blurMode: 'optical-flow', atlas: true }), /Cannot combine blurMode "optical-flow"/);
+    await assert.rejects(() => render({ ...base, blurMode: 'optical-flow', subframes: 8 }), /Cannot combine blurMode "optical-flow"/);
   });
 });

@@ -42,6 +42,7 @@
   "files": [
     "dist",
     "electron",
+    "native",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -50,7 +51,9 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "tsc",
     "test": "npm run build && node --test \"test/*.test.mjs\"",
-    "prepublishOnly": "npm run clean && npm run build"
+    "bench": "npm run build && node scripts/bench.mjs",
+    "prepublishOnly": "npm run clean && npm run build",
+    "build:native": "node scripts/build-native.mjs"
   },
   "dependencies": {
     "electron": "45.0.0"

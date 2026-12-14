@@ -1,0 +1,172 @@
+﻿#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getGpuCapabilities, render } from '../dist/index.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
+
+function printHelp() {
+  console.log(`seek2mp4 default self-benchmark (examples/motion-reel/index.html)
+
+Usage:
+  npm run bench [-- [options]]
+  node scripts/bench.mjs [options]
+
+Options:
+  --entry <path>             HTML entry (default: examples/motion-reel/index.html)
+  --width <px>               Frame width (default: 1920)
+  --height <px>              Frame height (default: 1080)
+  --fps <n>                  Frames per second (default: 60)
+  --duration <sec>           Duration in seconds (default: 15)
+  --subframes <n>            Motion-blur subframes, 1-16 (default: 1)
+  --shutter <n>              Shutter angle fraction, 0-1 (default: 0.5)
+  --blur-mode <mode>         subframe | optical-flow (default: subframe)
+  --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
+  --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
+  --segment-seconds <sec>    Segment length in seconds (default: 2)
+  --atlas                    Paint up to 8 subframes at once (needs --subframes 2+)
+  --encoder <mode>           auto | nvenc | x264 (default: auto)
+  --ffmpeg <path>            Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
+  -o, --output <path>        Keep rendered MP4 at this path (default: temp file deleted after)
+  -h, --help                 Show this help
+`);
+}
+
+function parseArgs(argv) {
+  let entry = defaultEntry;
+  let width = 1920;
+  let height = 1080;
+  let fps = 60;
+  let duration = 15;
+  let subframes = 1;
+  let shutter = 0.5;
+  let blurMode = 'subframe';
+  let workers;
+  let segmentSeconds = 2;
+  let encoder = 'auto';
+  let ffmpegPath;
+  let output = '';
+  let atlas = false;
+
+  const take = (i, flag) => {
+    if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
+    return argv[i + 1];
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') { printHelp(); process.exit(0); }
+    else if (a === '--entry') entry = path.resolve(take(i++, a));
+    else if (a === '--width') width = Number(take(i++, a));
+    else if (a === '--height') height = Number(take(i++, a));
+    else if (a === '--fps') fps = Number(take(i++, a));
+    else if (a === '--duration') duration = Number(take(i++, a));
+    else if (a === '--subframes') subframes = Number(take(i++, a));
+    else if (a === '--shutter') shutter = Number(take(i++, a));
+    else if (a === '--blur-mode') blurMode = take(i++, a);
+    else if (a === '--nvof') blurMode = 'optical-flow';
+    else if (a === '--workers') workers = Number(take(i++, a));
+    else if (a === '--segment-seconds') segmentSeconds = Number(take(i++, a));
+    else if (a === '--encoder') encoder = take(i++, a);
+    else if (a === '--atlas') atlas = true;
+    else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
+    else if (a === '-o' || a === '--output') output = path.resolve(take(i++, a));
+    else throw new Error(`Unknown option: ${a}`);
+  }
+
+  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, ffmpegPath, output, atlas };
+}
+
+function printStatsTable(res) {
+  const cols = [
+    ['seg', (s) => String(s.segIndex)],
+    ['worker', (s) => String(s.worker)],
+    ['frames', (s) => String(s.frames)],
+    ['run ms', (s) => s.runMs.toFixed(0)],
+    ['seek avg ms', (s) => s.seekAvgMs.toFixed(2)],
+    ['accum ms', (s) => s.accumMs.toFixed(0)],
+    ['read ms', (s) => s.readMs.toFixed(0)],
+    ['overhead ms', (s) => s.overheadMs.toFixed(0)],
+    ['drain ms', (s) => s.drainMs.toFixed(0)],
+    ['rewinds', (s) => String(s.rewinds)]
+  ];
+  const rows = res.segmentStats.map((s) => cols.map(([, fn]) => fn(s)));
+  const widths = cols.map(([h], i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (cells) => cells.map((c, i) => c.padStart(widths[i])).join('  ');
+  console.log(line(cols.map(([h]) => h)));
+  for (const r of rows) console.log(line(r));
+  const busy = new Map();
+  for (const s of res.segmentStats) busy.set(s.worker, (busy.get(s.worker) ?? 0) + s.totalMs);
+  const busiest = Math.max(0, ...busy.values());
+  const secs = (ms) => `${(ms / 1000).toFixed(2)}s`;
+  console.log(
+    `Busiest worker: ${secs(busiest)} of ${secs(res.wallMs)} wall `
+    + `(startup, concat and idle: ${secs(Math.max(0, res.wallMs - busiest))})`
+  );
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const caps = getGpuCapabilities();
+  const effectiveWorkers = opts.workers ?? Math.max(2, caps.nvencEngines || 1);
+  const tmpDir = opts.output ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-bench-'));
+  const outPath = opts.output || path.join(tmpDir, 'bench.mp4');
+
+  const relEntry = path.relative(root, opts.entry) || opts.entry;
+  const blurLabel = opts.blurMode === 'optical-flow' ? `, nvof(shutter=${opts.shutter})` : '';
+  const nvLabel = caps.nvencEngines > 0 ? `, nvencEngines=${caps.nvencEngines}` : '';
+  console.log(
+    `Benchmarking ${relEntry} (${opts.width}x${opts.height} @ ${opts.fps} fps, `
+    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${nvLabel})`
+  );
+
+  try {
+    const res = await render({
+      entry: opts.entry,
+      output: outPath,
+      width: opts.width,
+      height: opts.height,
+      fps: opts.fps,
+      duration: opts.duration,
+      subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
+      shutter: opts.shutter,
+      blurMode: opts.blurMode,
+      workers: effectiveWorkers,
+      segmentSeconds: opts.segmentSeconds,
+      encoder: opts.encoder,
+      atlas: opts.atlas,
+      ffmpegPath: opts.ffmpegPath
+    });
+
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
+    const wallSec = res.wallMs / 1000;
+    const effFps = res.frames / wallSec;
+    const speedX = opts.duration / wallSec;
+    const totalSub = res.frames * (opts.blurMode === 'optical-flow' ? 1 : opts.subframes);
+    const weightedSeek = res.segmentStats.reduce((sum, s) => sum + s.seekAvgMs * s.subframes, 0) / Math.max(1, totalSub);
+    const totalRewinds = res.segmentStats.reduce((sum, s) => sum + s.rewinds, 0);
+
+    console.log('');
+    console.log(`GPU:      ${res.gpuRenderer}`);
+    console.log(`Result:   ${res.frames} frames (${totalSub} subframes, ${res.segments} segments, ${res.workers} workers, ${res.encoder})`);
+    console.log(`Wall:     ${wallSec.toFixed(2)}s  |  ${effFps.toFixed(1)} fps  |  ${speedX.toFixed(2)}x realtime`);
+    console.log(`Seek avg: ${weightedSeek.toFixed(2)} ms/subframe  |  Rewinds: ${totalRewinds}`);
+    console.log(`Output:   ${(res.outputBytes / (1024 * 1024)).toFixed(2)} MB  |  SHA-256: ${sha256}`);
+    if (opts.output) console.log(`Saved:    ${opts.output}`);
+    console.log('');
+    printStatsTable(res);
+  } finally {
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('Benchmark failed:', err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

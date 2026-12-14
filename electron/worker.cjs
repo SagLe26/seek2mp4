@@ -1,24 +1,27 @@
-'use strict';
+﻿'use strict';
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
+const { createNativeAccumulator } = require('./native-acc.cjs');
+const { chooseAtlasGrid } = require('./atlas-grid.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
-const emit = (obj) => {
+const emitRaw = (obj) => {
   try { process.stdout.write(EVENT_PREFIX + JSON.stringify(obj) + '\n'); } catch {}
 };
 
 const cfgPath = process.env.SEEK2MP4_CFG;
 if (!cfgPath) {
-  emit({ type: 'error', message: 'Missing SEEK2MP4_CFG environment variable' });
+  emitRaw({ type: 'error', message: 'Missing SEEK2MP4_CFG environment variable' });
   process.exit(1);
 }
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
-// or partial tile reuse under multi-process load), keeping output byte-identical across worker counts.
+// or partial tile reuse under load), keeping output byte-identical across worker counts.
 const compositorSyncArgs = cfg.probeEnvOnly
   ? []
   : [
@@ -26,7 +29,11 @@ const compositorSyncArgs = cfg.probeEnvOnly
       '--disable-new-content-rendering-timeout',
       '--disable-partial-raster'
     ];
-for (const arg of [...(cfg.chromiumArgs || []), ...compositorSyncArgs]) {
+const extraEnvChromiumArgs = String(process.env.SEEK2MP4_CHROMIUM_ARGS || '')
+  .trim()
+  .split(/\s+/)
+  .filter((a) => a.startsWith('--'));
+for (const arg of [...(cfg.chromiumArgs || []), ...compositorSyncArgs, ...extraEnvChromiumArgs]) {
   const m = /^--([^=]+)(?:=(.*))?$/.exec(arg);
   if (m) {
     if (m[2] !== undefined) app.commandLine.appendSwitch(m[1], m[2]);
@@ -34,7 +41,6 @@ for (const arg of [...(cfg.chromiumArgs || []), ...compositorSyncArgs]) {
   }
 }
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
-// Prevent Chromium cc from committing #__mk before async image/tile decodes complete under streaming.
 app.commandLine.appendSwitch('disable-checker-imaging');
 
 const isHardwareRenderer = (r) =>
@@ -42,61 +48,20 @@ const isHardwareRenderer = (r) =>
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let acc = null;
-let src = null;
-let closing = false;
-
-const activeTextures = new Map();
-let nextCaptureSeq = 0;
-let totalTexCaptured = 0;
-let totalTexReleased = 0;
-let maxActiveTextures = 0;
-
-const releaseCaptureToken = (tokenId, source) => {
-  const entry = activeTextures.get(tokenId);
-  if (!entry) return;
-  if (entry.released) {
-    void failAndExit(new Error(`seek2mp4 double texture release for token ${tokenId} (${source})`));
-    return;
-  }
-  entry.released = true;
-  activeTextures.delete(tokenId);
-  totalTexReleased++;
-  try { entry.tex.release(); } catch {}
-};
-
-const releaseAllActiveTextures = (source) => {
-  for (const tokenId of Array.from(activeTextures.keys())) {
-    releaseCaptureToken(tokenId, source);
-  }
-};
-
-const waitActiveTexturesDrained = async (timeoutMs = 500) => {
-  const deadline = performance.now() + timeoutMs;
-  while (activeTextures.size > 0 && performance.now() < deadline) {
-    await sleep(5);
-  }
-  return activeTextures.size;
-};
-
-const MAX_IN_FLIGHT_CAP = 4;
-// How long to keep polling for window.seek after the page load event and window.ready settle.
+const MAX_IN_FLIGHT_CAP = 8;
+// 3, not 5: dom-motion sub=8 (2 s, 1 worker) busiest time ~2.75 s -> ~1.6 s; motion-reel
+// at preset P1 with 2 workers is ~3% slower (2.86 vs 2.76 s). Bytes do not depend on depth.
+const DEFAULT_MAX_IN_FLIGHT = 3;
 const SEEK_GRACE_MS = 3000;
-
-// Cap on the source window's paint rate. Each subframe waits for the next paint tick, so a
-// low cap adds latency per subframe even when the GPU is idle. Electron 45 accepts values
-// above 240 for shared-texture offscreen windows. 960 vs 240 at 1080x1920@60 sub8: 23-24%
-// faster with 1-3 workers and 8% with 6 on an RTX 5060, 5% with 1 worker on a laptop
-// RTX 3060; output bytes are unchanged. 1920 measured no better than 960.
-// SEEK2MP4_PAINT_RATE overrides it for experiments.
 const DEFAULT_PAINT_RATE = 960;
+
 const resolvePaintRate = () => {
   const n = Number(process.env.SEEK2MP4_PAINT_RATE);
   return Number.isInteger(n) && n >= 1 && n <= 1920 ? n : DEFAULT_PAINT_RATE;
 };
 
 const resolveEnvMaxInFlight = (fallback) => {
-  const def = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(fallback) || 2));
+  const def = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(fallback) || DEFAULT_MAX_IN_FLIGHT));
   const raw = process.env.SEEK2MP4_MAX_IN_FLIGHT;
   if (raw === undefined || raw === '') return def;
   const n = Number(raw);
@@ -104,19 +69,40 @@ const resolveEnvMaxInFlight = (fallback) => {
   return n;
 };
 
-const failAndExit = async (err) => {
-  if (closing) return;
-  closing = true;
+let globalClosing = false;
+const activeCleanups = new Set();
+
+// Slots of one host take turns for their first warm-up. Twice, when two slots started their
+// first segment within ~30 ms of each other, one page's compositor stopped producing frames for
+// good: requestAnimationFrame never fired again, and invalidate() or toggling painting did not
+// bring it back. Later warm-ups still run concurrently.
+let firstWarmupTurn = Promise.resolve();
+// Warm-up and segment reset wait for page frames; fail instead of waiting forever.
+const FRAME_WAIT_TIMEOUT_MS = 30000;
+
+// Atlas mode (--atlas, or SEEK2MP4_ATLAS=1 / a cell cap 2..8): the window holds a grid of page
+// copies (electron/atlas.html) and one paint carries one subframe per cell, so Chromium's fixed
+// cost per paint is paid once per step of up to 8 subframes. GPU raster tiles start at other
+// offsets inside the grid, so gradients can come out 1 level apart from a normal render: atlas
+// output is repeatable and the same for any worker count, but not byte-identical to the normal path.
+const resolveAtlas = (W, H, sub, url) => {
+  if (cfg.blurMode === 'optical-flow') return null;
+  const env = String(process.env.SEEK2MP4_ATLAS || '').trim();
+  if (sub < 2 || !(cfg.atlas || (env && env !== '0'))) return null;
+  if (!/^file:/i.test(url)) {
+    throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
+  }
+  return chooseAtlasGrid(W, H, sub, Number(env) > 1 ? Number(env) : undefined);
+};
+
+const failAndExit = async (err, workerId) => {
+  if (globalClosing) return;
+  globalClosing = true;
   const message = err instanceof Error ? err.message : String(err);
-  emit({ type: 'error', message });
-  try {
-    if (acc && !acc.isDestroyed()) {
-      await acc.webContents.executeJavaScript('window.__abort && window.__abort()').catch(() => {});
-      acc.destroy();
-    }
-  } catch {}
-  releaseAllActiveTextures('failAndExit');
-  try { if (src && !src.isDestroyed()) src.destroy(); } catch {}
+  emitRaw({ type: 'error', ...(typeof workerId === 'number' ? { workerId } : {}), message });
+  for (const fn of Array.from(activeCleanups)) {
+    try { await fn(); } catch {}
+  }
   app.exit(1);
 };
 
@@ -126,7 +112,7 @@ process.on('SIGTERM', () => { void failAndExit(new Error('SIGTERM')); });
 process.on('SIGINT', () => { void failAndExit(new Error('SIGINT')); });
 if (typeof cfg.parentPid === 'number' && cfg.parentPid > 0) {
   const parentWatch = setInterval(() => {
-    if (closing) return;
+    if (globalClosing) return;
     try {
       process.kill(cfg.parentPid, 0);
     } catch (err) {
@@ -138,10 +124,409 @@ if (typeof cfg.parentPid === 'number' && cfg.parentPid > 0) {
   parentWatch.unref();
 }
 
-app.whenReady().then(async () => {
+async function runProbeEnvOnly() {
+  const acc = new BrowserWindow({
+    show: false, width: 16, height: 16,
+    webPreferences: { nodeIntegration: true, contextIsolation: false, sandbox: false, backgroundThrottling: false }
+  });
+  const accLoaded = new Promise((resolve) => ipcMain.once('acc-loaded', (_e, info) => resolve(info)));
+  await acc.loadFile(path.join(__dirname, 'acc.html'));
+  acc.webContents.stopPainting();
+  const loadInfo = await accLoaded;
+  if (!loadInfo || !loadInfo.ok) {
+    throw new Error('seek2mp4 accumulator failed to initialize: ' + (loadInfo?.error || 'unknown error'));
+  }
+  if (!isHardwareRenderer(loadInfo.gpuRenderer)) {
+    throw new Error('seek2mp4 requires a hardware GPU (got WebGL renderer: ' + (loadInfo.gpuRenderer || 'missing') + ')');
+  }
+  globalClosing = true;
+  emitRaw({
+    type: 'env',
+    electronVersion: process.versions.electron || '',
+    chromeVersion: process.versions.chrome || '',
+    gpuRenderer: loadInfo.gpuRenderer
+  });
+  try { if (!acc.isDestroyed()) acc.destroy(); } catch {}
+  app.exit(0);
+}
+
+async function runWorkerSlot(slotId) {
   const started = performance.now();
-  try {
-    const { W, H, sub, maxInFlight } = cfg;
+  const { W, H, sub, maxInFlight } = cfg;
+  const emit = (obj) => emitRaw({ workerId: slotId, ...obj });
+
+  let acc = null;
+  let nativeAcc = null;
+  let src = null;
+  let slotClosing = false;
+  let activeSegIndex = 0;
+  let onNativeDrainDone = null;
+  let onNativeFatal = null;
+
+  const activeTextures = new Map();
+  let nextCaptureSeq = 0;
+  let totalTexCaptured = 0;
+  let totalTexReleased = 0;
+  let maxActiveTextures = 0;
+
+  const releaseCaptureToken = (tokenId, source) => {
+    const entry = activeTextures.get(tokenId);
+    if (!entry) return;
+    if (entry.released) {
+      void failAndExit(new Error(`seek2mp4 double texture release for token ${tokenId} (${source})`), slotId);
+      return;
+    }
+    entry.released = true;
+    activeTextures.delete(tokenId);
+    totalTexReleased++;
+    try { entry.tex.release(); } catch {}
+  };
+
+  const releaseAllActiveTextures = (source) => {
+    for (const tokenId of Array.from(activeTextures.keys())) {
+      releaseCaptureToken(tokenId, source);
+    }
+  };
+
+  const waitActiveTexturesDrained = async (timeoutMs = 500) => {
+    const deadline = performance.now() + timeoutMs;
+    while (activeTextures.size > 0 && performance.now() < deadline) {
+      await sleep(5);
+    }
+    return activeTextures.size;
+  };
+
+  const cleanupSlot = async () => {
+    slotClosing = true;
+    try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+    try {
+      if (acc && !acc.isDestroyed()) {
+        await acc.webContents.executeJavaScript('window.__abort && window.__abort()').catch(() => {});
+        acc.destroy();
+      }
+    } catch {}
+    releaseAllActiveTextures('slotCleanup');
+    try { if (src && !src.isDestroyed()) src.destroy(); } catch {}
+  };
+  activeCleanups.add(cleanupSlot);
+
+  const effectiveMaxInFlight = resolveEnvMaxInFlight(maxInFlight);
+  const maxActivePoolTokens = Math.max(16, effectiveMaxInFlight * 3);
+  let accReady = false;
+  let capturing = false;
+
+  // Create source BrowserWindow FIRST with a unique partition so each slot gets its own isolated
+  // Renderer process while sharing one Chromium GPU process, and start loadURL immediately so
+  // native D3D11/NVENC initialization overlaps with page/font/video-header loading. The partition
+  // is on disk ('persist:') when the pool linked this fresh profile's cache folders to a kept
+  // cache set (src/cache.ts); cookies and storage still start empty every run.
+  const atlas = resolveAtlas(W, H, sub, cfg.url);
+  const winW = atlas ? atlas.cols * W : W;
+  const winH = atlas ? atlas.rows * (H + 1) : H + 1;
+  src = new BrowserWindow({
+    show: false,
+    width: winW,
+    height: winH,
+    useContentSize: true,
+    enableLargerThanScreen: true,
+    webPreferences: {
+      partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
+      offscreen: { useSharedTexture: true },
+      backgroundThrottling: false,
+      contextIsolation: false,
+      sandbox: false,
+      // Atlas cells are iframes; they need the preload for the media/Remotion seek adapters.
+      ...(atlas ? { nodeIntegrationInSubFrames: true } : {}),
+      preload: path.join(__dirname, 'preload.cjs')
+    }
+  });
+  src.setContentSize(winW, winH);
+  const wc = src.webContents;
+  wc.setFrameRate(resolvePaintRate());
+
+  let fatalReject = null;
+  const fatalPromise = new Promise((_, reject) => { fatalReject = reject; });
+  const withFrameTimeout = (promise, what) => {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(
+        `seek2mp4 ${what} stalled: the page produced no frame for ${FRAME_WAIT_TIMEOUT_MS / 1000} s`
+      )), FRAME_WAIT_TIMEOUT_MS);
+    });
+    return Promise.race([promise, fatalPromise, timeout]).finally(() => clearTimeout(timer));
+  };
+  const triggerFatal = (msg) => {
+    if (!wc.isDestroyed()) wc.send('ctrl', { type: 'abort', error: msg });
+    if (fatalReject) fatalReject(new Error(msg));
+  };
+
+  let pendingPaintReq = null;
+  let sendChain = Promise.resolve();
+
+  wc.on('render-process-gone', (_e, details) => {
+    if (!slotClosing && !globalClosing) triggerFatal('seek2mp4 source renderer crashed: ' + details.reason);
+  });
+  onNativeFatal = (err) => triggerFatal(err || 'seek2mp4 native D3D11 accumulator fatal error');
+
+  const onPaintedReq = (e, info) => {
+    if (e.sender !== wc) return;
+    if (info && typeof info.id === 'number') {
+      pendingPaintReq = {
+        id: info.id,
+        epoch: typeof info.epoch === 'number' ? info.epoch : 0,
+        canEarlyUnblock: Boolean(info.canEarlyUnblock),
+        maxInFlight: typeof info.maxInFlight === 'number' ? info.maxInFlight : effectiveMaxInFlight,
+        consumed: false
+      };
+    }
+  };
+  const onInvalidate = (e) => {
+    if (e.sender !== wc) return;
+    if (!slotClosing && !globalClosing && !wc.isDestroyed()) wc.invalidate();
+  };
+  ipcMain.on('seek2mp4-painted-req', onPaintedReq);
+  ipcMain.on('seek2mp4-invalidate', onInvalidate);
+
+  wc.on('paint', (e) => {
+    const tex = e.texture;
+    if (!tex) return;
+    if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {
+      try { tex.release(); } catch {}
+      return;
+    }
+    const tokenId = ++nextCaptureSeq;
+    totalTexCaptured++;
+    activeTextures.set(tokenId, { tex, released: false });
+    if (activeTextures.size > maxActiveTextures) maxActiveTextures = activeTextures.size;
+    if (activeTextures.size > maxActivePoolTokens) {
+      releaseCaptureToken(tokenId, 'poolOverflow');
+      triggerFatal('seek2mp4 shared texture pool bound exceeded: active=' + activeTextures.size + ' cap=' + maxActivePoolTokens);
+      return;
+    }
+    if (nativeAcc) {
+      const ntHandle = tex.textureInfo && tex.textureInfo.handle && tex.textureInfo.handle.ntHandle;
+      if (!ntHandle) {
+        releaseCaptureToken(tokenId, 'missingNtHandle');
+        return;
+      }
+      const res = nativeAcc.processPaint(ntHandle, () => {
+        releaseCaptureToken(tokenId, 'nativeGpuDone');
+      });
+      if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+        if (res.status === 'ok') {
+          if (res.emitted) {
+            wc.send('ctrl', { type: 'copied', id: res.id, epoch: res.epoch });
+          }
+          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+        } else if (res.status === 'rewind') {
+          pendingPaintReq = null;
+          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+        }
+      }
+      return;
+    }
+    const req = pendingPaintReq;
+    const useAsyncMarker = Boolean(req && req.canEarlyUnblock);
+    const shouldUnblock = Boolean(
+      req
+      && !req.consumed
+      && req.canEarlyUnblock
+      && activeTextures.size <= req.maxInFlight
+    );
+    if (req && !req.consumed) req.consumed = true;
+
+    let imp = null;
+    try {
+      imp = sharedTexture.importSharedTexture({
+        textureInfo: tex.textureInfo,
+        allReferencesReleased: () => {
+          releaseCaptureToken(tokenId, 'allReferencesReleased');
+        }
+      });
+    } catch {
+      releaseCaptureToken(tokenId, 'importFailed');
+      return;
+    }
+
+    if (shouldUnblock && !slotClosing && !globalClosing && !wc.isDestroyed() && pendingPaintReq === req) {
+      wc.send('ctrl', { type: 'captured', id: req.id, epoch: req.epoch });
+    }
+
+    const myImp = imp;
+    const mySyncMarker = !useAsyncMarker;
+    sendChain = sendChain.then(async () => {
+      try {
+        if (!slotClosing && !globalClosing && acc && !acc.isDestroyed()) {
+          await sharedTexture.sendSharedTexture(
+            { frame: acc.webContents.mainFrame, importedSharedTexture: myImp },
+            { captureSeq: tokenId, syncMarker: mySyncMarker }
+          );
+        }
+      } catch {} finally {
+        try { myImp.release(); } catch {}
+      }
+    });
+  });
+
+  // Atlas: load electron/atlas.html, then give every cell what prepareSourcePage gives the page:
+  // window.ready, the seek adapter, loaded fonts, the size CSS and the marker pixels. The host's
+  // window.__mk / __mk2 fan out to every cell, so the run loop marks all cells with one write.
+  const prepareAtlasPage = async () => {
+    const hostUrl = pathToFileURL(path.join(__dirname, 'atlas.html')).href + '?' + new URLSearchParams({
+      cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: cfg.url
+    }).toString();
+    await wc.loadURL(hostUrl);
+    await wc.executeJavaScript(`(async () => {
+      await window.__atlasLoaded;
+      for (const f of window.__atlasCells) {
+        const w = f.contentWindow;
+        if (w.ready && typeof w.ready.then === 'function') await w.ready;
+      }
+      return 1;
+    })()`);
+    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: cfg.seekMode || 'auto' });
+    const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
+      let installed = true;
+      for (const f of window.__atlasCells) {
+        const w = f.contentWindow;
+        const r = typeof w.__seek2mp4InstallAdapter === 'function'
+          ? await w.__seek2mp4InstallAdapter(${adapterOpts})
+          : { installed: typeof w.seek === 'function' };
+        if (!r || !r.installed) installed = false;
+      }
+      return { installed };
+    })()`);
+    let adapter = await tryInstallAdapter();
+    const deadline = Date.now() + SEEK_GRACE_MS;
+    while ((!adapter || !adapter.installed) && Date.now() < deadline) {
+      await sleep(50);
+      adapter = await tryInstallAdapter();
+    }
+    if (!adapter || !adapter.installed) {
+      throw new Error(`window.seek(t) is not defined on ${cfg.url} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
+    }
+    await wc.executeJavaScript(`(async () => {
+      for (const f of window.__atlasCells) {
+        const d = f.contentDocument;
+        if (d.fonts && d.fonts.ready) await d.fonts.ready;
+      }
+      return 1;
+    })()`);
+    const css =
+      `html{width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
+      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
+    await wc.executeJavaScript(`(() => {
+      const mks = [], mk2s = [];
+      for (const f of window.__atlasCells) {
+        const d = f.contentDocument;
+        const s = d.createElement('style'); s.textContent = ${JSON.stringify(css)}; d.documentElement.appendChild(s);
+        const m = d.createElement('div'); m.id = '__mk'; d.documentElement.appendChild(m); mks.push(m);
+        const p = d.createElement('div'); p.id = '__mk2'; d.documentElement.appendChild(p); mk2s.push(p);
+      }
+      const fanOut = (els) => ({ style: {
+        get background() { return els[0].style.background; },
+        set background(v) { for (const el of els) el.style.background = v; }
+      } });
+      window.__mk = fanOut(mks);
+      window.__mk2 = fanOut(mk2s);
+      return 1;
+    })()`);
+  };
+
+  const prepareSourcePage = async () => {
+    if (atlas) return prepareAtlasPage();
+    await wc.loadURL(cfg.url);
+    await wc.executeJavaScript(`(async () => {
+      if (window.ready && typeof window.ready.then === 'function') {
+        await window.ready;
+      }
+      return 1;
+    })()`);
+
+    const adapterOpts = JSON.stringify({
+      fps: Number(cfg.fps) || 60,
+      mode: cfg.seekMode || 'auto'
+    });
+    const tryInstallAdapter = () => wc.executeJavaScript(
+      'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
+    );
+    let adapter = await tryInstallAdapter();
+    if (!adapter || !adapter.installed) {
+      const deadline = Date.now() + SEEK_GRACE_MS;
+      while ((!adapter || !adapter.installed) && Date.now() < deadline) {
+        await sleep(50);
+        adapter = await tryInstallAdapter();
+      }
+    }
+    if (!adapter || !adapter.installed) {
+      throw new Error(
+        `window.seek(t) is not defined on ${cfg.url} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
+        + 'Define a global function, e.g. window.seek = (t) => { ... }, or include a <video>/Web Animations/Remotion/Hyperframes driver. '
+        + 'If the page sets it up asynchronously, assign window.ready a Promise that resolves once ready.'
+      );
+    }
+
+    await wc.executeJavaScript(`(async () => {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+      return 1;
+    })()`);
+
+    const css =
+      `html{width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
+      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
+    await wc.insertCSS(css);
+    await wc.executeJavaScript(`(() => {
+      const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
+      const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
+      return 1;
+    })()`);
+  };
+
+  // Start page load FIRST, then yield one tick before initializing native D3D11/NVENC so
+  // Chromium's network/renderer loadURL runs concurrently with D3D11/NVENC initialization.
+  const pageReadyPromise = prepareSourcePage();
+
+  const bootAcc = async () => {
+    await new Promise((r) => setImmediate(r));
+    const blurMode = cfg.blurMode === 'optical-flow' ? 'optical-flow' : 'subframe';
+    const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
+    nativeAcc = createNativeAccumulator({
+      W,
+      H,
+      sub,
+      ditherSeed: cfg.ditherSeed,
+      encoder: cfg.encoder || 'nvenc',
+      fps: Number(cfg.fps) || 60,
+      qp: Number(cfg.qp) || 14,
+      atlasCols: atlas ? atlas.cols : 1,
+      atlasRows: atlas ? atlas.rows : 1,
+      blurMode,
+      shutter,
+      onFfmpegSpawn: (info) => {
+        if (info && info.pid) {
+          emit({
+            type: 'ffmpeg',
+            pid: info.pid,
+            segIndex: typeof info.segIndex === 'number' ? info.segIndex : activeSegIndex,
+            ...(typeof info.segEpoch === 'number' ? { segEpoch: info.segEpoch } : {})
+          });
+        }
+      },
+      onProgress: (frame) => emit({ type: 'progress', segIndex: activeSegIndex, frame }),
+      onDrainDone: (d) => { if (onNativeDrainDone) onNativeDrainDone(d); },
+      onFatal: (err) => { if (onNativeFatal) onNativeFatal(err); }
+    });
+    if (nativeAcc) {
+      accReady = true;
+      return { ok: true, gpuRenderer: nativeAcc.gpuRenderer };
+    }
+    if (blurMode === 'optical-flow') throw new Error('--blur-mode optical-flow (--nvof) requires the native D3D11 addon (native/seek2mp4_gpu.node) on an NVIDIA Turing+ GPU.');
+    if (atlas) throw new Error('SEEK2MP4_ATLAS needs the native D3D11 addon (native/seek2mp4_gpu.node).');
+
     acc = new BrowserWindow({
       show: false,
       width: 16,
@@ -153,36 +538,22 @@ app.whenReady().then(async () => {
         backgroundThrottling: false
       }
     });
-    acc.webContents.on('render-process-gone', (_e, details) => {
-      if (!closing) void failAndExit(new Error('seek2mp4 accumulator renderer crashed: ' + details.reason));
+    const accWc = acc.webContents;
+    accWc.on('render-process-gone', (_e, details) => {
+      if (!slotClosing && !globalClosing) void failAndExit(new Error('seek2mp4 accumulator renderer crashed: ' + details.reason), slotId);
     });
+    const accLoaded = new Promise((resolve) => {
+      const onLoaded = (ev, info) => {
+        if (ev.sender !== accWc) return;
+        ipcMain.removeListener('acc-loaded', onLoaded);
+        resolve(info);
+      };
+      ipcMain.on('acc-loaded', onLoaded);
+    });
+    const accLoadPromise = acc.loadFile(path.join(__dirname, 'acc.html'));
 
-    const accLoaded = new Promise((resolve) => ipcMain.once('acc-loaded', (_e, info) => resolve(info)));
-    await acc.loadFile(path.join(__dirname, 'acc.html'));
-    acc.webContents.stopPainting();
-    const loadInfo = await accLoaded;
-    if (!loadInfo || !loadInfo.ok) {
-      throw new Error('seek2mp4 accumulator failed to initialize: ' + (loadInfo?.error || 'unknown error'));
-    }
-    if (!isHardwareRenderer(loadInfo.gpuRenderer)) {
-      throw new Error('seek2mp4 requires a hardware GPU (got WebGL renderer: ' + (loadInfo.gpuRenderer || 'missing') + ')');
-    }
-
-    if (cfg.probeEnvOnly) {
-      closing = true;
-      emit({
-        type: 'env',
-        electronVersion: process.versions.electron || '',
-        chromeVersion: process.versions.chrome || '',
-        gpuRenderer: loadInfo.gpuRenderer
-      });
-      try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
-      app.exit(0);
-      return;
-    }
-
-    let activeSegIndex = 0;
-    ipcMain.on('ff-spawn', (_e, info) => {
+    ipcMain.on('ff-spawn', (ev, info) => {
+      if (ev.sender !== accWc) return;
       if (info && info.pid) {
         emit({
           type: 'ffmpeg',
@@ -192,76 +563,17 @@ app.whenReady().then(async () => {
         });
       }
     });
-    ipcMain.on('acc-progress', (_e, info) => {
+    ipcMain.on('acc-progress', (ev, info) => {
+      if (ev.sender !== accWc) return;
       if (info && typeof info.frame === 'number') emit({ type: 'progress', segIndex: activeSegIndex, frame: info.frame });
     });
-
-    const accInit = new Promise((resolve) => ipcMain.once('acc-init', (_e, info) => resolve(info)));
-    acc.webContents.send('init', {
-      W,
-      H,
-      sub,
-      ditherSeed: cfg.ditherSeed
-    });
-    const initInfo = await accInit;
-    if (!initInfo || !initInfo.ok) {
-      throw new Error('seek2mp4 accumulator init failed: ' + (initInfo?.error || 'unknown error'));
-    }
-
-    src = new BrowserWindow({
-      show: false,
-      width: W,
-      height: H + 1,
-      useContentSize: true,
-      enableLargerThanScreen: true,
-      webPreferences: {
-        partition: 'seek2mp4-src',
-        offscreen: { useSharedTexture: true },
-        backgroundThrottling: false,
-        contextIsolation: false,
-        sandbox: false,
-        preload: path.join(__dirname, 'preload.cjs')
-      }
-    });
-    src.setContentSize(W, H + 1);
-    const wc = src.webContents;
-    wc.setFrameRate(resolvePaintRate());
-
-    let fatalReject = null;
-    const fatalPromise = new Promise((_, reject) => { fatalReject = reject; });
-    const triggerFatal = (msg) => {
-      if (!wc.isDestroyed()) wc.send('ctrl', { type: 'abort', error: msg });
-      if (fatalReject) fatalReject(new Error(msg));
-    };
-
-    let pendingPaintReq = null;
-    const effectiveMaxInFlight = resolveEnvMaxInFlight(maxInFlight);
-    const maxActivePoolTokens = Math.max(8, effectiveMaxInFlight + 6);
-
-    wc.on('render-process-gone', (_e, details) => {
-      if (!closing) triggerFatal('seek2mp4 source renderer crashed: ' + details.reason);
-    });
-    ipcMain.on('acc-fatal', (_e, info) => {
+    ipcMain.on('acc-fatal', (ev, info) => {
+      if (ev.sender !== accWc) return;
       triggerFatal(info?.error || 'seek2mp4 accumulator fatal error');
     });
-    ipcMain.on('seek2mp4-painted-req', (_e, info) => {
-      if (info && typeof info.id === 'number') {
-        pendingPaintReq = {
-          id: info.id,
-          epoch: (Number(info.epoch) || 0) & 0xf,
-          canEarlyUnblock: Boolean(info.canEarlyUnblock),
-          maxInFlight: Math.max(1, Number(info.maxInFlight) || effectiveMaxInFlight),
-          consumed: false
-        };
-      } else {
-        pendingPaintReq = null;
-      }
-    });
-    ipcMain.on('seek2mp4-invalidate', () => {
-      if (!closing && !wc.isDestroyed()) wc.invalidate();
-    });
-    ipcMain.on('acc-ack', (_e, m) => {
-      if (closing || wc.isDestroyed()) return;
+    ipcMain.on('acc-ack', (ev, m) => {
+      if (ev.sender !== accWc) return;
+      if (!m || slotClosing || globalClosing || wc.isDestroyed()) return;
       if (m.status === 'ok') {
         wc.send('ctrl', { type: 'ack', id: m.id, epoch: m.epoch, done: m.done });
       } else if (m.status === 'copied') {
@@ -272,299 +584,257 @@ app.whenReady().then(async () => {
       }
     });
 
-    wc.on('paint', async (e) => {
-      const tex = e.texture;
-      if (!tex) return;
-      if (closing || !acc || acc.isDestroyed()) {
-        try { tex.release(); } catch {}
-        return;
-      }
-      const tokenId = ++nextCaptureSeq;
-      totalTexCaptured++;
-      activeTextures.set(tokenId, { tex, released: false });
-      if (activeTextures.size > maxActiveTextures) maxActiveTextures = activeTextures.size;
-      if (activeTextures.size > maxActivePoolTokens) {
-        releaseCaptureToken(tokenId, 'poolOverflow');
-        triggerFatal('seek2mp4 shared texture pool bound exceeded: active=' + activeTextures.size + ' cap=' + maxActivePoolTokens);
-        return;
-      }
-      const req = pendingPaintReq;
-      const shouldUnblock = Boolean(
-        req
-        && !req.consumed
-        && req.canEarlyUnblock
-        && activeTextures.size <= req.maxInFlight
-      );
-      if (req && !req.consumed) req.consumed = true;
-
-      let imp = null;
-      let sentOk = false;
-      try {
-        // Release e.texture ONLY inside allReferencesReleased (after acc.html's async marker
-        // PBO fence signals, closes VideoFrame, and releases its importedSharedTexture handle).
-        imp = sharedTexture.importSharedTexture({
-          textureInfo: tex.textureInfo,
-          allReferencesReleased: () => {
-            releaseCaptureToken(tokenId, 'allReferencesReleased');
-          }
-        });
-        await sharedTexture.sendSharedTexture(
-          { frame: acc.webContents.mainFrame, importedSharedTexture: imp },
-          { captureSeq: tokenId, syncMarker: !shouldUnblock }
-        );
-        sentOk = true;
-      } catch {
-        if (!imp) releaseCaptureToken(tokenId, 'importFailed');
-      } finally {
-        if (imp) { try { imp.release(); } catch {} }
-      }
-
-      if (sentOk && shouldUnblock && !closing && !wc.isDestroyed() && pendingPaintReq === req) {
-        wc.send('ctrl', { type: 'captured', id: req.id, epoch: req.epoch });
-      }
+    await accLoadPromise;
+    accWc.stopPainting();
+    const info = await accLoaded;
+    if (!info || !info.ok) {
+      throw new Error('seek2mp4 accumulator failed to initialize: ' + (info?.error || 'unknown error'));
+    }
+    if (!isHardwareRenderer(info.gpuRenderer)) {
+      throw new Error('seek2mp4 requires a hardware GPU (got WebGL renderer: ' + (info.gpuRenderer || 'missing') + ')');
+    }
+    const accInit = new Promise((resolve) => {
+      const onInit = (ev, ii) => {
+        if (ev.sender !== accWc) return;
+        ipcMain.removeListener('acc-init', onInit);
+        resolve(ii);
+      };
+      ipcMain.on('acc-init', onInit);
     });
+    accWc.send('init', {
+      W,
+      H,
+      sub,
+      ditherSeed: cfg.ditherSeed,
+      markerRingSize: Math.max(4, effectiveMaxInFlight)
+    });
+    const initInfo = await accInit;
+    if (!initInfo || !initInfo.ok) {
+      throw new Error('seek2mp4 accumulator init failed: ' + (initInfo?.error || 'unknown error'));
+    }
+    accReady = true;
+    return info;
+  };
 
-    const prepareSourcePage = async () => {
-      // Resolves after the page's load event, so classic, deferred and module scripts have run.
-      await wc.loadURL(cfg.url);
+  const [loadInfo] = await Promise.all([bootAcc(), pageReadyPromise]);
 
-      // Pages normally define window.seek by the load event. If not, await window.ready (the
-      // contract for async bootstraps), then allow a short grace period before failing fast.
-      const seekDefined = () => wc.executeJavaScript('typeof window.seek === "function"');
-      if (!(await seekDefined())) {
-        await wc.executeJavaScript(`(async () => {
-          if (window.ready && typeof window.ready.then === 'function') await window.ready;
-          return 1;
-        })()`);
-        const deadline = Date.now() + SEEK_GRACE_MS;
-        let hasSeek = await seekDefined();
-        while (!hasSeek && Date.now() < deadline) {
-          await sleep(50);
-          hasSeek = await seekDefined();
-        }
-        if (!hasSeek) {
-          throw new Error(
-            `window.seek(t) is not defined on ${cfg.url} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
-            + 'Define a global function, e.g. window.seek = (t) => { ... }. If the page sets it up asynchronously, '
-            + 'assign window.ready a Promise that resolves once window.seek exists.'
-          );
-        }
-      }
+  const verifyFinish = (fin, expectedFrames) => {
+    if (fin.fatalError) throw new Error(fin.fatalError);
+    if (fin.code !== 0) throw new Error(`ffmpeg exited with code ${fin.code}${fin.err ? ': ' + fin.err.trim() : ''}`);
+    if (
+      typeof fin.syncsCreated === 'number'
+      && (fin.syncsCreated !== fin.syncsDeleted || fin.syncsLive !== 0)
+    ) {
+      throw new Error(`seek2mp4 WebGL fenceSync imbalance: created=${fin.syncsCreated}, deleted=${fin.syncsDeleted}, live=${fin.syncsLive}`);
+    }
+    if (fin.frames !== expectedFrames || fin.subframes !== expectedFrames * sub) {
+      throw new Error(`seek2mp4 segment frame mismatch: expected ${expectedFrames} frames (${expectedFrames * sub} subframes), got ${fin.frames} (${fin.subframes})`);
+    }
+  };
 
-      // Await optional window.ready if thenable, and always await document.fonts.ready.
-      await wc.executeJavaScript(`(async () => {
-        if (window.ready && typeof window.ready.then === 'function') {
-          await window.ready;
-        }
-        if (document.fonts && document.fonts.ready) {
-          await document.fonts.ready;
-        }
-        return 1;
-      })()`);
+  const warmupAt = async (t0) => {
+    const seekArg = Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0));
+    await wc.executeJavaScript(`(async () => {
+      if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
+      await Promise.resolve(window.seek(${seekArg}));
+      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => res(1))));
+      return 1;
+    })()`);
+  };
 
-      // Keep #__mk/#__mk2 as non-composited divs painted on the root layer (no will-change/contain:strict)
-      // so per-frame root-layer paint invalidation stays consistent.
-      const css =
-        `html{width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-        + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
-        + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
-      await wc.insertCSS(css);
-      await wc.executeJavaScript(`(() => {
-        const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
-        const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
-        return 1;
-      })()`);
-    };
-
-    await prepareSourcePage();
-
-    const verifyFinish = (fin, expectedFrames) => {
-      if (fin.fatalError) {
-        throw new Error(fin.fatalError);
-      }
-      if (fin.code !== 0) {
-        throw new Error(`ffmpeg exited with code ${fin.code}${fin.err ? ': ' + fin.err.trim() : ''}`);
-      }
-      if (
-        typeof fin.syncsCreated === 'number'
-        && (fin.syncsCreated !== fin.syncsDeleted || fin.syncsLive !== 0)
-      ) {
-        throw new Error(
-          `seek2mp4 WebGL fenceSync imbalance: created=${fin.syncsCreated}, deleted=${fin.syncsDeleted}, live=${fin.syncsLive}`
-        );
-      }
-      if (fin.frames !== expectedFrames || fin.subframes !== expectedFrames * sub) {
-        throw new Error(
-          `seek2mp4 segment frame mismatch: expected ${expectedFrames} frames (${expectedFrames * sub} subframes), got ${fin.frames} (${fin.subframes})`
-        );
-      }
-    };
-
-    const warmupAt = async (t0) => {
-      // Warm up one settled frame at times[0] before capture starts so Canvas2D MSAA promotion
-      // and compositor layers reach a deterministic steady state independent of prior segment state.
-      await wc.executeJavaScript(`(async () => {
-        if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
-        await Promise.resolve(window.seek(${Number(t0)}));
-        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => res(1))));
-        return 1;
-      })()`);
-    };
-
-    const resetCompositorForNextSegment = async () => {
-      // Destroy and recreate compositor layers between segments (2 RAFs while body is display:none)
-      // so raster-scale hysteresis from a prior segment cannot carry over across segment boundaries.
+  const resetCompositorForNextSegment = async () => {
+    if (atlas) {
+      // Same reset as below, for the host page and every cell.
       await wc.executeJavaScript(`(() => new Promise((res) => {
-        const body = document.body;
+        const bodies = [document.body, ...window.__atlasCells.map((f) => f.contentDocument && f.contentDocument.body)]
+          .filter(Boolean);
         if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
-        const prev = body ? body.style.display : '';
-        if (body) { body.style.display = 'none'; void body.offsetHeight; }
+        const prev = bodies.map((b) => b.style.display);
+        for (const b of bodies) { b.style.display = 'none'; void b.offsetHeight; }
         requestAnimationFrame(() => requestAnimationFrame(() => {
-          if (body) { body.style.display = prev; void body.offsetHeight; }
+          bodies.forEach((b, i) => { b.style.display = prev[i]; void b.offsetHeight; });
           res(1);
         }));
       }))()`);
-    };
-
-    const workerMemMB = () => {
-      try {
-        const metrics = app.getAppMetrics();
-        const totalKb = metrics.reduce((sum, m) => sum + (m?.memory?.workingSetSize || 0), 0);
-        return Math.round(totalKb / 1024);
-      } catch {
-        return Math.round(process.memoryUsage().rss / (1024 * 1024));
-      }
-    };
-
-    const loadMs = performance.now() - started;
-
-    if (!cfg.ipcPort || !cfg.ipcToken) {
-      throw new Error('seek2mp4 worker missing ipcPort or ipcToken');
+      return;
     }
-    const cmdQueue = [];
-    let wakeReader = null;
-    let ipcEnded = false;
-    let ipcBuf = '';
+    await wc.executeJavaScript(`(() => new Promise((res) => {
+      const body = document.body;
+      if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
+      const prev = body ? body.style.display : '';
+      if (body) { body.style.display = 'none'; void body.offsetHeight; }
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (body) { body.style.display = prev; void body.offsetHeight; }
+        res(1);
+      }));
+    }))()`);
+  };
 
-    const sock = await new Promise((resolve, reject) => {
-      const s = net.createConnection({ host: '127.0.0.1', port: Number(cfg.ipcPort) });
-      const onErr = (err) => reject(err);
-      s.once('error', onErr);
-      s.once('connect', () => {
-        s.removeListener('error', onErr);
-        resolve(s);
-      });
-    });
-    sock.setNoDelay(true);
-    sock.setEncoding('utf8');
-    sock.on('data', (chunk) => {
-      ipcBuf += chunk;
-      let nl = ipcBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = ipcBuf.slice(0, nl).trim();
-        ipcBuf = ipcBuf.slice(nl + 1);
-        nl = ipcBuf.indexOf('\n');
-        if (!line) continue;
-        cmdQueue.push(line);
-        if (wakeReader) { const w = wakeReader; wakeReader = null; w(); }
-      }
-    });
-    const markIpcEnd = () => {
-      ipcEnded = true;
+  const workerMemMB = () => {
+    try {
+      const metrics = app.getAppMetrics();
+      const totalKb = metrics.reduce((sum, m) => sum + (m?.memory?.workingSetSize || 0), 0);
+      return Math.round(totalKb / 1024);
+    } catch {
+      return Math.round(process.memoryUsage().rss / (1024 * 1024));
+    }
+  };
+
+  const loadMs = performance.now() - started;
+  if (!cfg.ipcPort || !cfg.ipcToken) {
+    throw new Error('seek2mp4 worker missing ipcPort or ipcToken');
+  }
+
+  const cmdQueue = [];
+  let wakeReader = null;
+  let ipcEnded = false;
+  let ipcBuf = '';
+
+  const sock = await new Promise((resolve, reject) => {
+    const s = net.createConnection({ host: '127.0.0.1', port: Number(cfg.ipcPort) });
+    const onErr = (err) => reject(err);
+    s.once('error', onErr);
+    s.once('connect', () => { s.removeListener('error', onErr); resolve(s); });
+  });
+  sock.setNoDelay(true);
+  sock.setEncoding('utf8');
+  sock.on('data', (chunk) => {
+    ipcBuf += chunk;
+    let nl = ipcBuf.indexOf('\n');
+    while (nl !== -1) {
+      const line = ipcBuf.slice(0, nl).trim();
+      ipcBuf = ipcBuf.slice(nl + 1);
+      nl = ipcBuf.indexOf('\n');
+      if (!line) continue;
+      cmdQueue.push(line);
       if (wakeReader) { const w = wakeReader; wakeReader = null; w(); }
-    };
-    sock.on('end', markIpcEnd);
-    sock.on('close', markIpcEnd);
-    sock.on('error', markIpcEnd);
-    sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: cfg.workerId }) + '\n');
+    }
+  });
+  const markIpcEnd = () => {
+    ipcEnded = true;
+    if (wakeReader) { const w = wakeReader; wakeReader = null; w(); }
+  };
+  sock.on('end', markIpcEnd);
+  sock.on('close', markIpcEnd);
+  sock.on('error', markIpcEnd);
+  sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
+  emit({
+    type: 'ready',
+    electronVersion: process.versions.electron || '',
+    chromeVersion: process.versions.chrome || '',
+    gpuRenderer: loadInfo.gpuRenderer,
+    loadMs,
+    memMB: workerMemMB()
+  });
+
+  let nextEpoch = 0;
+  let segSeq = 0;
+  const pendingDrainMeta = new Map();
+  const earlyDrainResults = new Map();
+  const emitDrainedSegment = (segEpoch, d) => {
+    const meta = pendingDrainMeta.get(segEpoch);
+    if (!meta) {
+      earlyDrainResults.set(segEpoch, d);
+      return;
+    }
+    if (d.segIndex !== meta.segIndex) return;
+    pendingDrainMeta.delete(segEpoch);
+    if (d.code !== 0) {
+      void failAndExit(new Error(`ffmpeg exited with code ${d.code} on segment ${d.segIndex}${d.err ? ': ' + d.err.trim() : ''}`), slotId);
+      return;
+    }
     emit({
-      type: 'ready',
-      electronVersion: process.versions.electron || '',
-      chromeVersion: process.versions.chrome || '',
-      gpuRenderer: loadInfo.gpuRenderer,
-      loadMs,
-      memMB: workerMemMB()
+      type: 'seg-done',
+      ...meta,
+      drainMs: d.drainMs,
+      totalMs: meta.preDrainTotalMs + d.drainMs,
+      rawH264: Boolean(d.rawH264)
     });
+  };
+  onNativeDrainDone = (d) => {
+    if (!d || typeof d.segEpoch !== 'number') return;
+    emitDrainedSegment(d.segEpoch, d);
+  };
+  const onAccDrainDone = (ev, d) => {
+    if (!acc || ev.sender !== acc.webContents) return;
+    if (!d || typeof d.segEpoch !== 'number') return;
+    emitDrainedSegment(d.segEpoch, d);
+  };
+  ipcMain.on('acc-drain-done', onAccDrainDone);
 
-    let nextEpoch = 0;
-    let segSeq = 0;
-    const pendingDrainMeta = new Map();
-    const earlyDrainResults = new Map();
-    const emitDrainedSegment = (segEpoch, d) => {
-      const meta = pendingDrainMeta.get(segEpoch);
-      if (!meta) {
-        earlyDrainResults.set(segEpoch, d);
-        return;
-      }
-      if (d.segIndex !== meta.segIndex) return;
-      pendingDrainMeta.delete(segEpoch);
-      if (d.code !== 0) {
-        void failAndExit(new Error(`ffmpeg exited with code ${d.code} on segment ${d.segIndex}${d.err ? ': ' + d.err.trim() : ''}`));
-        return;
-      }
-      emit({
-        type: 'seg-done',
-        ...meta,
-        drainMs: d.drainMs,
-        totalMs: meta.preDrainTotalMs + d.drainMs
-      });
+  while (!slotClosing && !globalClosing) {
+    if (cmdQueue.length === 0) {
+      if (ipcEnded) break;
+      await new Promise((resolve) => { wakeReader = resolve; });
+      continue;
+    }
+    const rawLine = cmdQueue.shift();
+    let cmd;
+    try { cmd = JSON.parse(rawLine); } catch { continue; }
+    if (!cmd || cmd.type === 'shutdown') break;
+    if (cmd.type !== 'segment') continue;
+
+    const segStarted = performance.now();
+    activeSegIndex = cmd.segIndex;
+    const segFrames = Number(cmd.frames) || 0;
+    const segTimes = Array.isArray(cmd.times) ? cmd.times : [];
+    const segMaxInFlight = resolveEnvMaxInFlight(cmd.maxInFlight ?? maxInFlight);
+    const segEpoch = nextEpoch & 0xf;
+    const drainEpoch = segSeq + 1;
+
+    const beginPayload = {
+      segIndex: cmd.segIndex,
+      segEpoch: drainEpoch,
+      frames: segFrames,
+      ffmpegArgs: cmd.ffmpegArgs,
+      rawH264Path: cmd.rawH264Path || '',
+      initialEpoch: segEpoch
     };
-    ipcMain.on('acc-drain-done', (_e, d) => {
-      if (!d || typeof d.segEpoch !== 'number') return;
-      emitDrainedSegment(d.segEpoch, d);
-    });
+    const beginRes = nativeAcc
+      ? nativeAcc.beginSegment(beginPayload)
+      : await acc.webContents.executeJavaScript('window.__beginSegment(' + JSON.stringify(beginPayload) + ')');
+    if (!beginRes || !beginRes.ok) {
+      throw new Error('seek2mp4 accumulator __beginSegment failed: ' + (beginRes?.error || 'unknown error'));
+    }
 
-    while (!closing) {
-      if (cmdQueue.length === 0) {
-        if (ipcEnded) break;
-        await new Promise((resolve) => { wakeReader = resolve; });
-        continue;
+    const firstSegment = segSeq === 0;
+    if (!firstSegment) {
+      await withFrameTimeout(resetCompositorForNextSegment(), 'segment reset');
+    }
+    segSeq++;
+
+    // Atlas: step i shows subframes i*cells .. i*cells+cells-1, cell k the k-th of them.
+    const runTimes = atlas
+      ? Array.from({ length: segTimes.length / atlas.cells }, (_, i) => segTimes.slice(i * atlas.cells, (i + 1) * atlas.cells))
+      : segTimes;
+    if (segTimes.length > 0 && firstSegment) {
+      const prevTurn = firstWarmupTurn;
+      let endTurn = null;
+      firstWarmupTurn = new Promise((r) => { endTurn = r; });
+      try {
+        await prevTurn;
+        await withFrameTimeout(warmupAt(runTimes[0]), 'warm-up');
+      } finally {
+        endTurn();
       }
-      const rawLine = cmdQueue.shift();
-      let cmd;
-      try { cmd = JSON.parse(rawLine); } catch { continue; }
-      if (!cmd || cmd.type === 'shutdown') break;
-      if (cmd.type !== 'segment') continue;
+    } else if (segTimes.length > 0) {
+      await withFrameTimeout(warmupAt(runTimes[0]), 'warm-up');
+    }
 
-      const segStarted = performance.now();
-      activeSegIndex = cmd.segIndex;
-      const segFrames = Number(cmd.frames) || 0;
-      const segTimes = Array.isArray(cmd.times) ? cmd.times : [];
-      const segMaxInFlight = resolveEnvMaxInFlight(cmd.maxInFlight ?? maxInFlight);
-      const segEpoch = nextEpoch & 0xf;
-      const drainEpoch = segSeq + 1;
-
-      const beginPayload = {
-        segIndex: cmd.segIndex,
-        segEpoch: drainEpoch,
-        frames: segFrames,
-        ffmpegArgs: cmd.ffmpegArgs,
-        initialEpoch: segEpoch
-      };
-      const beginRes = await acc.webContents.executeJavaScript(
-        'window.__beginSegment(' + JSON.stringify(beginPayload) + ')'
-      );
-      if (!beginRes || !beginRes.ok) {
-        throw new Error('seek2mp4 accumulator __beginSegment failed: ' + (beginRes?.error || 'unknown error'));
-      }
-
-      if (segSeq > 0) {
-        await resetCompositorForNextSegment();
-      }
-      segSeq++;
-
-      if (segTimes.length > 0) {
-        await warmupAt(segTimes[0]);
-      }
-
+    if (!nativeAcc) {
       await acc.webContents.executeJavaScript('window.__startCapture()');
-      const tRun = performance.now();
-      const streamStats = await Promise.race([
+    }
+    pendingPaintReq = null;
+    capturing = true;
+    const tRun = performance.now();
+    let streamStats;
+    try {
+      streamStats = await Promise.race([
         wc.executeJavaScript(
           'window.__runSegment(' + JSON.stringify({
-            times: segTimes,
-            sub,
+            times: runTimes,
+            sub: atlas ? atlas.steps : sub,
             frames: segFrames,
             maxInFlight: segMaxInFlight,
             initialEpoch: segEpoch
@@ -572,61 +842,95 @@ app.whenReady().then(async () => {
         ),
         fatalPromise
       ]);
-      const runMs = performance.now() - tRun;
-
-      const fin = await acc.webContents.executeJavaScript('window.__finishAsyncDrain(' + Number(cmd.segIndex) + ',' + drainEpoch + ')');
-      verifyFinish(fin, segFrames);
-      const leakedAfterSeg = await waitActiveTexturesDrained(500);
-      if (leakedAfterSeg > 0 || totalTexReleased !== totalTexCaptured) {
-        throw new Error(`seek2mp4 shared texture leak after seg ${cmd.segIndex}: active=${leakedAfterSeg}, captured=${totalTexCaptured}, released=${totalTexReleased}`);
-      }
-      nextEpoch = ((typeof fin.finalEpoch === 'number' ? fin.finalEpoch : segEpoch) + 1) & 0xf;
-
-      const segMeta = {
-        segIndex: cmd.segIndex,
-        electronVersion: process.versions.electron || '',
-        chromeVersion: process.versions.chrome || '',
-        gpuRenderer: fin.gpuRenderer || loadInfo.gpuRenderer,
-        frames: fin.frames,
-        subframes: fin.subframes,
-        paints: fin.paints,
-        rejectedStale: fin.rejectedStale,
-        rewinds: fin.rewinds,
-        captureGaps: fin.captureGaps || 0,
-        markerDisagreements: fin.markerDisagreements || 0,
-        syncsCreated: fin.syncsCreated || 0,
-        syncsDeleted: fin.syncsDeleted || 0,
-        leakedTextures: leakedAfterSeg,
-        maxActiveTextures,
-        loadMs: 0,
-        runMs,
-        accumMs: fin.accumMs,
-        readMs: fin.readMs,
-        preDrainTotalMs: performance.now() - segStarted,
-        seekAvgMs: streamStats?.seekAvgMs ?? 0
-      };
-      pendingDrainMeta.set(drainEpoch, segMeta);
-      emit({ type: 'seg-captured', segIndex: cmd.segIndex, memMB: workerMemMB() });
-      if (earlyDrainResults.has(drainEpoch)) {
-        const early = earlyDrainResults.get(drainEpoch);
-        earlyDrainResults.delete(drainEpoch);
-        emitDrainedSegment(drainEpoch, early);
-      }
+    } finally {
+      capturing = false;
     }
+    const runMs = performance.now() - tRun;
+    if (!nativeAcc) await sendChain;
 
-    if (!closing && acc && !acc.isDestroyed()) {
-      try { await acc.webContents.executeJavaScript('window.__waitDrainIdle()'); } catch {}
-      const drainDeadline = performance.now() + 2000;
-      while (pendingDrainMeta.size > 0 && performance.now() < drainDeadline) {
-        await sleep(5);
-      }
+    const fin = nativeAcc
+      ? await nativeAcc.finishAsyncDrain(Number(cmd.segIndex), drainEpoch)
+      : await acc.webContents.executeJavaScript('window.__finishAsyncDrain(' + Number(cmd.segIndex) + ',' + drainEpoch + ')');
+    verifyFinish(fin, segFrames);
+    const leakedAfterSeg = await waitActiveTexturesDrained(500);
+    if (leakedAfterSeg > 0 || totalTexReleased !== totalTexCaptured) {
+      throw new Error(`seek2mp4 shared texture leak after seg ${cmd.segIndex}: active=${leakedAfterSeg}, captured=${totalTexCaptured}, released=${totalTexReleased}`);
     }
-    closing = true;
-    try { sock.end(); } catch {}
-    await waitActiveTexturesDrained(250);
-    releaseAllActiveTextures('persistentShutdown');
-    try { if (src && !src.isDestroyed()) src.destroy(); } catch {}
-    try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
+    nextEpoch = ((typeof fin.finalEpoch === 'number' ? fin.finalEpoch : segEpoch) + 1) & 0xf;
+
+    const segMeta = {
+      segIndex: cmd.segIndex,
+      electronVersion: process.versions.electron || '',
+      chromeVersion: process.versions.chrome || '',
+      gpuRenderer: fin.gpuRenderer || loadInfo.gpuRenderer,
+      frames: fin.frames,
+      subframes: fin.subframes,
+      paints: fin.paints,
+      rejectedStale: fin.rejectedStale,
+      rewinds: fin.rewinds,
+      captureGaps: fin.captureGaps || 0,
+      markerDisagreements: fin.markerDisagreements || 0,
+      syncsCreated: fin.syncsCreated || 0,
+      syncsDeleted: fin.syncsDeleted || 0,
+      leakedTextures: leakedAfterSeg,
+      maxActiveTextures,
+      loadMs: 0,
+      runMs,
+      accumMs: fin.accumMs,
+      readMs: fin.readMs,
+      preDrainTotalMs: performance.now() - segStarted,
+      seekAvgMs: streamStats?.seekAvgMs ?? 0
+    };
+    pendingDrainMeta.set(drainEpoch, segMeta);
+    emit({ type: 'seg-captured', segIndex: cmd.segIndex, memMB: workerMemMB() });
+    if (earlyDrainResults.has(drainEpoch)) {
+      const early = earlyDrainResults.get(drainEpoch);
+      earlyDrainResults.delete(drainEpoch);
+      emitDrainedSegment(drainEpoch, early);
+    }
+  }
+
+  if (!slotClosing && !globalClosing && (nativeAcc || (acc && !acc.isDestroyed()))) {
+    try {
+      if (nativeAcc) await nativeAcc.waitDrainIdle();
+      else await acc.webContents.executeJavaScript('window.__waitDrainIdle()');
+    } catch {}
+    const drainDeadline = performance.now() + 2000;
+    while (pendingDrainMeta.size > 0 && performance.now() < drainDeadline) {
+      await sleep(5);
+    }
+  }
+  slotClosing = true;
+  ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
+  ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
+  ipcMain.removeListener('acc-drain-done', onAccDrainDone);
+  try { sock.end(); } catch {}
+  await waitActiveTexturesDrained(250);
+  releaseAllActiveTextures('persistentShutdown');
+  try {
+    if (src && !src.isDestroyed()) {
+      await src.webContents.executeJavaScript(atlas
+        ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
+        : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
+      src.destroy();
+    }
+  } catch {}
+  try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+  try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
+  activeCleanups.delete(cleanupSlot);
+}
+
+app.whenReady().then(async () => {
+  try {
+    if (cfg.probeEnvOnly) {
+      await runProbeEnvOnly();
+      return;
+    }
+    const workerIds = Array.isArray(cfg.workerIds) && cfg.workerIds.length > 0
+      ? cfg.workerIds
+      : [typeof cfg.workerId === 'number' ? cfg.workerId : 0];
+    await Promise.all(workerIds.map((id) => runWorkerSlot(id)));
+    globalClosing = true;
     app.exit(0);
   } catch (err) {
     await failAndExit(err);

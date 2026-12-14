@@ -1,0 +1,719 @@
+﻿'use strict';
+
+// Zero-dependency ISO-BMFF (MP4/MOV) video track demuxer + WebCodecs sequential GPU decoder
+// and pluggable seek adapter (window.seek, Remotion, Hyperframes, HTML5 <video>, Web Animations).
+
+function parseMp4VideoTrack(buf) {
+  const u8 = buf instanceof Uint8Array
+    ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    : new Uint8Array(buf);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const readType = (o) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
+
+  const iterBoxes = (start, end, cb) => {
+    let o = start;
+    while (o + 8 <= end) {
+      let size = dv.getUint32(o);
+      const type = readType(o + 4);
+      let hdr = 8;
+      if (size === 1) {
+        if (o + 16 > end) break;
+        size = Number(dv.getBigUint64(o + 8));
+        hdr = 16;
+      } else if (size === 0) {
+        size = end - o;
+      }
+      if (size < hdr || o + size > end) break;
+      cb(type, o + hdr, o + size);
+      o += size;
+    }
+  };
+
+  const findBox = (start, end, target) => {
+    let found = null;
+    iterBoxes(start, end, (t, s, e) => {
+      if (!found && t === target) found = [s, e];
+    });
+    return found;
+  };
+
+  const moov = findBox(0, u8.length, 'moov');
+  if (!moov) return null;
+
+  let mvhdTimescale = 1000;
+  const mvhd = findBox(moov[0], moov[1], 'mvhd');
+  if (mvhd && mvhd[1] - mvhd[0] >= 16) {
+    const v = u8[mvhd[0]];
+    mvhdTimescale = v === 1 ? dv.getUint32(mvhd[0] + 20) : dv.getUint32(mvhd[0] + 12);
+  }
+
+  let videoTrack = null;
+  iterBoxes(moov[0], moov[1], (type, s, e) => {
+    if (type !== 'trak' || videoTrack) return;
+    const mdia = findBox(s, e, 'mdia');
+    if (!mdia) return;
+    const hdlr = findBox(mdia[0], mdia[1], 'hdlr');
+    if (!hdlr || hdlr[1] - hdlr[0] < 12 || readType(hdlr[0] + 8) !== 'vide') return;
+
+    const mdhd = findBox(mdia[0], mdia[1], 'mdhd');
+    if (!mdhd || mdhd[1] - mdhd[0] < 20) return;
+    const mdhdVer = u8[mdhd[0]];
+    const timescale = mdhdVer === 1 ? dv.getUint32(mdhd[0] + 20) : dv.getUint32(mdhd[0] + 12);
+    const mdhdDur = mdhdVer === 1 ? Number(dv.getBigUint64(mdhd[0] + 24)) : dv.getUint32(mdhd[0] + 16);
+    if (!timescale) return;
+
+    const minf = findBox(mdia[0], mdia[1], 'minf');
+    if (!minf) return;
+    const stbl = findBox(minf[0], minf[1], 'stbl');
+    if (!stbl) return;
+
+    const stsd = findBox(stbl[0], stbl[1], 'stsd');
+    if (!stsd || stsd[1] - stsd[0] < 16) return;
+    let codec = '';
+    let description = null;
+    let codedWidth = 0;
+    let codedHeight = 0;
+    iterBoxes(stsd[0] + 8, stsd[1], (entryType, es, ee) => {
+      if (codec || ee - es < 78) return;
+      codedWidth = dv.getUint16(es + 24);
+      codedHeight = dv.getUint16(es + 26);
+      iterBoxes(es + 78, ee, (ct, cs, ce) => {
+        if (codec) return;
+        const hex = (b) => b.toString(16).padStart(2, '0');
+        if (ct === 'avcC' && (entryType === 'avc1' || entryType === 'avc3') && ce - cs >= 4) {
+          description = u8.slice(cs, ce);
+          codec = 'avc1.' + hex(u8[cs + 1]) + hex(u8[cs + 2]) + hex(u8[cs + 3]);
+        } else if (ct === 'hvcC' && (entryType === 'hvc1' || entryType === 'hev1') && ce - cs >= 13) {
+          description = u8.slice(cs, ce);
+          const profileSpace = ['', 'A', 'B', 'C'][(u8[cs + 1] >> 6) & 3];
+          const tier = (u8[cs + 1] & 0x20) ? 'H' : 'L';
+          const profileIdc = u8[cs + 1] & 0x1f;
+          const levelIdc = u8[cs + 12];
+          codec = `${entryType}.${profileSpace}${profileIdc}.6.${tier}${levelIdc}.B0`;
+        } else if (ct === 'vpcC' && (entryType === 'vp09' || entryType === 'vp08') && ce - cs >= 8) {
+          const prof = u8[cs + 4];
+          const lvl = u8[cs + 5];
+          const bitDepth = (u8[cs + 6] >> 4) & 0xf;
+          codec = `vp09.${String(prof).padStart(2, '0')}.${String(lvl).padStart(2, '0')}.${String(bitDepth || 8).padStart(2, '0')}`;
+        } else if (ct === 'av1C' && entryType === 'av01' && ce - cs >= 4) {
+          const prof = (u8[cs + 1] >> 5) & 7;
+          const lvl = u8[cs + 1] & 31;
+          const tier = (u8[cs + 2] >> 7) ? 'H' : 'M';
+          const bitDepth = (u8[cs + 2] & 0x40) ? ((u8[cs + 2] & 0x20) ? 12 : 10) : 8;
+          codec = `av01.${prof}.${String(lvl).padStart(2, '0')}${tier}.${String(bitDepth).padStart(2, '0')}`;
+        }
+      });
+    });
+    if (!codec || !codedWidth || !codedHeight) return;
+
+    const stsz = findBox(stbl[0], stbl[1], 'stsz');
+    if (!stsz || stsz[1] - stsz[0] < 12) return;
+    const uniformSize = dv.getUint32(stsz[0] + 4);
+    const sampleCount = dv.getUint32(stsz[0] + 8);
+    if (sampleCount === 0) return;
+    const sizes = new Uint32Array(sampleCount);
+    if (uniformSize !== 0) {
+      sizes.fill(uniformSize);
+    } else {
+      if (stsz[0] + 12 + sampleCount * 4 > stsz[1]) return;
+      for (let i = 0; i < sampleCount; i++) sizes[i] = dv.getUint32(stsz[0] + 12 + i * 4);
+    }
+
+    const stco = findBox(stbl[0], stbl[1], 'stco');
+    const co64 = findBox(stbl[0], stbl[1], 'co64');
+    const chunkOffsets = [];
+    if (stco && stco[1] - stco[0] >= 8) {
+      const cnt = dv.getUint32(stco[0] + 4);
+      for (let i = 0; i < cnt; i++) chunkOffsets.push(dv.getUint32(stco[0] + 8 + i * 4));
+    } else if (co64 && co64[1] - co64[0] >= 8) {
+      const cnt = dv.getUint32(co64[0] + 4);
+      for (let i = 0; i < cnt; i++) chunkOffsets.push(Number(dv.getBigUint64(co64[0] + 8 + i * 8)));
+    } else {
+      return;
+    }
+
+    const stsc = findBox(stbl[0], stbl[1], 'stsc');
+    if (!stsc || stsc[1] - stsc[0] < 8) return;
+    const stscCnt = dv.getUint32(stsc[0] + 4);
+    const stscEntries = [];
+    for (let i = 0; i < stscCnt; i++) {
+      stscEntries.push({
+        firstChunk: dv.getUint32(stsc[0] + 8 + i * 12),
+        spc: dv.getUint32(stsc[0] + 12 + i * 12)
+      });
+    }
+    if (stscEntries.length === 0) return;
+
+    const offsets = new Float64Array(sampleCount);
+    let si = 0;
+    let scIdx = 0;
+    for (let ci = 0; ci < chunkOffsets.length && si < sampleCount; ci++) {
+      const chunkNum = ci + 1;
+      while (scIdx + 1 < stscEntries.length && stscEntries[scIdx + 1].firstChunk <= chunkNum) scIdx++;
+      const spc = stscEntries[scIdx].spc;
+      let off = chunkOffsets[ci];
+      for (let j = 0; j < spc && si < sampleCount; j++) {
+        offsets[si] = off;
+        off += sizes[si];
+        si++;
+      }
+    }
+
+    const stts = findBox(stbl[0], stbl[1], 'stts');
+    if (!stts || stts[1] - stts[0] < 8) return;
+    const sttsCnt = dv.getUint32(stts[0] + 4);
+    const dts = new Float64Array(sampleCount);
+    const durs = new Uint32Array(sampleCount);
+    let curDts = 0;
+    let idx = 0;
+    for (let i = 0; i < sttsCnt && idx < sampleCount; i++) {
+      const cnt = dv.getUint32(stts[0] + 8 + i * 8);
+      const delta = dv.getUint32(stts[0] + 12 + i * 8);
+      for (let j = 0; j < cnt && idx < sampleCount; j++) {
+        dts[idx] = curDts;
+        durs[idx] = delta;
+        curDts += delta;
+        idx++;
+      }
+    }
+
+    const pts = new Float64Array(dts);
+    const ctts = findBox(stbl[0], stbl[1], 'ctts');
+    if (ctts && ctts[1] - ctts[0] >= 8) {
+      const cVer = u8[ctts[0]];
+      const cCnt = dv.getUint32(ctts[0] + 4);
+      let k = 0;
+      for (let i = 0; i < cCnt && k < sampleCount; i++) {
+        const cnt = dv.getUint32(ctts[0] + 8 + i * 8);
+        const off = cVer === 1 ? dv.getInt32(ctts[0] + 12 + i * 8) : dv.getUint32(ctts[0] + 12 + i * 8);
+        for (let j = 0; j < cnt && k < sampleCount; j++) {
+          pts[k] = dts[k] + off;
+          k++;
+        }
+      }
+    }
+
+    // Account for edit list (elst) initial media_time / empty delay if present.
+    let ptsShift = Infinity;
+    for (let i = 0; i < Math.min(32, sampleCount); i++) {
+      if (pts[i] < ptsShift) ptsShift = pts[i];
+    }
+    if (!Number.isFinite(ptsShift)) ptsShift = 0;
+    let emptyDelayUs = 0;
+    const edts = findBox(s, e, 'edts');
+    if (edts) {
+      const elst = findBox(edts[0], edts[1], 'elst');
+      if (elst && elst[1] - elst[0] >= 8) {
+        const eVer = u8[elst[0]];
+        const eCnt = dv.getUint32(elst[0] + 4);
+        let eo = elst[0] + 8;
+        for (let i = 0; i < eCnt; i++) {
+          const segDur = eVer === 1 ? Number(dv.getBigUint64(eo)) : dv.getUint32(eo);
+          const mediaTime = eVer === 1 ? Number(dv.getBigInt64(eo + 8)) : dv.getInt32(eo + 4);
+          eo += eVer === 1 ? 20 : 12;
+          if (mediaTime === -1) {
+            emptyDelayUs += Math.round((segDur / Math.max(1, mvhdTimescale)) * 1e6);
+          } else {
+            ptsShift = mediaTime;
+            break;
+          }
+        }
+      }
+    }
+
+    const isKey = new Uint8Array(sampleCount);
+    const stss = findBox(stbl[0], stbl[1], 'stss');
+    if (stss && stss[1] - stss[0] >= 8) {
+      const kCnt = dv.getUint32(stss[0] + 4);
+      for (let i = 0; i < kCnt; i++) {
+        const k = dv.getUint32(stss[0] + 8 + i * 4) - 1;
+        if (k >= 0 && k < sampleCount) isKey[k] = 1;
+      }
+    } else {
+      isKey.fill(1);
+    }
+    if (sampleCount > 0) isKey[0] = 1;
+
+    const samples = new Array(sampleCount);
+    const keyframeIndices = [];
+    let maxPtsUs = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      const ptsUs = Math.round(((pts[i] - ptsShift) / timescale) * 1e6) + emptyDelayUs;
+      const durUs = Math.round((durs[i] / timescale) * 1e6);
+      if (ptsUs + durUs > maxPtsUs) maxPtsUs = ptsUs + durUs;
+      const key = isKey[i] === 1;
+      if (key) keyframeIndices.push(i);
+      samples[i] = { offset: offsets[i], size: sizes[i], ptsUs, durUs, isKey: key };
+    }
+
+    videoTrack = {
+      codec,
+      description,
+      codedWidth,
+      codedHeight,
+      timescale,
+      durationSec: Math.max(mdhdDur / timescale, maxPtsUs / 1e6),
+      samples,
+      keyframeIndices,
+      u8
+    };
+  });
+
+  return videoTrack;
+}
+
+// Compute source/destination rects implementing CSS object-fit (contain, cover, fill, none, scale-down).
+function computeObjectFitRect(fit, srcW, srcH, dstW, dstH) {
+  if (fit === 'fill' || !srcW || !srcH || !dstW || !dstH) {
+    return { sx: 0, sy: 0, sw: srcW, sh: srcH, dx: 0, dy: 0, dw: dstW, dh: dstH };
+  }
+  const srcRatio = srcW / srcH;
+  const dstRatio = dstW / dstH;
+  if (fit === 'cover') {
+    if (srcRatio > dstRatio) {
+      const sw = srcH * dstRatio;
+      return { sx: (srcW - sw) * 0.5, sy: 0, sw, sh: srcH, dx: 0, dy: 0, dw: dstW, dh: dstH };
+    }
+    const sh = srcW / dstRatio;
+    return { sx: 0, sy: (srcH - sh) * 0.5, sw: srcW, sh, dx: 0, dy: 0, dw: dstW, dh: dstH };
+  }
+  if (fit === 'none') {
+    return { sx: 0, sy: 0, sw: srcW, sh: srcH, dx: (dstW - srcW) * 0.5, dy: (dstH - srcH) * 0.5, dw: srcW, dh: srcH };
+  }
+  // contain / scale-down
+  let dw = dstW;
+  let dh = dstH;
+  if (srcRatio > dstRatio) dh = dstW / srcRatio;
+  else dw = dstH * srcRatio;
+  if (fit === 'scale-down' && dw > srcW && dh > srcH) {
+    dw = srcW;
+    dh = srcH;
+  }
+  return { sx: 0, sy: 0, sw: srcW, sh: srcH, dx: (dstW - dw) * 0.5, dy: (dstH - dh) * 0.5, dw, dh };
+}
+
+async function readMediaBytes(urlStr) {
+  if (!urlStr) return null;
+  if (/^file:\/\//i.test(urlStr)) {
+    try {
+      const fs = require('node:fs');
+      const { fileURLToPath } = require('node:url');
+      return fs.readFileSync(fileURLToPath(urlStr));
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const res = await fetch(urlStr);
+    if (!res.ok) return null;
+    return new Uint8Array(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+async function createWebCodecsVideoDriver(videoEl, track) {
+  if (typeof VideoDecoder === 'undefined') return null;
+  const hwMode = process.env.SEEK2MP4_VIDEO_DECODER === 'software' ? 'prefer-software' : 'prefer-hardware';
+  const baseCfg = {
+    codec: track.codec,
+    ...(track.description ? { description: track.description } : {}),
+    codedWidth: track.codedWidth,
+    codedHeight: track.codedHeight,
+    hardwareAcceleration: hwMode
+  };
+  let sup = await VideoDecoder.isConfigSupported(baseCfg).catch(() => ({ supported: false }));
+  let cfg = baseCfg;
+  if (!sup || !sup.supported) {
+    cfg = { ...baseCfg, hardwareAcceleration: 'prefer-software' };
+    sup = await VideoDecoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
+    if (!sup || !sup.supported) return null;
+  }
+
+  // Keep <video> in layout so flex/grid/CSS selectors and JS listeners keep working,
+  // while painting decoded GPU VideoFrames into an exact-geometry overlay <canvas>.
+  videoEl.pause();
+  videoEl.removeAttribute('autoplay');
+  videoEl.style.visibility = 'hidden';
+  try { videoEl.play = () => Promise.resolve(); } catch {}
+
+  const cv = document.createElement('canvas');
+  cv.setAttribute('data-seek2mp4-video-overlay', '1');
+  cv.style.cssText = 'position:fixed;pointer-events:none;margin:0;padding:0;border:0;display:block;';
+  document.documentElement.appendChild(cv);
+  const ctx = cv.getContext('2d', { alpha: true });
+
+  let virtualTime = 0;
+  try {
+    Object.defineProperty(videoEl, 'currentTime', {
+      configurable: true,
+      get: () => virtualTime,
+      set: (v) => { virtualTime = Number(v) || 0; }
+    });
+    Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => true });
+    Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+    if (!Number.isFinite(videoEl.duration)) {
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => track.durationSec });
+    }
+  } catch {}
+
+  const syncOverlayBox = () => {
+    const r = videoEl.getBoundingClientRect();
+    const cs = getComputedStyle(videoEl);
+    const w = Math.max(1, Math.round(r.width));
+    const h = Math.max(1, Math.round(r.height));
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
+    }
+    cv.style.left = r.left + 'px';
+    cv.style.top = r.top + 'px';
+    cv.style.width = r.width + 'px';
+    cv.style.height = r.height + 'px';
+    cv.style.borderRadius = cs.borderRadius;
+    cv.style.opacity = cs.opacity;
+    cv.style.filter = cs.filter;
+    cv.style.clipPath = cs.clipPath;
+    cv.style.backgroundColor = cs.backgroundColor;
+    cv.style.zIndex = cs.zIndex === 'auto' ? '1' : cs.zIndex;
+    return { w, h, fit: cs.objectFit || 'contain' };
+  };
+
+  // Bounded buffer (<= 4 unclosed VideoFrames) so D3D11/NVDEC never exhausts its hardware surface pool.
+  const MAX_IN_FLIGHT_DECODES = 4;
+  let dec = null;
+  let decErr = null;
+  let decoded = [];
+  let waiters = [];
+  let feedIdx = 0;
+  let flushed = false;
+  let currentFrame = null;
+  let currentFrameEndUs = -1;
+  let lastDrawnPtsUs = -Infinity;
+  let lastBoxW = 0;
+  let lastBoxH = 0;
+
+  const notify = () => {
+    if (waiters.length === 0) return;
+    const list = waiters;
+    waiters = [];
+    for (const fn of list) fn();
+  };
+
+  const resetDecoderAtSample = (sampleIdx) => {
+    if (currentFrame) { try { currentFrame.close(); } catch {} currentFrame = null; }
+    for (const vf of decoded) { try { vf.close(); } catch {} }
+    decoded = [];
+    currentFrameEndUs = -1;
+    lastDrawnPtsUs = -Infinity;
+    decErr = null;
+    flushed = false;
+    feedIdx = sampleIdx;
+    if (dec) {
+      try { dec.close(); } catch {}
+    }
+    dec = new VideoDecoder({
+      output: (vf) => {
+        // Insert in ascending timestamp order (VideoDecoder already outputs in PTS order,
+        // this guards against any driver quirk).
+        if (decoded.length === 0 || decoded[decoded.length - 1].timestamp <= vf.timestamp) {
+          decoded.push(vf);
+        } else {
+          let i = decoded.length - 1;
+          while (i > 0 && decoded[i - 1].timestamp > vf.timestamp) i--;
+          decoded.splice(i, 0, vf);
+        }
+        notify();
+      },
+      error: (err) => {
+        decErr = err instanceof Error ? err : new Error(String(err));
+        notify();
+      }
+    });
+    dec.configure(cfg);
+  };
+
+  const findKeyframeBefore = (targetUs) => {
+    const keys = track.keyframeIndices;
+    let lo = 0;
+    let hi = keys.length - 1;
+    let best = keys[0] || 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const sIdx = keys[mid];
+      if (track.samples[sIdx].ptsUs <= targetUs + 1500) {
+        best = sIdx;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  };
+
+  const feedMore = () => {
+    if (!dec || dec.state !== 'configured' || decErr) return;
+    while (feedIdx < track.samples.length && (dec.decodeQueueSize + decoded.length) < MAX_IN_FLIGHT_DECODES) {
+      const s = track.samples[feedIdx++];
+      dec.decode(new EncodedVideoChunk({
+        type: s.isKey ? 'key' : 'delta',
+        timestamp: s.ptsUs,
+        duration: s.durUs,
+        data: track.u8.subarray(s.offset, s.offset + s.size)
+      }));
+    }
+  };
+
+  const drawFrame = (vf) => {
+    const { w, h, fit } = syncOverlayBox();
+    if (!vf) return;
+    if (vf.timestamp === lastDrawnPtsUs && w === lastBoxW && h === lastBoxH) return;
+    const rect = computeObjectFitRect(fit, vf.displayWidth || track.codedWidth, vf.displayHeight || track.codedHeight, w, h);
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(vf, rect.sx, rect.sy, rect.sw, rect.sh, rect.dx, rect.dy, rect.dw, rect.dh);
+    lastDrawnPtsUs = vf.timestamp;
+    lastBoxW = w;
+    lastBoxH = h;
+  };
+
+  const finishSeekSync = () => {
+    drawFrame(currentFrame);
+    videoEl.dispatchEvent(new Event('timeupdate'));
+    videoEl.dispatchEvent(new Event('seeked'));
+  };
+
+  const tryConsumeSync = (targetUs) => {
+    while (decoded.length > 0 && decoded[0].timestamp <= targetUs + 1500) {
+      if (currentFrame) currentFrame.close();
+      currentFrame = decoded.shift();
+      currentFrameEndUs = decoded.length > 0
+        ? decoded[0].timestamp
+        : (currentFrame.timestamp + (currentFrame.duration || 16667));
+      feedMore();
+    }
+    if (currentFrame && decoded.length > 0) {
+      currentFrameEndUs = decoded[0].timestamp;
+      return true;
+    }
+    if (flushed && currentFrame) {
+      currentFrameEndUs = Math.round(track.durationSec * 1e6) + 1e6;
+      return true;
+    }
+    return false;
+  };
+
+  const seekToAsync = async (targetUs) => {
+    while (true) {
+      if (decErr) throw decErr;
+      feedMore();
+      if (tryConsumeSync(targetUs)) break;
+      if (feedIdx >= track.samples.length) {
+        if (!flushed) {
+          flushed = true;
+          await dec.flush();
+          continue;
+        }
+        break;
+      }
+      await new Promise((resolve) => waiters.push(resolve));
+    }
+    finishSeekSync();
+  };
+
+  // Synchronous when the target VideoFrame is already decoded in the lookahead buffer
+  // (the steady-state case during sequential capture); only returns a Promise on cold
+  // start, keyframe jumps, or when the hardware decoder hasn't caught up yet.
+  const seekTo = (tSec) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, track.durationSec - 1e-4), Number(tSec) || 0));
+    virtualTime = clamped;
+    const targetUs = Math.round(clamped * 1e6);
+
+    if (currentFrame && targetUs >= currentFrame.timestamp - 1500 && targetUs < currentFrameEndUs - 1500) {
+      finishSeekSync();
+      return;
+    }
+
+    const keyIdx = findKeyframeBefore(targetUs);
+    const needReset = !dec
+      || dec.state !== 'configured'
+      || Boolean(decErr)
+      || (currentFrame && targetUs < currentFrame.timestamp - 1500)
+      || (keyIdx > feedIdx + 4);
+
+    if (needReset) {
+      resetDecoderAtSample(keyIdx);
+    }
+
+    if (!decErr) {
+      feedMore();
+      if (tryConsumeSync(targetUs)) {
+        finishSeekSync();
+        return;
+      }
+    }
+    return seekToAsync(targetUs);
+  };
+
+  const destroy = () => {
+    if (currentFrame) { try { currentFrame.close(); } catch {} currentFrame = null; }
+    for (const vf of decoded) { try { vf.close(); } catch {} }
+    decoded = [];
+    if (dec) { try { dec.close(); } catch {} dec = null; }
+    try { cv.remove(); } catch {}
+  };
+
+  // Prime first frame so layout & decoder are validated up front.
+  await seekTo(0);
+  return { kind: 'webcodecs', seekTo, destroy };
+}
+
+async function createNativeVideoDriver(videoEl) {
+  videoEl.preload = 'auto';
+  videoEl.pause();
+  videoEl.removeAttribute('autoplay');
+  await new Promise((resolve) => {
+    if (videoEl.readyState >= 2 || videoEl.error) return resolve();
+    videoEl.addEventListener('loadeddata', resolve, { once: true });
+    videoEl.addEventListener('error', resolve, { once: true });
+    setTimeout(resolve, 5000);
+  });
+
+  const seekTo = async (tSec) => {
+    const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : Infinity;
+    const clamped = Math.max(0, Math.min(dur - 1e-4, Number(tSec) || 0));
+    if (Math.abs(videoEl.currentTime - clamped) > 1e-5) {
+      await new Promise((resolve) => {
+        const done = () => resolve();
+        videoEl.addEventListener('seeked', done, { once: true });
+        videoEl.currentTime = clamped;
+      });
+    } else {
+      videoEl.dispatchEvent(new Event('timeupdate'));
+      videoEl.dispatchEvent(new Event('seeked'));
+    }
+  };
+
+  return { kind: 'native-video', seekTo, destroy: () => {} };
+}
+
+async function installSeekAdapter(opts = {}) {
+  const mode = String(opts.mode || 'auto').toLowerCase();
+  const fps = Number(opts.fps) || 60;
+
+  // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
+  if (typeof window.seek === 'function') {
+    return { installed: true, driver: 'window.seek', destroy: () => {} };
+  }
+  if (mode === 'custom') {
+    return { installed: false, driver: null, destroy: () => {} };
+  }
+
+  // 2. Remotion adapter (window.remotion_setFrame / window.__remotion_setFrame).
+  if (mode === 'auto' || mode === 'remotion') {
+    const setFrame = typeof window.remotion_setFrame === 'function'
+      ? window.remotion_setFrame
+      : (typeof window.__remotion_setFrame === 'function' ? window.__remotion_setFrame : null);
+    if (setFrame) {
+      window.seek = (t) => setFrame(Math.round((Number(t) || 0) * fps));
+      return { installed: true, driver: 'remotion', destroy: () => {} };
+    }
+    if (mode === 'remotion') {
+      return { installed: false, driver: null, destroy: () => {} };
+    }
+  }
+
+  // 3. Hyperframes / generic seekTo adapter.
+  if (mode === 'auto' || mode === 'hyperframes') {
+    const hfSeek = (window.__hf && typeof window.__hf.seek === 'function' && ((t) => window.__hf.seek(t)))
+      || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => window.__hyperframes.seek(t)))
+      || (typeof window.seekTo === 'function' && ((t) => window.seekTo(t)))
+      || null;
+    if (hfSeek) {
+      window.seek = hfSeek;
+      return { installed: true, driver: 'hyperframes', destroy: () => {} };
+    }
+    if (mode === 'hyperframes') {
+      return { installed: false, driver: null, destroy: () => {} };
+    }
+  }
+
+  // 4. HTML5 <video> + Web Animations (WAAPI) auto-driver.
+  const videos = Array.from(document.querySelectorAll('video'));
+  const anims = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
+  if (mode === 'auto' && videos.length === 0 && anims.length === 0) {
+    return { installed: false, driver: null, destroy: () => {} };
+  }
+
+  const videoDrivers = [];
+  for (const v of videos) {
+    const srcUrl = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+    let drv = null;
+    if (srcUrl) {
+      const bytes = await readMediaBytes(srcUrl);
+      if (bytes) {
+        const track = parseMp4VideoTrack(bytes);
+        if (track) {
+          drv = await createWebCodecsVideoDriver(v, track);
+        }
+      }
+    }
+    if (!drv) {
+      drv = await createNativeVideoDriver(v);
+    }
+    videoDrivers.push(drv);
+  }
+
+  const syncAnimations = (tSec) => {
+    if (typeof document.getAnimations !== 'function') return;
+    const ms = (Number(tSec) || 0) * 1000;
+    for (const a of document.getAnimations()) {
+      try {
+        a.pause();
+        a.currentTime = ms;
+      } catch {}
+    }
+  };
+
+  window.seek = (t) => {
+    if (videoDrivers.length === 0) {
+      syncAnimations(t);
+      return;
+    }
+    if (videoDrivers.length === 1) {
+      const p = videoDrivers[0].seekTo(t);
+      if (p && typeof p.then === 'function') {
+        return p.then(() => { syncAnimations(t); });
+      }
+      syncAnimations(t);
+      return;
+    }
+    let pending = null;
+    for (const d of videoDrivers) {
+      const p = d.seekTo(t);
+      if (p && typeof p.then === 'function') {
+        if (!pending) pending = [p];
+        else pending.push(p);
+      }
+    }
+    if (pending) {
+      return Promise.all(pending).then(() => { syncAnimations(t); });
+    }
+    syncAnimations(t);
+  };
+
+  const kinds = videoDrivers.map((d) => d.kind);
+  const driverName = kinds.length > 0 ? `media(${kinds.join(',')})` : 'waapi';
+  return {
+    installed: true,
+    driver: driverName,
+    destroy: () => {
+      for (const d of videoDrivers) {
+        try { d.destroy(); } catch {}
+      }
+    }
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseMp4VideoTrack, computeObjectFitRect, installSeekAdapter };
+}
