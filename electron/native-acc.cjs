@@ -149,6 +149,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
   let liveFfmpegCount = 0;
   let activeFfEpoch = 0;
   let currentSegIndex = 0;
+  let currentCloseDirect = true;
   let totalFrames = 0;
   let lastProgressSent = 0;
   let pollTimer = null;
@@ -273,7 +274,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     });
   };
 
-  const beginSegment = ({ segIndex, segEpoch, frames, ffmpegArgs, rawH264Path, initialEpoch }) => {
+  const beginSegment = ({ segIndex, segEpoch, frames, ffmpegArgs, rawH264Path, initialEpoch, outMode = 0, directTarget = '', directOffset = -1, closeDirect = true }) => {
     cancelPoll();
     drainTexReleases(true);
     while (heldTextureCallbacks.length > 0) {
@@ -298,11 +299,16 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     totalFrames = Number(frames) || 0;
     lastProgressSent = 0;
 
+    currentCloseDirect = closeDirect !== false;
+    const effOutMode = nvencActive ? (Number(outMode) || 0) : 0;
     const bRes = addon.beginSegment(
       engineId,
       totalFrames,
       (Number(initialEpoch) || 0) & 0xf,
-      nvencActive ? String(rawH264Path || '') : ''
+      nvencActive ? String(rawH264Path || '') : '',
+      effOutMode,
+      effOutMode > 0 ? String(directTarget || '') : '',
+      effOutMode === 1 ? Number(directOffset ?? -1) : -1
     );
     if (!bRes || !bRes.ok) {
       return { ok: false, error: (bRes && bRes.error) || 'native beginSegment failed' };
@@ -371,10 +377,23 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     const stampEpoch = typeof segEpoch === 'number' ? segEpoch : activeFfEpoch;
 
     if (nvencActive) {
-      const fRes = addon.finishNvencSegment(engineId);
+      const fRes = addon.finishNvencSegment(engineId, currentCloseDirect);
       const st = addon.getStats(engineId);
       const flushMs = performance.now() - t0;
-      const avccSegment = (fRes && fRes.ok && fRes.inMemory)
+      const outMode = (fRes && typeof fRes.outMode === 'number') ? fRes.outMode : 0;
+      const directMeta = (fRes && fRes.ok && (outMode === 1 || outMode === 2))
+        ? {
+            outMode,
+            spsBase64: fRes.sps ? fRes.sps.toString('base64') : '',
+            ppsBase64: fRes.pps ? fRes.pps.toString('base64') : '',
+            sampleSizesBase64: fRes.sampleSizes ? fRes.sampleSizes.toString('base64') : '',
+            syncSamplesBase64: fRes.syncSamples ? fRes.syncSamples.toString('base64') : '',
+            mdatBytes: Number(fRes.mdatBytes) || 0,
+            ...(outMode === 1 ? { directEndOffset: Number(fRes.directEndOffset) || 0 } : {}),
+            ...(outMode === 2 ? { shmName: String(fRes.shmName || '') } : {})
+          }
+        : null;
+      const avccSegment = (!directMeta && fRes && fRes.ok && fRes.inMemory)
         ? {
             sps: fRes.sps,
             pps: fRes.pps,
@@ -393,7 +412,8 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
           drainMs: flushMs,
           rawH264: true,
           inMemoryAvcc: Boolean(avccSegment),
-          avccSegment
+          avccSegment,
+          directMeta
         }));
       }
       return {
@@ -524,4 +544,11 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
   };
 }
 
-module.exports = { createNativeAccumulator, tryLoadNativeAddon };
+function releaseNativeShm(names) {
+  const addon = tryLoadNativeAddon();
+  if (addon && typeof addon.releaseShm === 'function') {
+    try { addon.releaseShm(names); } catch {}
+  }
+}
+
+module.exports = { createNativeAccumulator, tryLoadNativeAddon, releaseNativeShm };

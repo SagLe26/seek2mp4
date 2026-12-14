@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getGpuCapabilities, probeNvenc, render, resolveFfmpeg } from '../dist/index.js';
+import { createRenderer, getGpuCapabilities, probeNvenc, render, renderStream, resolveFfmpeg } from '../dist/index.js';
 
 const W = 540;
 const H = 960;
@@ -571,10 +571,14 @@ describe('seek2mp4 render integration', () => {
     const prevMux = process.env.SEEK2MP4_MUX;
     try {
       delete process.env.SEEK2MP4_MUX;
+      const outDirectW1 = path.join(tmpDir, 'mux-direct-w1.mp4');
+      const rNatW1 = await render({ entry: indexHtml, output: outDirectW1, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 1, encoder: 'nvenc' });
       const rNat = await render({ entry: indexHtml, output: outNative, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
-      assert.equal(rNat.muxer, 'native-mp4');
+      assert.equal(rNatW1.muxer, 'direct-stream');
+      assert.equal(rNat.muxer, 'direct-stream');
       assert.equal(rNat.frames, 60);
-      // Top-level boxes must be ftyp -> moov -> mdat (+faststart)
+      assert.equal(sha256File(outDirectW1), sha256File(outNative), 'direct-stream must be byte-identical across workers=1 vs 2');
+      // Top-level boxes must have moov before mdat (+faststart)
       const buf = fs.readFileSync(outNative);
       const boxes = [];
       for (let off = 0; off + 8 <= buf.length;) {
@@ -584,7 +588,9 @@ describe('seek2mp4 render integration', () => {
         boxes.push(type);
         off += sz;
       }
-      assert.deepEqual(boxes, ['ftyp', 'moov', 'mdat']);
+      assert.equal(boxes[0], 'ftyp');
+      assert.equal(boxes[1], 'moov');
+      assert.equal(boxes[boxes.length - 1], 'mdat');
 
       process.env.SEEK2MP4_MUX = 'ffmpeg';
       const rFf = await render({ entry: indexHtml, output: outFfmpeg, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
@@ -661,5 +667,71 @@ describe('seek2mp4 render integration', () => {
     const r2 = await render({ ...base, output: out2, workers: 2 });
     assert.equal(r1.frames, 60);
     assert.equal(sha256File(out1), sha256File(out2), 'preset=fast must be byte-identical across workers=1 vs 2');
+  });
+
+  it('streams live Fragmented MP4 via renderStream(), warm renderer.renderStream(), and CLI -o - with bit-for-bit decoded parity', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
+    }
+    const outClassic = path.join(tmpDir, 'stream-classic.mp4');
+    const outFmp4 = path.join(tmpDir, 'stream-live.fmp4');
+    const outWarmFmp4 = path.join(tmpDir, 'stream-warm.fmp4');
+    const outStdoutFmp4 = path.join(tmpDir, 'stream-stdout.fmp4');
+
+    await render({ entry: indexHtml, output: outClassic, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+
+    // 1. Cold renderStream()
+    const chunks = [];
+    const { stream, done } = renderStream({ entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+    stream.on('data', (c) => chunks.push(c));
+    const endP = new Promise((res, rej) => { stream.once('end', res); stream.once('error', rej); });
+    const [sRes] = await Promise.all([done, endP]);
+    assert.equal(sRes.muxer, 'fmp4-stream');
+    assert.equal(sRes.frames, 60);
+    assert.ok(chunks.length >= 3, `expected init + >=2 media fragments, got ${chunks.length}`);
+    const fmp4Buf = Buffer.concat(chunks);
+    fs.writeFileSync(outFmp4, fmp4Buf);
+
+    // Verify ISO-BMFF fMP4 box sequence: ftyp -> moov -> moof -> mdat -> moof -> mdat
+    const fboxes = [];
+    for (let o = 0; o + 8 <= fmp4Buf.length;) {
+      let sz = fmp4Buf.readUInt32BE(o);
+      const ty = fmp4Buf.subarray(o + 4, o + 8).toString('ascii');
+      if (sz === 1) sz = Number(fmp4Buf.readBigUInt64BE(o + 8));
+      fboxes.push(ty); o += sz;
+    }
+    assert.deepEqual(fboxes, ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat']);
+
+    // 2. Warm renderer.renderStream() must match cold renderStream() byte-for-byte
+    const renderer = await createRenderer({ entry: indexHtml, width: W, height: H, fps: FPS, workers: 2, encoder: 'nvenc' });
+    try {
+      const wChunks = [];
+      const ws = renderer.renderStream({ duration: 2, segmentSeconds: 1 });
+      ws.stream.on('data', (c) => wChunks.push(c));
+      const wEnd = new Promise((res, rej) => { ws.stream.once('end', res); ws.stream.once('error', rej); });
+      const [wRes] = await Promise.all([ws.done, wEnd]);
+      assert.equal(wRes.muxer, 'fmp4-stream');
+      fs.writeFileSync(outWarmFmp4, Buffer.concat(wChunks));
+      assert.equal(sha256File(outWarmFmp4), sha256File(outFmp4), 'warm renderer.renderStream() must match cold renderStream() byte-for-byte');
+    } finally {
+      await renderer.close();
+    }
+
+    // 3. Bit-for-bit decoded pixel parity vs classic direct-stream MP4
+    const dClassic = decodeRgbFrames(outClassic, W, H);
+    const dFmp4 = decodeRgbFrames(outFmp4, W, H);
+    assert.equal(dFmp4.count, 60);
+    assert.ok(dClassic.buf.equals(dFmp4.buf), 'fMP4 decoded pixels must match classic MP4 bit-for-bit');
+
+    // 4. CLI -o - live stdout streaming
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
+    const stdoutBuf = execFileSync(process.execPath, [
+      cliPath, 'render', indexHtml, '-o', '-',
+      '--width', String(W), '--height', String(H), '--fps', String(FPS), '--duration', '2', '--segment-seconds', '1', '--workers', '2'
+    ], { maxBuffer: 64 * 1024 * 1024 });
+    fs.writeFileSync(outStdoutFmp4, stdoutBuf);
+    assert.equal(sha256File(outStdoutFmp4), sha256File(outFmp4), 'CLI -o - stdout fMP4 must match renderStream() byte-for-byte');
   });
 });

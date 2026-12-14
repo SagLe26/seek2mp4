@@ -1,5 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { PassThrough, type Readable } from 'node:stream';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,15 +15,33 @@ import {
   resolveFfmpeg,
   shutterTimes
 } from './env.js';
-import { writeFaststartMp4, type AvccSegment } from './mp4-muxer.js';
-import { createPersistentPool, runWorkerPool, type PersistentPool, type SegmentJob, type SegmentStats } from './pool.js';
+import {
+  buildFmp4InitSegment,
+  buildFmp4MediaSegment,
+  computeFaststartReserve,
+  patchFaststartHeader,
+  resolveMp4Timescale,
+  writeFaststartMp4,
+  type AvccSegment,
+  type AvccSegmentMeta
+} from './mp4-muxer.js';
+import {
+  createPersistentPool,
+  runWorkerPool,
+  type DirectSegmentRecord,
+  type DirectStreamConfig,
+  type PersistentPool,
+  type SegmentJob,
+  type SegmentStats
+} from './pool.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes';
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
 export type ResolvedEncoder = 'nvenc' | 'x264';
-export type ResolvedMuxer = 'native-mp4' | 'ffmpeg';
+export type OutputFormat = 'mp4' | 'fmp4';
+export type ResolvedMuxer = 'direct-stream' | 'fmp4-stream' | 'native-mp4' | 'ffmpeg';
 
 export interface GpuDeviceCapability {
   name: string;
@@ -66,6 +86,8 @@ export interface RenderOptions {
    */
   atlas?: boolean;
   encoder?: EncoderChoice;
+  /** Output container format: "mp4" (+faststart, default) or "fmp4" (fragmented streaming MP4). */
+  format?: OutputFormat;
   /** NVENC speed/quality preset: "balanced" (P4 HQ+AQ, default), "fast" (P1 peak FPS), or "quality" (P6 HQ+AQ). */
   preset?: NvencPreset;
   qp?: number;
@@ -116,11 +138,23 @@ export interface RendererJobOptions {
   entry?: string;
   output: string;
   duration: number;
+  format?: OutputFormat;
   segmentSeconds?: number;
   seek?: SeekMode;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
 }
+
+export type RenderStreamOptions = Omit<RenderOptions, 'output' | 'format'>;
+
+export interface RenderStreamHandle {
+  /** Live Fragmented MP4 (fMP4) byte stream emitting fragments in real time as GPU segments complete. */
+  stream: Readable;
+  /** Resolves with full render statistics once the stream has ended cleanly. */
+  done: Promise<RenderResult>;
+}
+
+export type RendererStreamJobOptions = Omit<RendererJobOptions, 'output' | 'format'>;
 
 export interface Renderer {
   readonly workers: number;
@@ -129,6 +163,8 @@ export interface Renderer {
   readonly nvencEngines: number;
   readonly gpuRenderer: string;
   render(job: RendererJobOptions): Promise<RenderResult>;
+  /** Streams live Fragmented MP4 (fMP4) chunks directly from warm workers with near-zero startup TTFB. */
+  renderStream(job: RendererStreamJobOptions): RenderStreamHandle;
   close(): Promise<void>;
 }
 
@@ -176,6 +212,9 @@ function validateOptions(opts: RenderOptions): void {
   }
   if (blurMode === 'optical-flow' && opts.subframes !== undefined && opts.subframes > 1) {
     throw new Error('Cannot combine blurMode "optical-flow" (--nvof) with subframes > 1: NVOF synthesizes motion blur from 1 capture per frame using --shutter.');
+  }
+  if ((opts as any).format !== undefined && !['mp4', 'fmp4'].includes((opts as any).format)) {
+    throw new Error(`Invalid format (${String((opts as any).format)}): must be "mp4" or "fmp4".`);
   }
   const preset = opts.preset ?? 'balanced';
   if (preset !== 'fast' && preset !== 'balanced' && preset !== 'quality') {
@@ -448,13 +487,133 @@ async function concatSegments(
   );
 }
 
+interface NativeDirectAddon {
+  appendShmToFile(filePath: string, offset: number, entries: Array<{ name: string; bytes: number }>): number;
+  appendFilesToFile(dstPath: string, offset: number, srcPaths: string[]): number;
+  readShmBuffer(shmName: string, bytes: number): Buffer;
+}
+
+function getNativeDirectAddon(): NativeDirectAddon | null {
+  const addon = tryLoadNativeAddonNode();
+  if (addon && typeof addon.appendShmToFile === 'function' && typeof addon.readShmBuffer === 'function') {
+    return addon as NativeDirectAddon;
+  }
+  return null;
+}
+
+function shouldUseDirectStream(encoder: ResolvedEncoder): boolean {
+  if (encoder !== 'nvenc') return false;
+  if (!hasNativeNvencFast()) return false;
+  const ov = String(process.env.SEEK2MP4_MUX || '').toLowerCase();
+  if (ov === 'ffmpeg' || ov === 'memory') return false;
+  return getNativeDirectAddon() !== null;
+}
+
 function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number): boolean {
   if (encoder !== 'nvenc') return false;
   if (!hasNativeNvencFast()) return false;
   if (String(process.env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
+  if (shouldUseDirectStream(encoder)) return true;
   const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
   const estMb = (totalFrames * width * height) / (1920 * 1080 * 12);
   return estMb <= ramLimitMb;
+}
+
+function prepareDirectMp4File(outputPath: string, reserveBytes: number): void {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const fd = fs.openSync(outputPath, 'w');
+  try {
+    fs.ftruncateSync(fd, reserveBytes);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function finalizeDirectMp4(params: {
+  directSegments: Array<DirectSegmentRecord | undefined>;
+  headLastSegIndex: number;
+  headEndOffset: number;
+  reserveBytes: number;
+  width: number;
+  height: number;
+  fps: number;
+  outputPath: string;
+}): { muxer: 'direct-stream'; muxMs: number; outputBytes: number } {
+  const tMux = performance.now();
+  const addon = getNativeDirectAddon();
+  if (!addon) throw new Error('Native direct streaming finalizer unavailable');
+  const segs: DirectSegmentRecord[] = [];
+  for (let i = 0; i < params.directSegments.length; i++) {
+    const s = params.directSegments[i];
+    if (!s || s.sps.length === 0 || s.pps.length === 0 || s.sampleSizes.length === 0) {
+      throw new Error(`Missing direct stream metadata for segment ${i}`);
+    }
+    segs.push(s);
+  }
+  let cursor = params.headEndOffset;
+  let i = params.headLastSegIndex + 1;
+  while (i < segs.length) {
+    if (segs[i].outMode === 2) {
+      const shmBatch: Array<{ name: string; bytes: number }> = [];
+      while (i < segs.length && segs[i].outMode === 2) {
+        shmBatch.push({ name: segs[i].shmName || '', bytes: segs[i].mdatBytes });
+        i++;
+      }
+      cursor += addon.appendShmToFile(params.outputPath, cursor, shmBatch);
+    } else {
+      const fileBatch: string[] = [];
+      while (i < segs.length && segs[i].outMode === 1) {
+        if (segs[i].directPath) fileBatch.push(segs[i].directPath!);
+        i++;
+      }
+      cursor += addon.appendFilesToFile(params.outputPath, cursor, fileBatch);
+    }
+  }
+  const metaList: AvccSegmentMeta[] = segs.map((s) => ({
+    sps: s.sps, pps: s.pps, sampleSizes: s.sampleSizes, syncSamples: s.syncSamples, mdatBytes: s.mdatBytes
+  }));
+  const patched = patchFaststartHeader({
+    outputPath: params.outputPath, reserveBytes: params.reserveBytes,
+    width: params.width, height: params.height, fps: params.fps, segments: metaList
+  });
+  return { muxer: 'direct-stream', muxMs: Math.round(performance.now() - tMux), outputBytes: patched.totalBytes };
+}
+
+function createFmp4LiveEmitter(params: {
+  width: number; height: number; fps: number;
+  onChunk: (buf: Buffer) => void; releaseShm: (names: string[]) => void;
+}) {
+  const addon = getNativeDirectAddon();
+  if (!addon) throw new Error('Live fMP4 streaming requires the native D3D11 Direct NVENC addon.');
+  const { sampleDelta } = resolveMp4Timescale(params.fps);
+  const pending = new Map<number, DirectSegmentRecord>();
+  let nextSeg = 0, emittedInit = false, dts = 0n, totalBytes = 0, muxMs = 0, firstByteAt = 0;
+  const pushSegment = (rec: DirectSegmentRecord): void => {
+    pending.set(rec.segIndex, rec);
+    while (pending.has(nextSeg)) {
+      const seg = pending.get(nextSeg)!;
+      pending.delete(nextSeg);
+      const t0 = performance.now();
+      const mdat = seg.shmName ? addon.readShmBuffer(seg.shmName, seg.mdatBytes) : Buffer.alloc(0);
+      if (seg.shmName) params.releaseShm([seg.shmName]);
+      if (!emittedInit) {
+        const initBuf = buildFmp4InitSegment({ width: params.width, height: params.height, fps: params.fps, sps: seg.sps, pps: seg.pps });
+        emittedInit = true; totalBytes += initBuf.length;
+        if (!firstByteAt) firstByteAt = performance.now();
+        params.onChunk(initBuf);
+      }
+      const fragBuf = buildFmp4MediaSegment({
+        sequenceNumber: nextSeg + 1, baseMediaDecodeTime: dts, sampleDelta,
+        mdat, sampleSizes: seg.sampleSizes, syncSamples: seg.syncSamples
+      });
+      dts += BigInt(seg.sampleSizes.length) * BigInt(sampleDelta);
+      totalBytes += fragBuf.length;
+      muxMs += performance.now() - t0;
+      params.onChunk(fragBuf);
+      nextSeg++;
+    }
+  };
+  return { pushSegment, get totalBytes() { return totalBytes; }, get muxMs() { return Math.round(muxMs); }, get firstByteAt() { return firstByteAt; } };
 }
 
 function buildSegments(params: {
@@ -611,6 +770,27 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   assertSupportedPlatform();
   validateOptions(options);
+  const format: OutputFormat = options.format ?? 'mp4';
+  if (format === 'fmp4') {
+    const outPath = path.resolve(options.output);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const { stream, done } = renderStream(options);
+    const ws = fs.createWriteStream(outPath);
+    const pipeDone = new Promise<void>((resolve, reject) => {
+      ws.once('finish', resolve);
+      ws.once('error', reject);
+      stream.once('error', reject);
+    });
+    stream.pipe(ws);
+    try {
+      const [res] = await Promise.all([done, pipeDone]);
+      return res;
+    } catch (err) {
+      try { ws.destroy(); } catch {}
+      try { fs.unlinkSync(outPath); } catch {}
+      throw err;
+    }
+  }
 
   const url = resolveEntryUrl(options.entry);
   if (options.atlas && !url.startsWith('file:')) {
@@ -618,11 +798,13 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   }
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
+  const useDirect = shouldUseDirectStream(rc.encoder);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
   const segmentSeconds = options.segmentSeconds ?? 2;
   const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
 
+  const outPath = path.resolve(options.output);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
   try {
     const { totalFrames, segments } = buildSegments({
@@ -633,21 +815,34 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     });
 
     const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
-    let segmentStats: SegmentStats[];
-    let avccSegments: Array<AvccSegment | undefined> = [];
-    let poolShutdown: Promise<void> = Promise.resolve();
+    const jobTag = crypto.randomBytes(6).toString('hex');
+    let reserveBytes = 0;
+    let directStream: DirectStreamConfig | undefined;
+
+    if (useDirect) {
+      reserveBytes = computeFaststartReserve({ totalFrames, segmentCount: segments.length });
+      prepareDirectMp4File(outPath, reserveBytes);
+      const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
+      const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
+      directStream = {
+        mode: 'direct-file', outputPath: outPath, reserveBytes,
+        shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: tmpDir,
+        maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
+      };
+    }
+
+    let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
     try {
-      const poolResult = await runWorkerPool({
+      poolResult = await runWorkerPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: options.seek ?? 'auto', atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
-        tmpDir, segments, onProgress: options.onProgress, signal: options.signal
+        tmpDir, segments, directStream,
+        onProgress: options.onProgress, signal: options.signal
       });
-      segmentStats = poolResult.stats;
-      avccSegments = poolResult.avccSegments;
-      poolShutdown = poolResult.shutdown;
     } catch (err) {
+      if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
       if (err instanceof Error && /stream stalled/.test(err.message) && effectiveWorkers > 1) {
         err.message += `\nThe GPU may be overloaded by ${effectiveWorkers} parallel workers. `
           + `Retry with fewer, e.g. --workers ${Math.max(1, Math.floor(effectiveWorkers / 2))} (workers in the API).`;
@@ -655,18 +850,29 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       throw err;
     }
 
-    const outPath = path.resolve(options.output);
     let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
     let muxErr: unknown = null;
     try {
-      muxRes = await muxOutput({
-        avccSegments, segments, segmentStats, width: options.width, height: options.height,
-        fps: options.fps, outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
-      });
+      if (directStream?.mode === 'direct-file' && poolResult.directSegments.every((s) => Boolean(s))) {
+        muxRes = finalizeDirectMp4({
+          directSegments: poolResult.directSegments,
+          headLastSegIndex: poolResult.headLastSegIndex,
+          headEndOffset: poolResult.headEndOffset,
+          reserveBytes,
+          width: options.width, height: options.height, fps: options.fps,
+          outputPath: outPath
+        });
+      } else {
+        muxRes = await muxOutput({
+          avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
+          width: options.width, height: options.height, fps: options.fps,
+          outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
+        });
+      }
     } catch (err) {
       muxErr = err;
     }
-    await poolShutdown;
+    await poolResult.finishShutdown();
     if (muxErr) throw muxErr;
 
     return {
@@ -680,12 +886,88 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       nvencEngines: rc.detectedNvencEngines,
       segments: segments.length,
       workers: effectiveWorkers,
-      gpuRenderer: segmentStats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
-      segmentStats
+      gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
+      segmentStats: poolResult.stats
     };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
+}
+
+export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
+  const stream = new PassThrough();
+  const done = (async (): Promise<RenderResult> => {
+    const tStart = performance.now();
+    assertSupportedPlatform();
+    validateOptions({ ...options, output: '<stream>' });
+    const url = resolveEntryUrl(options.entry);
+    if (options.atlas && !url.startsWith('file:')) {
+      throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
+    }
+    const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
+    const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
+    if (!shouldUseDirectStream(rc.encoder)) {
+      throw new Error('renderStream() requires the native D3D11 Direct NVENC engine (NVIDIA GPU without SEEK2MP4_MUX=ffmpeg / --encoder x264).');
+    }
+    await ensureElectronRuntime();
+    const electronBin = resolveElectronBinary();
+    const segmentSeconds = options.segmentSeconds ?? 2;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-'));
+    let pool: PersistentPool | null = null;
+    try {
+      const { totalFrames, segments } = buildSegments({
+        duration: options.duration, fps: options.fps, segmentSeconds,
+        blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
+        width: options.width, height: options.height, encoder: rc.encoder,
+        qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir, useMemoryMux: true
+      });
+      const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
+      pool = await createPersistentPool({
+        electronBin, url, width: options.width, height: options.height, fps: options.fps,
+        subframes: rc.subframes, seekMode: options.seek ?? 'auto', atlas: Boolean(options.atlas),
+        blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
+        ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
+        tmpDir, waitReady: false
+      });
+      const jobTag = crypto.randomBytes(6).toString('hex');
+      const emitter = createFmp4LiveEmitter({
+        width: options.width, height: options.height, fps: options.fps,
+        onChunk: (buf) => { if (!stream.destroyed) stream.write(buf); },
+        releaseShm: (names) => { pool?.releaseShm(names); }
+      });
+      const res = await pool.runJob({
+        url, seekMode: options.seek ?? 'auto', segments,
+        directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` },
+        onSegmentDone: (rec) => emitter.pushSegment(rec),
+        onProgress: options.onProgress, signal: options.signal, shutdownWhenIdle: false
+      });
+      stream.end();
+      pool.releaseShm();
+      await pool.close();
+      pool = null;
+      return {
+        frames: totalFrames,
+        wallMs: Math.round(performance.now() - tStart),
+        outputBytes: emitter.totalBytes,
+        encoder: rc.encoder,
+        blurMode: rc.blurMode,
+        muxer: 'fmp4-stream',
+        muxMs: emitter.muxMs,
+        nvencEngines: rc.detectedNvencEngines,
+        segments: segments.length,
+        workers: effectiveWorkers,
+        gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
+        segmentStats: res.stats
+      };
+    } catch (err) {
+      if (pool) { try { pool.releaseShm(); await pool.close(); } catch {} }
+      if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  })();
+  return { stream, done };
 }
 
 export async function createRenderer(options: RendererOptions): Promise<Renderer> {
@@ -748,11 +1030,17 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       }
       activeUrl = jobUrl;
 
+      const format: OutputFormat = job.format ?? 'mp4';
+      if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
+      const useDirect = shouldUseDirectStream(rc.encoder);
+      if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.');
       const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
+      const outPath = path.resolve(job.output);
+      let fmp4Fd: number | null = null;
       try {
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
@@ -760,16 +1048,57 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           width: options.width, height: options.height, encoder: rc.encoder,
           qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux
         });
+        const jobTag = crypto.randomBytes(6).toString('hex');
+        let reserveBytes = 0;
+        let directStream: DirectStreamConfig | undefined;
+        let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
+        if (useDirect && format === 'fmp4') {
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fmp4Fd = fs.openSync(outPath, 'w');
+          directStream = { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` };
+          fmp4Emitter = createFmp4LiveEmitter({
+            width: options.width, height: options.height, fps: options.fps,
+            onChunk: (buf) => { if (fmp4Fd !== null) fs.writeSync(fmp4Fd, buf); },
+            releaseShm: (names) => pool.releaseShm(names)
+          });
+        } else if (useDirect) {
+          reserveBytes = computeFaststartReserve({ totalFrames, segmentCount: segments.length });
+          prepareDirectMp4File(outPath, reserveBytes);
+          const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
+          const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
+          directStream = {
+            mode: 'direct-file', outputPath: outPath, reserveBytes,
+            shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: jobTmpDir,
+            maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
+          };
+        }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
+          url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments, directStream,
+          onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
-        const outPath = path.resolve(job.output);
-        const muxRes = await muxOutput({
-          avccSegments: res.avccSegments, segments, segmentStats: res.stats,
-          width: options.width, height: options.height, fps: options.fps,
-          outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath
-        });
+        let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number };
+        try {
+          if (directStream?.mode === 'fmp4-shm' && fmp4Emitter) {
+            if (fmp4Fd !== null) { fs.closeSync(fmp4Fd); fmp4Fd = null; }
+            muxRes = { muxer: 'fmp4-stream', muxMs: fmp4Emitter.muxMs, outputBytes: fmp4Emitter.totalBytes };
+          } else if (directStream?.mode === 'direct-file' && res.directSegments.every((s) => Boolean(s))) {
+            muxRes = finalizeDirectMp4({
+              directSegments: res.directSegments, headLastSegIndex: res.headLastSegIndex,
+              headEndOffset: res.headEndOffset, reserveBytes,
+              width: options.width, height: options.height, fps: options.fps, outputPath: outPath
+            });
+          } else {
+            muxRes = await muxOutput({
+              avccSegments: res.avccSegments, segments, segmentStats: res.stats,
+              width: options.width, height: options.height, fps: options.fps,
+              outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath
+            });
+          }
+        } finally {
+          if (fmp4Fd !== null) { try { fs.closeSync(fmp4Fd); } catch {} fmp4Fd = null; }
+          if (directStream) pool.releaseShm();
+        }
         return {
           frames: totalFrames,
           wallMs: Math.round(performance.now() - tStart),
@@ -788,6 +1117,74 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
       }
     },
+    renderStream(job: RendererStreamJobOptions): RenderStreamHandle {
+      const stream = new PassThrough();
+      const done = (async (): Promise<RenderResult> => {
+        const tStart = performance.now();
+        if (closed) throw new Error('Renderer has been closed');
+        if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
+          throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
+        }
+        const segmentSeconds = job.segmentSeconds ?? 2;
+        if (typeof segmentSeconds !== 'number' || !Number.isFinite(segmentSeconds) || segmentSeconds <= 0) {
+          throw new Error(`Invalid segmentSeconds (${segmentSeconds}): segmentSeconds must be a positive number.`);
+        }
+        if (!shouldUseDirectStream(rc.encoder)) {
+          throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.');
+        }
+        const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
+        if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.renderStream()).');
+        if (options.atlas && !jobUrl.startsWith('file:')) {
+          throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
+        }
+        activeUrl = jobUrl;
+        const jobTmpDir = path.join(tmpDir, `stream-${++jobCounter}`);
+        fs.mkdirSync(jobTmpDir, { recursive: true });
+        try {
+          const { totalFrames, segments } = buildSegments({
+            duration: job.duration, fps: options.fps, segmentSeconds,
+            blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
+            width: options.width, height: options.height, encoder: rc.encoder,
+            qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir: jobTmpDir, useMemoryMux: true
+          });
+          const jobTag = crypto.randomBytes(6).toString('hex');
+          const emitter = createFmp4LiveEmitter({
+            width: options.width, height: options.height, fps: options.fps,
+            onChunk: (buf) => { if (!stream.destroyed) stream.write(buf); },
+            releaseShm: (names) => pool.releaseShm(names)
+          });
+          const res = await pool.runJob({
+            url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
+            directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` },
+            onSegmentDone: (rec) => emitter.pushSegment(rec),
+            onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
+          });
+          stream.end();
+          pool.releaseShm();
+          return {
+            frames: totalFrames,
+            wallMs: Math.round(performance.now() - tStart),
+            outputBytes: emitter.totalBytes,
+            encoder: rc.encoder,
+            blurMode: rc.blurMode,
+            muxer: 'fmp4-stream',
+            muxMs: emitter.muxMs,
+            nvencEngines: rc.detectedNvencEngines,
+            segments: segments.length,
+            workers: Math.min(pool.workerCount, segments.length),
+            gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
+            segmentStats: res.stats
+          };
+        } catch (err) {
+          pool.releaseShm();
+          if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
+          throw err;
+        } finally {
+          try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
+        }
+      })();
+      return { stream, done };
+    },
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
@@ -798,5 +1195,18 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
 }
 
 export { DITHER_SEED, shutterTimes, resolveFfmpeg } from './env.js';
-export { writeFaststartMp4, annexBToAvccSegment, type AvccSegment, type FaststartMp4Options } from './mp4-muxer.js';
+export {
+  writeFaststartMp4,
+  annexBToAvccSegment,
+  computeFaststartReserve,
+  patchFaststartHeader,
+  buildFmp4InitSegment,
+  buildFmp4MediaSegment,
+  resolveMp4Timescale,
+  type AvccSegment,
+  type AvccSegmentMeta,
+  type FaststartMp4Options,
+  type Fmp4InitOptions,
+  type Fmp4MediaSegmentOptions
+} from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';

@@ -23,6 +23,8 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <chrono>
 #include <ctype.h>
 #include <d3d10.h>
 #include "nvenc_min.h"
@@ -46,6 +48,7 @@ typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
 
 typedef napi_status (*fn_napi_create_function)(napi_env, const char*, size_t, napi_callback, void*, napi_value*);
 typedef napi_status (*fn_napi_set_named_property)(napi_env, napi_value, const char*, napi_value);
+typedef napi_status (*fn_napi_get_named_property)(napi_env, napi_value, const char*, napi_value*);
 typedef napi_status (*fn_napi_get_cb_info)(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
 typedef napi_status (*fn_napi_get_value_int32)(napi_env, napi_value, int32_t*);
 typedef napi_status (*fn_napi_get_value_uint32)(napi_env, napi_value, uint32_t*);
@@ -53,6 +56,8 @@ typedef napi_status (*fn_napi_get_value_bool)(napi_env, napi_value, bool*);
 typedef napi_status (*fn_napi_get_value_double)(napi_env, napi_value, double*);
 typedef napi_status (*fn_napi_get_value_string_utf8)(napi_env, napi_value, char*, size_t, size_t*);
 typedef napi_status (*fn_napi_create_array_with_length)(napi_env, size_t, napi_value*);
+typedef napi_status (*fn_napi_get_array_length)(napi_env, napi_value, uint32_t*);
+typedef napi_status (*fn_napi_get_element)(napi_env, napi_value, uint32_t, napi_value*);
 typedef napi_status (*fn_napi_set_element)(napi_env, napi_value, uint32_t, napi_value);
 typedef napi_status (*fn_napi_get_buffer_info)(napi_env, napi_value, void**, size_t*);
 typedef napi_status (*fn_napi_create_buffer_copy)(napi_env, size_t, const void*, void**, napi_value*);
@@ -65,6 +70,7 @@ typedef napi_status (*fn_napi_throw_error)(napi_env, const char*, const char*);
 
 static fn_napi_create_function p_create_function;
 static fn_napi_set_named_property p_set_named_property;
+static fn_napi_get_named_property p_get_named_property;
 static fn_napi_get_cb_info p_get_cb_info;
 static fn_napi_get_value_int32 p_get_value_int32;
 static fn_napi_get_value_uint32 p_get_value_uint32;
@@ -72,6 +78,8 @@ static fn_napi_get_value_bool p_get_value_bool;
 static fn_napi_get_value_double p_get_value_double;
 static fn_napi_get_value_string_utf8 p_get_value_string_utf8;
 static fn_napi_create_array_with_length p_create_array_with_length;
+static fn_napi_get_array_length p_get_array_length;
+static fn_napi_get_element p_get_element;
 static fn_napi_set_element p_set_element;
 static fn_napi_get_buffer_info p_get_buffer_info;
 static fn_napi_create_buffer_copy p_create_buffer_copy;
@@ -679,29 +687,8 @@ struct GpuCaps {
 
 struct SharedGpu {
   bool ready = false;
-  ID3D11Device* dev = nullptr;
-  ID3D11Device1* dev1 = nullptr;
-  ID3D11DeviceContext* ctx = nullptr;
-
-  ID3D11Device* mkDev = nullptr;
-  ID3D11Device1* mkDev1 = nullptr;
-  ID3D11DeviceContext* mkCtx = nullptr;
-  ID3D11Texture2D* mkStgBgra = nullptr;
-  ID3D11Texture2D* mkStgRgba = nullptr;
-  ID3D11Texture2D* fallbackStgBgra = nullptr;
-  ID3D11Texture2D* fallbackStgRgba = nullptr;
-
-  ID3D11SamplerState* linSamp = nullptr;
-  ID3D11ComputeShader* csAccum = nullptr;
-  ID3D11ComputeShader* csPackYuvSum = nullptr;
-  ID3D11ComputeShader* csPackYuvDirect = nullptr;
-  ID3D11ComputeShader* csPackNv12Sum = nullptr;
-  ID3D11ComputeShader* csPackNv12Direct = nullptr;
-  ID3D11ComputeShader* csNvofPrepFlow = nullptr;
-  ID3D11ComputeShader* csNvofDilateH = nullptr;
-  ID3D11ComputeShader* csNvofDilateV = nullptr;
-  ID3D11ComputeShader* csNvofBlurNv12 = nullptr;
-  ID3D11ComputeShader* csNvofBlurYuv = nullptr;
+  ID3D11Device* probeDev = nullptr;
+  ID3D11DeviceContext* probeCtx = nullptr;
 
   HMODULE nvDll = nullptr;
   bool nvApiLoaded = false;
@@ -716,7 +703,9 @@ struct SharedGpu {
 
   std::string gpuRenderer;
   std::string adapterName;
-  std::mutex nvDevMtx;
+  LUID adapterLuid = {};
+  bool hasAdapterLuid = false;
+  std::mutex nvofMtx;
 
   bool ensureNvencApi() {
     if (nvApiLoaded) return true;
@@ -731,7 +720,7 @@ struct SharedGpu {
     return true;
   }
 
-  bool ensureNvofApi() {
+  bool ensureNvofApi(ID3D11Device* devForProbe = nullptr, ID3D11DeviceContext* ctxForProbe = nullptr) {
     if (nvofChecked) return nvofApiLoaded && nvofHwSupported;
     nvofChecked = true;
     nvofDll = LoadLibraryW(L"nvofapi64.dll");
@@ -753,9 +742,11 @@ struct SharedGpu {
       }
     }
     if (!nvofApiLoaded) return false;
-    if (dev && ctx) {
+    ID3D11Device* d = devForProbe ? devForProbe : probeDev;
+    ID3D11DeviceContext* c = ctxForProbe ? ctxForProbe : probeCtx;
+    if (d && c) {
       NvOFHandle probe = nullptr;
-      if (nvofFn.nvCreateOpticalFlowD3D11(dev, ctx, &probe) == NV_OF_SUCCESS && probe) {
+      if (nvofFn.nvCreateOpticalFlowD3D11(d, c, &probe) == NV_OF_SUCCESS && probe) {
         nvofFn.nvOFDestroy(probe);
         nvofHwSupported = true;
       }
@@ -768,19 +759,12 @@ struct SharedGpu {
     D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
     D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
-                                   D3D11_SDK_VERSION, &dev, &flOut, &ctx);
-    if (FAILED(hr) || !dev) { errOut = "D3D11CreateDevice failed"; return false; }
-    if (FAILED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) || !dev1) {
-      errOut = "ID3D11Device1 unavailable"; return false;
-    }
-    ID3D10Multithread* mt = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt)) && mt) {
-      mt->SetMultithreadProtected(TRUE); mt->Release();
-    }
+                                   D3D11_SDK_VERSION, &probeDev, &flOut, &probeCtx);
+    if (FAILED(hr) || !probeDev) { errOut = "D3D11CreateDevice failed"; return false; }
 
-    IDXGIAdapter* adapter = nullptr;
     IDXGIDevice* dxgiDev = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+    if (SUCCEEDED(probeDev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+      IDXGIAdapter* adapter = nullptr;
       if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
         DXGI_ADAPTER_DESC ad = {};
         if (SUCCEEDED(adapter->GetDesc(&ad))) {
@@ -788,69 +772,14 @@ struct SharedGpu {
           WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, nameBuf, sizeof(nameBuf), nullptr, nullptr);
           adapterName = nameBuf;
           gpuRenderer = std::string("D3D11 Native (") + nameBuf + ")";
+          adapterLuid = ad.AdapterLuid;
+          hasAdapterLuid = true;
         }
+        adapter->Release();
       }
       dxgiDev->Release();
     }
     if (gpuRenderer.empty()) gpuRenderer = "D3D11 Native Hardware GPU";
-
-    if (adapter) {
-      char mkEnv[8] = {};
-      if (GetEnvironmentVariableA("SEEK2MP4_MKDEV", mkEnv, sizeof(mkEnv)) > 0 && mkEnv[0] == '1') {
-        if (SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, flReq, 2,
-                                        D3D11_SDK_VERSION, &mkDev, &flOut, &mkCtx)) && mkDev) {
-          if (FAILED(mkDev->QueryInterface(__uuidof(ID3D11Device1), (void**)&mkDev1))) {
-            mkCtx->Release(); mkCtx = nullptr; mkDev->Release(); mkDev = nullptr;
-          }
-        }
-      }
-      adapter->Release();
-    }
-
-    auto makeMkStg = [](ID3D11Device* d, DXGI_FORMAT fmt) -> ID3D11Texture2D* {
-      D3D11_TEXTURE2D_DESC td = {};
-      td.Width = MK; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
-      td.Format = fmt; td.SampleDesc.Count = 1;
-      td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      ID3D11Texture2D* t = nullptr; d->CreateTexture2D(&td, nullptr, &t); return t;
-    };
-    fallbackStgBgra = makeMkStg(dev, DXGI_FORMAT_B8G8R8A8_UNORM);
-    fallbackStgRgba = makeMkStg(dev, DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (mkDev) {
-      mkStgBgra = makeMkStg(mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
-      mkStgRgba = makeMkStg(mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
-    }
-
-    D3D11_SAMPLER_DESC sd = {};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP; sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP; sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sd.ComparisonFunc = D3D11_COMPARISON_NEVER; sd.MaxLOD = D3D11_FLOAT32_MAX;
-    if (FAILED(dev->CreateSamplerState(&sd, &linSamp))) { errOut = "CreateSamplerState failed"; return false; }
-
-#ifdef USE_PRECOMPILED_DXBC
-    if (!create_cs_dxbc(dev, kAccumCsDxbc, sizeof(kAccumCsDxbc), &csAccum, errOut) ||
-        !create_cs_dxbc(dev, kPackYuvSumCsDxbc, sizeof(kPackYuvSumCsDxbc), &csPackYuvSum, errOut) ||
-        !create_cs_dxbc(dev, kPackYuvDirectCsDxbc, sizeof(kPackYuvDirectCsDxbc), &csPackYuvDirect, errOut) ||
-        !create_cs_dxbc(dev, kPackNv12SumCsDxbc, sizeof(kPackNv12SumCsDxbc), &csPackNv12Sum, errOut) ||
-        !create_cs_dxbc(dev, kPackNv12DirectCsDxbc, sizeof(kPackNv12DirectCsDxbc), &csPackNv12Direct, errOut) ||
-        !create_cs_dxbc(dev, kNvofPrepFlowCsDxbc, sizeof(kNvofPrepFlowCsDxbc), &csNvofPrepFlow, errOut) ||
-        !create_cs_dxbc(dev, kNvofDilateHCsDxbc, sizeof(kNvofDilateHCsDxbc), &csNvofDilateH, errOut) ||
-        !create_cs_dxbc(dev, kNvofDilateVCsDxbc, sizeof(kNvofDilateVCsDxbc), &csNvofDilateV, errOut) ||
-        !create_cs_dxbc(dev, kNvofBlurNv12CsDxbc, sizeof(kNvofBlurNv12CsDxbc), &csNvofBlurNv12, errOut) ||
-        !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut)) return false;
-#else
-    if (!compile_cs(dev, kAccumCsHlsl, &csAccum, errOut) ||
-        !compile_cs(dev, kPackYuvSumCsHlsl, &csPackYuvSum, errOut) ||
-        !compile_cs(dev, kPackYuvDirectCsHlsl, &csPackYuvDirect, errOut) ||
-        !compile_cs(dev, kPackNv12SumCsHlsl, &csPackNv12Sum, errOut) ||
-        !compile_cs(dev, kPackNv12DirectCsHlsl, &csPackNv12Direct, errOut) ||
-        !compile_cs(dev, kNvofPrepFlowCsHlsl, &csNvofPrepFlow, errOut) ||
-        !compile_cs(dev, kNvofDilateHCsHlsl, &csNvofDilateH, errOut) ||
-        !compile_cs(dev, kNvofDilateVCsHlsl, &csNvofDilateV, errOut) ||
-        !compile_cs(dev, kNvofBlurNv12CsHlsl, &csNvofBlurNv12, errOut) ||
-        !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut)) return false;
-#endif
-
     ensureNvencApi();
     ready = true;
     return true;
@@ -916,9 +845,78 @@ struct SharedGpu {
 };
 
 static SharedGpu gGpu;
+static std::mutex gShmMtx;
+static std::unordered_map<std::string, HANDLE> gShmMap;
+
+static std::wstring utf8_to_wide(const std::string& s) {
+  if (s.empty()) return L"";
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+  if (wlen <= 0) return L"";
+  std::wstring ws(wlen, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &ws[0], wlen);
+  if (!ws.empty() && ws.back() == L'\0') ws.pop_back();
+  return ws;
+}
+
+static bool resolve_async_gpu(bool nvofActive) {
+  char buf[16] = {};
+  DWORD n = GetEnvironmentVariableA("SEEK2MP4_ASYNC_GPU", buf, sizeof(buf));
+  if (n > 0 && buf[0] == '0') return false;
+  if (n > 0 && buf[0] == '1') return true;
+  return nvofActive;
+}
+
+static bool write_all_win32(HANDLE h, const uint8_t* ptr, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    DWORD chunk = (DWORD)std::min<size_t>(len - off, 16u * 1024u * 1024u);
+    DWORD bw = 0;
+    if (!WriteFile(h, ptr + off, chunk, &bw, nullptr) || bw == 0) return false;
+    off += bw;
+  }
+  return true;
+}
+
+struct GpuTask {
+  int kind = 0; // 0 = process texture, 1 = drain/barrier, 2 = stop
+  ID3D11Texture2D* srcTex = nullptr;
+  bool isBgra = true;
+};
+
+static constexpr int MAX_GPU_QUEUE = 4;
+static constexpr int NVENC_INFLIGHT_DEPTH = 4;
+static constexpr size_t DIRECT_FLUSH_THRESHOLD = 512 * 1024;
+
 struct Engine {
   int W = 0, H = 0, sub = 1, fps = 60, qp = 14, presetMode = 0;
   int cols = 1, rows = 1, cells = 1, steps = 1;
+
+  // Per-Engine isolated D3D11 device + shaders (zero global mutex contention across multi-NVENC workers!)
+  ID3D11Device* dev = nullptr;
+  ID3D11Device1* dev1 = nullptr;
+  ID3D11DeviceContext* ctx = nullptr;
+  std::mutex devMtx; // Protects only THIS engine's dev between gpuThread and nvThread
+
+  ID3D11Device* mkDev = nullptr;
+  ID3D11Device1* mkDev1 = nullptr;
+  ID3D11DeviceContext* mkCtx = nullptr;
+  ID3D11Texture2D* mkStgBgra = nullptr;
+  ID3D11Texture2D* mkStgRgba = nullptr;
+  ID3D11Texture2D* fallbackStgBgra = nullptr;
+  ID3D11Texture2D* fallbackStgRgba = nullptr;
+
+  ID3D11SamplerState* linSamp = nullptr;
+  ID3D11ComputeShader* csAccum = nullptr;
+  ID3D11ComputeShader* csPackYuvSum = nullptr;
+  ID3D11ComputeShader* csPackYuvDirect = nullptr;
+  ID3D11ComputeShader* csPackNv12Sum = nullptr;
+  ID3D11ComputeShader* csPackNv12Direct = nullptr;
+  ID3D11ComputeShader* csNvofPrepFlow = nullptr;
+  ID3D11ComputeShader* csNvofDilateH = nullptr;
+  ID3D11ComputeShader* csNvofDilateV = nullptr;
+  ID3D11ComputeShader* csNvofBlurNv12 = nullptr;
+  ID3D11ComputeShader* csNvofBlurYuv = nullptr;
+
   ID3D11Texture2D* atlasMkStg[2] = { nullptr, nullptr };
   ID3D11Texture2D* atlasFbStg[2] = { nullptr, nullptr };
   uint32_t ditherSeed = 1701;
@@ -935,7 +933,22 @@ struct Engine {
   StagingSlot staging[STAGING_SLOTS];
   std::deque<int> pendingStaging;
 
-  // Per-Engine dedicated background NVENC thread so multiple engines feed all hardware NVENC silicon in parallel.
+  // Dedicated per-Engine GPU processing thread (overlaps Chromium Paint || NVOF/Compute || NVENC || Disk)
+  bool asyncGpu = false;
+  std::thread gpuThread;
+  bool gpuThreadStarted = false;
+  std::mutex gpuMtx;
+  std::condition_variable gpuCv;
+  std::condition_variable gpuSlotCv;
+  std::condition_variable gpuDoneCv;
+  std::deque<GpuTask> gpuTasks;
+  int gpuInFlight = 0;
+  bool gpuDrained = false;
+  std::atomic<bool> gpuFatal{ false };
+  std::string gpuErr;
+  std::atomic<int> readyTexReleases{ 0 };
+
+  // Per-Engine dedicated background NVENC thread
   bool nvencActive = false;
   void* nvEnc = nullptr;
   NV_ENC_CONFIG nvCfg = {};
@@ -959,7 +972,14 @@ struct Engine {
   int nvSegCount = 0;
   FILE* outFp = nullptr;
   std::vector<char> outFileBuf;
+  // Output modes: 0 = legacy (.h264 if outFp else V8 Buffer), 1 = direct-file stream, 2 = direct-shm
+  int nvOutMode = 0;
   bool nvInMemory = false;
+  HANDLE directHandle = INVALID_HANDLE_VALUE;
+  std::string directPathOpen;
+  uint64_t directPos = 0;
+  std::vector<uint8_t> nvDirectBuf;
+  std::string nvShmName;
   std::vector<uint8_t> nvSps;
   std::vector<uint8_t> nvPps;
   std::vector<uint8_t> nvMemBuf;
@@ -1000,15 +1020,173 @@ struct Engine {
   int texQueryNext = 0;
   std::deque<int> pendingTexQueries;
 
-  int totalFrames = 0, framesEncoded = 0, nextExpected = 1, subInFrame = 0, epoch = 0;
+  int totalFrames = 0, framesEncoded = 0, framesAccepted = 0, nextExpected = 1;
+  int subInFrame = 0, acceptedSubInFrame = 0, epoch = 0;
+  bool acceptedNvofHasPrev = false;
   uint32_t accumMask = 0;
   int rejectedStale = 0, rewinds = 0, maxRewinds = 200, markerDisagreements = 0;
   double accumMs = 0.0, readMs = 0.0;
 
   void closeOutFile() { if (outFp) { fclose(outFp); outFp = nullptr; } }
+  void closeDirectFile() {
+    if (directHandle != INVALID_HANDLE_VALUE) {
+      CloseHandle(directHandle);
+      directHandle = INVALID_HANDLE_VALUE;
+    }
+    directPathOpen.clear();
+  }
+
+  bool flushDirectBuf() {
+    if (nvDirectBuf.empty()) return true;
+    if (directHandle == INVALID_HANDLE_VALUE) return false;
+    bool ok = write_all_win32(directHandle, nvDirectBuf.data(), nvDirectBuf.size());
+    if (ok) directPos += (uint64_t)nvDirectBuf.size();
+    nvDirectBuf.clear();
+    return ok;
+  }
+
+  bool initEngineDevice(bool needMkDev, std::string& errOut) {
+    D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
+                                   D3D11_SDK_VERSION, &dev, &flOut, &ctx);
+    if (FAILED(hr) || !dev) { errOut = "Engine D3D11CreateDevice failed"; return false; }
+    if (FAILED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) || !dev1) {
+      errOut = "Engine ID3D11Device1 unavailable"; return false;
+    }
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt)) && mt) {
+      mt->SetMultithreadProtected(TRUE); mt->Release();
+    }
+
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIDevice* dxgiDev = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+      dxgiDev->GetAdapter(&adapter);
+      dxgiDev->Release();
+    }
+    if (adapter) {
+      char mkEnv[8] = {};
+      DWORD mkN = GetEnvironmentVariableA("SEEK2MP4_MKDEV", mkEnv, sizeof(mkEnv));
+      bool createMk = needMkDev ? !(mkN > 0 && mkEnv[0] == '0') : (mkN > 0 && mkEnv[0] == '1');
+      if (createMk) {
+        if (SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, flReq, 2,
+                                        D3D11_SDK_VERSION, &mkDev, &flOut, &mkCtx)) && mkDev) {
+          if (FAILED(mkDev->QueryInterface(__uuidof(ID3D11Device1), (void**)&mkDev1))) {
+            mkCtx->Release(); mkCtx = nullptr; mkDev->Release(); mkDev = nullptr;
+          }
+        }
+      }
+      adapter->Release();
+    }
+
+    auto makeMkStg = [](ID3D11Device* d, DXGI_FORMAT fmt) -> ID3D11Texture2D* {
+      D3D11_TEXTURE2D_DESC td = {};
+      td.Width = MK; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+      td.Format = fmt; td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ID3D11Texture2D* t = nullptr; d->CreateTexture2D(&td, nullptr, &t); return t;
+    };
+    fallbackStgBgra = makeMkStg(dev, DXGI_FORMAT_B8G8R8A8_UNORM);
+    fallbackStgRgba = makeMkStg(dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (mkDev) {
+      mkStgBgra = makeMkStg(mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
+      mkStgRgba = makeMkStg(mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP; sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP; sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER; sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(dev->CreateSamplerState(&sd, &linSamp))) { errOut = "Engine CreateSamplerState failed"; return false; }
+
+#ifdef USE_PRECOMPILED_DXBC
+    if (!create_cs_dxbc(dev, kAccumCsDxbc, sizeof(kAccumCsDxbc), &csAccum, errOut) ||
+        !create_cs_dxbc(dev, kPackYuvSumCsDxbc, sizeof(kPackYuvSumCsDxbc), &csPackYuvSum, errOut) ||
+        !create_cs_dxbc(dev, kPackYuvDirectCsDxbc, sizeof(kPackYuvDirectCsDxbc), &csPackYuvDirect, errOut) ||
+        !create_cs_dxbc(dev, kPackNv12SumCsDxbc, sizeof(kPackNv12SumCsDxbc), &csPackNv12Sum, errOut) ||
+        !create_cs_dxbc(dev, kPackNv12DirectCsDxbc, sizeof(kPackNv12DirectCsDxbc), &csPackNv12Direct, errOut) ||
+        !create_cs_dxbc(dev, kNvofPrepFlowCsDxbc, sizeof(kNvofPrepFlowCsDxbc), &csNvofPrepFlow, errOut) ||
+        !create_cs_dxbc(dev, kNvofDilateHCsDxbc, sizeof(kNvofDilateHCsDxbc), &csNvofDilateH, errOut) ||
+        !create_cs_dxbc(dev, kNvofDilateVCsDxbc, sizeof(kNvofDilateVCsDxbc), &csNvofDilateV, errOut) ||
+        !create_cs_dxbc(dev, kNvofBlurNv12CsDxbc, sizeof(kNvofBlurNv12CsDxbc), &csNvofBlurNv12, errOut) ||
+        !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut)) return false;
+#else
+    if (!compile_cs(dev, kAccumCsHlsl, &csAccum, errOut) ||
+        !compile_cs(dev, kPackYuvSumCsHlsl, &csPackYuvSum, errOut) ||
+        !compile_cs(dev, kPackYuvDirectCsHlsl, &csPackYuvDirect, errOut) ||
+        !compile_cs(dev, kPackNv12SumCsHlsl, &csPackNv12Sum, errOut) ||
+        !compile_cs(dev, kPackNv12DirectCsHlsl, &csPackNv12Direct, errOut) ||
+        !compile_cs(dev, kNvofPrepFlowCsHlsl, &csNvofPrepFlow, errOut) ||
+        !compile_cs(dev, kNvofDilateHCsHlsl, &csNvofDilateH, errOut) ||
+        !compile_cs(dev, kNvofDilateVCsHlsl, &csNvofDilateV, errOut) ||
+        !compile_cs(dev, kNvofBlurNv12CsHlsl, &csNvofBlurNv12, errOut) ||
+        !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut)) return false;
+#endif
+    return true;
+  }
 
   void nvWorkerLoop() {
     std::deque<PendingNvenc> inFlight;
+    auto appendAvcc = [&](const uint8_t* ptr, size_t len) -> size_t {
+      auto findSC = [&](size_t pos, size_t& scLen) -> size_t {
+        for (size_t i = pos; i + 2 < len; i++) {
+          if (ptr[i] == 0 && ptr[i + 1] == 0) {
+            if (ptr[i + 2] == 1) { scLen = 3; return i; }
+            if (i + 3 < len && ptr[i + 2] == 0 && ptr[i + 3] == 1) { scLen = 4; return i; }
+          }
+        }
+        scLen = 0;
+        return len;
+      };
+      std::vector<uint8_t>& dstVec = (nvOutMode == 1) ? nvDirectBuf : nvMemBuf;
+      size_t sc = 0;
+      size_t cur = findSC(0, sc);
+      uint32_t sampleBytes = 0;
+      bool isIdr = false;
+      while (cur < len) {
+        size_t nalStart = cur + sc;
+        size_t nextSc = 0;
+        size_t next = findSC(nalStart, nextSc);
+        size_t nalEnd = next;
+        if (nalEnd > nalStart) {
+          uint8_t nt = ptr[nalStart] & 0x1Fu;
+          size_t nlen = nalEnd - nalStart;
+          if (nt == 7) {
+            if (nvSps.empty()) nvSps.assign(ptr + nalStart, ptr + nalEnd);
+          } else if (nt == 8) {
+            if (nvPps.empty()) nvPps.assign(ptr + nalStart, ptr + nalEnd);
+          } else if (nt == 9) {
+            // Skip AUD in MP4 AVCC
+          } else {
+            if (nt == 5) isIdr = true;
+            size_t oldSz = dstVec.size();
+            dstVec.resize(oldSz + 4 + nlen);
+            uint8_t* dst = dstVec.data() + oldSz;
+            dst[0] = (uint8_t)((nlen >> 24) & 0xFFu);
+            dst[1] = (uint8_t)((nlen >> 16) & 0xFFu);
+            dst[2] = (uint8_t)((nlen >> 8) & 0xFFu);
+            dst[3] = (uint8_t)(nlen & 0xFFu);
+            memcpy(dst + 4, ptr + nalStart, nlen);
+            sampleBytes += (uint32_t)(4 + nlen);
+          }
+        }
+        cur = next;
+        sc = nextSc;
+      }
+      if (sampleBytes > 0) {
+        nvSampleSizes.push_back(sampleBytes);
+        if (isIdr) nvSyncSamples.push_back((uint32_t)nvSampleSizes.size());
+      }
+      if (nvOutMode == 1 && nvDirectBuf.size() >= DIRECT_FLUSH_THRESHOLD) {
+        if (!flushDirectBuf()) {
+          std::lock_guard<std::mutex> lk(nvMtx);
+          if (nvThreadErr.empty()) nvThreadErr = "Direct MP4 streaming WriteFile failed";
+        }
+      }
+      return sampleBytes;
+    };
+
     auto drainFront = [&](bool writeOutput) {
       if (inFlight.empty()) return;
       PendingNvenc p = inFlight.front();
@@ -1020,59 +1198,8 @@ struct Engine {
       size_t bytes = 0;
       if (st == NV_ENC_SUCCESS) {
         if (writeOutput && lb.bitstreamSizeInBytes > 0) {
-          if (nvInMemory) {
-            // Convert one NVENC Annex-B access unit directly into 4-byte length-prefixed AVCC in RAM (0 disk I/O).
-            const uint8_t* ptr = (const uint8_t*)lb.bitstreamBufferPtr;
-            const size_t len = lb.bitstreamSizeInBytes;
-            auto findSC = [&](size_t pos, size_t& scLen) -> size_t {
-              for (size_t i = pos; i + 2 < len; i++) {
-                if (ptr[i] == 0 && ptr[i + 1] == 0) {
-                  if (ptr[i + 2] == 1) { scLen = 3; return i; }
-                  if (i + 3 < len && ptr[i + 2] == 0 && ptr[i + 3] == 1) { scLen = 4; return i; }
-                }
-              }
-              scLen = 0;
-              return len;
-            };
-            size_t sc = 0;
-            size_t cur = findSC(0, sc);
-            uint32_t sampleBytes = 0;
-            bool isIdr = false;
-            while (cur < len) {
-              size_t nalStart = cur + sc;
-              size_t nextSc = 0;
-              size_t next = findSC(nalStart, nextSc);
-              size_t nalEnd = next;
-              if (nalEnd > nalStart) {
-                uint8_t nt = ptr[nalStart] & 0x1Fu;
-                size_t nlen = nalEnd - nalStart;
-                if (nt == 7) {
-                  if (nvSps.empty()) nvSps.assign(ptr + nalStart, ptr + nalEnd);
-                } else if (nt == 8) {
-                  if (nvPps.empty()) nvPps.assign(ptr + nalStart, ptr + nalEnd);
-                } else if (nt == 9) {
-                  // Skip AUD in MP4 AVCC
-                } else {
-                  if (nt == 5) isIdr = true;
-                  size_t oldSz = nvMemBuf.size();
-                  nvMemBuf.resize(oldSz + 4 + nlen);
-                  uint8_t* dst = nvMemBuf.data() + oldSz;
-                  dst[0] = (uint8_t)((nlen >> 24) & 0xFFu);
-                  dst[1] = (uint8_t)((nlen >> 16) & 0xFFu);
-                  dst[2] = (uint8_t)((nlen >> 8) & 0xFFu);
-                  dst[3] = (uint8_t)(nlen & 0xFFu);
-                  memcpy(dst + 4, ptr + nalStart, nlen);
-                  sampleBytes += (uint32_t)(4 + nlen);
-                }
-              }
-              cur = next;
-              sc = nextSc;
-            }
-            if (sampleBytes > 0) {
-              nvSampleSizes.push_back(sampleBytes);
-              if (isIdr) nvSyncSamples.push_back((uint32_t)nvSampleSizes.size());
-              bytes = sampleBytes;
-            }
+          if (nvOutMode == 1 || nvOutMode == 2 || nvInMemory) {
+            bytes = appendAvcc((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes);
           } else if (outFp) {
             fwrite(lb.bitstreamBufferPtr, 1, lb.bitstreamSizeInBytes, outFp);
             bytes = lb.bitstreamSizeInBytes;
@@ -1083,7 +1210,7 @@ struct Engine {
         std::lock_guard<std::mutex> lk(nvMtx);
         if (nvThreadErr.empty()) nvThreadErr = "nvEncLockBitstream failed";
       }
-      { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); gGpu.nvFn.nvEncUnmapInputResource(nvEnc, p.mapped); }
+      { std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvFn.nvEncUnmapInputResource(nvEnc, p.mapped); }
       double dt = now_ms() - p.queuedAt;
       {
         std::lock_guard<std::mutex> lk(nvMtx);
@@ -1112,9 +1239,15 @@ struct Engine {
           NV_ENC_PIC_PARAMS eos = {};
           eos.version = NVENCAPI_STRUCT_VERSION(4) | (1u << 31);
           eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-          gGpu.nvFn.nvEncEncodePicture(nvEnc, &eos);
+          { std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvFn.nvEncEncodePicture(nvEnc, &eos); }
         }
         while (!inFlight.empty()) drainFront(task.kind == 1);
+        if (task.kind == 1 && nvOutMode == 1) {
+          if (!flushDirectBuf()) {
+            std::lock_guard<std::mutex> lk(nvMtx);
+            if (nvThreadErr.empty()) nvThreadErr = "Direct MP4 final flush WriteFile failed";
+          }
+        }
         { std::lock_guard<std::mutex> lk(nvMtx); nvEosDone = true; }
         nvFreeCv.notify_all();
         continue;
@@ -1128,11 +1261,11 @@ struct Engine {
       }
       if (nvReadyQuery[task.slot]) {
         BOOL ready = FALSE;
-        while (gGpu.ctx->GetData(nvReadyQuery[task.slot], &ready, sizeof(ready), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+        while (ctx->GetData(nvReadyQuery[task.slot], &ready, sizeof(ready), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
           SwitchToThread();
         }
       }
-      std::unique_lock<std::mutex> devLk(gGpu.nvDevMtx);
+      std::unique_lock<std::mutex> devLk(devMtx);
       NV_ENC_MAP_INPUT_RESOURCE mr = {};
       mr.version = NVENCAPI_STRUCT_VERSION(4);
       mr.registeredResource = nvReg[task.slot];
@@ -1169,7 +1302,7 @@ struct Engine {
       }
       devLk.unlock();
       inFlight.push_back({ task.slot, mr.mappedResource, task.queuedAt });
-      if (inFlight.size() >= 2) drainFront(true);
+      if (inFlight.size() >= NVENC_INFLIGHT_DEPTH) drainFront(true);
     }
   }
 
@@ -1213,6 +1346,7 @@ struct Engine {
   void destroyNvenc() {
     stopNvencThread();
     closeOutFile();
+    closeDirectFile();
     if (nvEnc) {
       for (int i = 0; i < NVENC_RING; i++) {
         if (nvReg[i]) { gGpu.nvFn.nvEncUnregisterResource(nvEnc, nvReg[i]); nvReg[i] = nullptr; }
@@ -1231,14 +1365,14 @@ struct Engine {
   }
 
   bool initNvencSession() {
-    if (!gGpu.nvApiLoaded) return false;
+    if (!gGpu.nvApiLoaded || !dev) return false;
     UINT sup = 0;
-    gGpu.dev->CheckFormatSupport(DXGI_FORMAT_NV12, &sup);
+    dev->CheckFormatSupport(DXGI_FORMAT_NV12, &sup);
     if ((sup & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0) return false;
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openP = {};
     openP.version = NVENCAPI_STRUCT_VERSION(1);
     openP.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-    openP.device = gGpu.dev;
+    openP.device = dev;
     openP.apiVersion = NVENCAPI_VERSION;
     if (gGpu.nvFn.nvEncOpenEncodeSessionEx(&openP, &nvEnc) != NV_ENC_SUCCESS || !nvEnc) return false;
 
@@ -1280,13 +1414,13 @@ struct Engine {
       td.Width = (UINT)W; td.Height = (UINT)H; td.MipLevels = 1; td.ArraySize = 1;
       td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
       td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-      if (FAILED(gGpu.dev->CreateTexture2D(&td, nullptr, &nvTex[i]))) { destroyNvenc(); return false; }
+      if (FAILED(dev->CreateTexture2D(&td, nullptr, &nvTex[i]))) { destroyNvenc(); return false; }
       D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
       ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
       ud.Format = DXGI_FORMAT_R8_UNORM;
-      if (FAILED(gGpu.dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavY[i]))) { destroyNvenc(); return false; }
+      if (FAILED(dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavY[i]))) { destroyNvenc(); return false; }
       ud.Format = DXGI_FORMAT_R8G8_UNORM;
-      if (FAILED(gGpu.dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavUV[i]))) { destroyNvenc(); return false; }
+      if (FAILED(dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavUV[i]))) { destroyNvenc(); return false; }
       NV_ENC_REGISTER_RESOURCE rr = {};
       rr.version = NVENCAPI_STRUCT_VERSION(3); rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
       rr.width = (uint32_t)W; rr.height = (uint32_t)H;
@@ -1297,9 +1431,10 @@ struct Engine {
       if (gGpu.nvFn.nvEncCreateBitstreamBuffer(nvEnc, &cbbs) != NV_ENC_SUCCESS) { destroyNvenc(); return false; }
       nvBs[i] = cbbs.bitstreamBuffer;
       D3D11_QUERY_DESC nqd = {}; nqd.Query = D3D11_QUERY_EVENT;
-      if (FAILED(gGpu.dev->CreateQuery(&nqd, &nvReadyQuery[i]))) { destroyNvenc(); return false; }
+      if (FAILED(dev->CreateQuery(&nqd, &nvReadyQuery[i]))) { destroyNvenc(); return false; }
     }
     outFileBuf.resize(1024 * 1024);
+    nvDirectBuf.reserve(1024 * 1024);
     nvFreeSlots.clear(); nvTasks.clear(); nvThreadErr.clear(); nvEosDone = false;
     for (int i = 0; i < NVENC_RING; i++) nvFreeSlots.push_back(i);
     nvThread = std::thread(&Engine::nvWorkerLoop, this);
@@ -1310,14 +1445,15 @@ struct Engine {
 
   void destroyNvof() {
     auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
-    if (ofDonePending && ofDoneQuery && gGpu.ctx) {
+    if (ofDonePending && ofDoneQuery && ctx) {
       BOOL done = FALSE;
-      gGpu.ctx->Flush();
-      while (gGpu.ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+      ctx->Flush();
+      while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
       ofDonePending = false;
     }
     if (gGpu.nvofApiLoaded) {
-      std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx);
+      std::lock_guard<std::mutex> oflk(gGpu.nvofMtx);
+      std::lock_guard<std::mutex> dlk(devMtx);
       for (int i = 0; i < 2; i++) {
         if (ofFrameBuf[i]) { gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFrameBuf[i]); ofFrameBuf[i] = nullptr; }
       }
@@ -1337,15 +1473,13 @@ struct Engine {
   }
 
   bool initNvof(std::string& errOut) {
-    if (!gGpu.ensureNvofApi()) { errOut = "Hardware NVIDIA Optical Flow (nvofapi64.dll) is unavailable on this GPU"; return false; }
+    if (!gGpu.ensureNvofApi(dev, ctx)) { errOut = "Hardware NVIDIA Optical Flow (nvofapi64.dll) is unavailable on this GPU"; return false; }
     if (W < 32 || H < 32 || W > 8192 || H > 8192) { errOut = "NVOF requires dimensions between 32x32 and 8192x8192"; return false; }
-    // NVIDIA OFA ABGR8 grid-4 requires width >= 704 (and multiples of 4 for exact 4x4 alignment);
-    // transparently pad smaller frames on a zero-initialized canvas so NVOF works at any dimension.
     const int ofW = (std::max(W, 704) + 3) & ~3;
     const int ofH = (std::max(H, 240) + 3) & ~3;
     flowW = ofW / 4; flowH = ofH / 4;
     NV_OF_STATUS cSt;
-    { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); cSt = gGpu.nvofFn.nvCreateOpticalFlowD3D11(gGpu.dev, gGpu.ctx, &nvOf); }
+    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); cSt = gGpu.nvofFn.nvCreateOpticalFlowD3D11(dev, ctx, &nvOf); }
     if (cSt != NV_OF_SUCCESS || !nvOf) {
       errOut = "nvCreateOpticalFlowD3D11 failed"; destroyNvof(); return false;
     }
@@ -1354,7 +1488,7 @@ struct Engine {
     ip.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4; ip.mode = NV_OF_MODE_OPTICALFLOW;
     ip.perfLevel = resolve_nvof_perf(); ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
     NV_OF_STATUS st;
-    { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); st = gGpu.nvofFn.nvOFInit(nvOf, &ip); }
+    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); st = gGpu.nvofFn.nvOFInit(nvOf, &ip); }
     if (st != NV_OF_SUCCESS) {
       char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
       if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
@@ -1364,7 +1498,7 @@ struct Engine {
     D3D11_TEXTURE2D_DESC fd = {};
     fd.Width = (UINT)ofW; fd.Height = (UINT)ofH; fd.MipLevels = 1; fd.ArraySize = 1;
     fd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; fd.SampleDesc.Count = 1;
-    fd.Usage = D3D11_USAGE_DEFAULT; fd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    fd.Usage = D3D11_USAGE_DEFAULT; fd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     std::vector<uint32_t> zeroBuf;
     D3D11_SUBRESOURCE_DATA initZero = {};
     const D3D11_SUBRESOURCE_DATA* pInitZero = nullptr;
@@ -1375,19 +1509,19 @@ struct Engine {
       pInitZero = &initZero;
     }
     for (int i = 0; i < 2; i++) {
-      if (FAILED(gGpu.dev->CreateTexture2D(&fd, pInitZero, &ofFrameTex[i])) ||
-          FAILED(gGpu.dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
-          ([&]() { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
+      if (FAILED(dev->CreateTexture2D(&fd, pInitZero, &ofFrameTex[i])) ||
+          FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
+          ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
         errOut = "NVOF input texture registration failed"; destroyNvof(); return false;
       }
     }
     D3D11_TEXTURE2D_DESC rfd = {};
     rfd.Width = (UINT)flowW; rfd.Height = (UINT)flowH; rfd.MipLevels = 1; rfd.ArraySize = 1;
     rfd.Format = DXGI_FORMAT_R16G16_SINT; rfd.SampleDesc.Count = 1;
-    rfd.Usage = D3D11_USAGE_DEFAULT; rfd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    if (FAILED(gGpu.dev->CreateTexture2D(&rfd, nullptr, &ofFlowTex)) ||
-        FAILED(gGpu.dev->CreateShaderResourceView(ofFlowTex, nullptr, &ofFlowSrv)) ||
-        ([&]() { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex, &ofFlowBuf); })() != NV_OF_SUCCESS) {
+    rfd.Usage = D3D11_USAGE_DEFAULT; rfd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&rfd, nullptr, &ofFlowTex)) ||
+        FAILED(dev->CreateShaderResourceView(ofFlowTex, nullptr, &ofFlowSrv)) ||
+        ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex, &ofFlowBuf); })() != NV_OF_SUCCESS) {
       errOut = "NVOF flow buffer registration failed"; destroyNvof(); return false;
     }
     auto makeFlowBuf = [&](ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv, ID3D11UnorderedAccessView** uav) -> bool {
@@ -1395,9 +1529,9 @@ struct Engine {
       d.Width = (UINT)flowW; d.Height = (UINT)flowH; d.MipLevels = 1; d.ArraySize = 1;
       d.Format = DXGI_FORMAT_R32G32_FLOAT; d.SampleDesc.Count = 1;
       d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-      return SUCCEEDED(gGpu.dev->CreateTexture2D(&d, nullptr, tex)) &&
-             SUCCEEDED(gGpu.dev->CreateShaderResourceView(*tex, nullptr, srv)) &&
-             SUCCEEDED(gGpu.dev->CreateUnorderedAccessView(*tex, nullptr, uav));
+      return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, tex)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(*tex, nullptr, srv)) &&
+             SUCCEEDED(dev->CreateUnorderedAccessView(*tex, nullptr, uav));
     };
     if (!makeFlowBuf(&ofCleanFlowTex, &ofCleanFlowSrv, &ofCleanFlowUav) ||
         !makeFlowBuf(&ofDilateTempTex, &ofDilateTempSrv, &ofDilateTempUav) ||
@@ -1407,23 +1541,310 @@ struct Engine {
     D3D11_BUFFER_DESC cbd = {};
     cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     cbd.ByteWidth = sizeof(NvofParams);
-    if (FAILED(gGpu.dev->CreateBuffer(&cbd, nullptr, &cbNvof))) { errOut = "cbNvof failed"; destroyNvof(); return false; }
+    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &cbNvof))) { errOut = "cbNvof failed"; destroyNvof(); return false; }
     D3D11_MAPPED_SUBRESOURCE mapped;
-    if (SUCCEEDED(gGpu.ctx->Map(cbNvof, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (SUCCEEDED(ctx->Map(cbNvof, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       NvofParams np = { W, H, flowW, flowH, shutter, ditherSeed, yuvBytes, totalWords };
       memcpy(mapped.pData, &np, sizeof(np));
-      gGpu.ctx->Unmap(cbNvof, 0);
+      ctx->Unmap(cbNvof, 0);
     }
     D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
-    if (FAILED(gGpu.dev->CreateQuery(&ofqd, &ofDoneQuery))) { errOut = "ofDoneQuery failed"; destroyNvof(); return false; }
+    if (FAILED(dev->CreateQuery(&ofqd, &ofDoneQuery))) { errOut = "ofDoneQuery failed"; destroyNvof(); return false; }
     D3D11_TEXTURE2D_DESC sfd = {}; sfd.Width = 1; sfd.Height = 1; sfd.MipLevels = 1; sfd.ArraySize = 1; sfd.Format = DXGI_FORMAT_R16G16_SINT; sfd.SampleDesc.Count = 1; sfd.Usage = D3D11_USAGE_STAGING; sfd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(gGpu.dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg))) { errOut = "ofFlowSyncStg failed"; destroyNvof(); return false; }
+    if (FAILED(dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg))) { errOut = "ofFlowSyncStg failed"; destroyNvof(); return false; }
     ofDonePending = false;
     nvofActive = true; nvofHasPrev = false; nvofPrevSlot = 0;
     return true;
   }
 
+  void pollTexQueriesInternal(bool blocking) {
+    int relCnt = 0;
+    while (!pendingTexQueries.empty()) {
+      int qIdx = pendingTexQueries.front();
+      BOOL signaled = FALSE;
+      HRESULT hr = ctx->GetData(texQueries[qIdx], &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (hr == S_OK && signaled) {
+        pendingTexQueries.pop_front(); relCnt++;
+      } else if (blocking) {
+        ctx->Flush();
+        while (true) {
+          hr = ctx->GetData(texQueries[qIdx], &signaled, sizeof(signaled), 0);
+          if (hr != S_FALSE) break;
+          SwitchToThread();
+        }
+        pendingTexQueries.pop_front(); relCnt++;
+      } else break;
+    }
+    if (relCnt > 0) readyTexReleases.fetch_add(relCnt, std::memory_order_release);
+  }
+
+  bool processNvencTextureOnDevice(ID3D11Texture2D* srcTex, bool isBgra, std::string& errOut) {
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ID3D11UnorderedAccessView* nullUav2[2] = { nullptr, nullptr };
+    ID3D11SamplerState* nullSamp = nullptr;
+    auto recordTexQuery = [&]() {
+      int tq = texQueryNext;
+      texQueryNext = (texQueryNext + 1) % TEX_QUERY_SLOTS;
+      ctx->End(texQueries[tq]);
+      pendingTexQueries.push_back(tq);
+    };
+
+    if (nvofActive) {
+      if (!isBgra) { errOut = "NVOF requires BGRA8 shared texture"; return false; }
+      const UINT fgx = (UINT)((flowW + 15) / 16), fgy = (UINT)((flowH + 15) / 16);
+      for (int k = 0; k < cells && framesEncoded < totalFrames; k++) {
+        UINT ox = (UINT)((k % cols) * W), oy = (UINT)((k / cols) * (H + 1));
+        D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)W, oy + (UINT)H, 1 };
+        if (!nvofHasPrev) {
+          ctx->CopySubresourceRegion(ofFrameTex[0], 0, 0, 0, 0, srcTex, 0, &copyBox);
+          ctx->End(ofDoneQuery); ctx->Flush();
+          { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+          nvofHasPrev = true; nvofPrevSlot = 0;
+          continue;
+        }
+        if (ofDonePending && ofDoneQuery) {
+          BOOL done = FALSE;
+          ctx->Flush(); while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+          ofDonePending = false;
+        }
+        int prevSlot = nvofPrevSlot; int curSlot = 1 - prevSlot;
+        double tOf = now_ms();
+        ctx->CopySubresourceRegion(ofFrameTex[curSlot], 0, 0, 0, 0, srcTex, 0, &copyBox);
+        ctx->End(ofDoneQuery); ctx->Flush();
+        { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+
+        NV_OF_EXECUTE_INPUT_PARAMS exIn = {};
+        exIn.inputFrame = ofFrameBuf[prevSlot]; exIn.referenceFrame = ofFrameBuf[curSlot];
+        exIn.disableTemporalHints = 1;
+        NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
+        exOut.outputBuffer = ofFlowBuf;
+        {
+          NV_OF_STATUS ofSt;
+          { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofFn.nvOFExecute(nvOf, &exIn, &exOut); }
+          if (ofSt != NV_OF_SUCCESS) {
+            char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
+            if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
+            errOut = "nvOFExecute failed (status=" + std::to_string(ofSt) + (ebuf[0] ? std::string(": ") + ebuf : "") + ")";
+            return false;
+          }
+          D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
+          ctx->CopySubresourceRegion(ofFlowSyncStg, 0, 0, 0, 0, ofFlowTex, 0, &b1);
+          D3D11_MAPPED_SUBRESOURCE sm;
+          if (SUCCEEDED(ctx->Map(ofFlowSyncStg, 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg, 0);
+        }
+
+        ID3D11ShaderResourceView* prepSrvs[3] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv };
+        ctx->CSSetShader(csNvofPrepFlow, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+        ctx->CSSetSamplers(0, 1, &linSamp);
+        ctx->CSSetShaderResources(0, 3, prepSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, &ofCleanFlowUav, nullptr);
+        ctx->Dispatch(fgx, fgy, 1);
+        ctx->CSSetShaderResources(0, 3, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+
+        ctx->CSSetShader(csNvofDilateH, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+        ctx->CSSetShaderResources(0, 1, &ofCleanFlowSrv);
+        ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateTempUav, nullptr);
+        ctx->Dispatch(fgx, fgy, 1);
+        ctx->CSSetShaderResources(0, 1, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+
+        ctx->CSSetShader(csNvofDilateV, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+        ctx->CSSetShaderResources(0, 1, &ofDilateTempSrv);
+        ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateFlowUav, nullptr);
+        ctx->Dispatch(fgx, fgy, 1);
+        ctx->CSSetShaderResources(0, 1, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+        accumMs += now_ms() - tOf;
+
+        ID3D11ShaderResourceView* blurSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv };
+        int nvSlot = acquireNvencSlot(errOut);
+        if (nvSlot < 0) return false;
+        double tPack = now_ms();
+        ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
+        ctx->CSSetShader(csNvofBlurNv12, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+        ctx->CSSetSamplers(0, 1, &linSamp);
+        ctx->CSSetShaderResources(0, 4, blurSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+        ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+        ctx->CSSetShaderResources(0, 4, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+        ctx->CSSetSamplers(0, 1, &nullSamp);
+        ctx->End(ofDoneQuery); ofDonePending = true;
+        ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
+        enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
+        nvofPrevSlot = curSlot; framesEncoded++;
+      }
+      recordTexQuery(); ctx->Flush();
+      return true;
+    }
+
+    ID3D11ShaderResourceView* srcSrv = nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+    srvd.Format = isBgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; srvd.Texture2D.MipLevels = 1;
+    if (FAILED(dev->CreateShaderResourceView(srcTex, &srvd, &srcSrv))) {
+      errOut = "CreateShaderResourceView failed"; return false;
+    }
+
+    if (sub == 1) {
+      const int emitCnt = std::min(cells, totalFrames - framesEncoded);
+      for (int k = 0; k < emitCnt; k++) {
+        if (cells > 1) {
+          D3D11_MAPPED_SUBRESOURCE pm;
+          if (SUCCEEDED(ctx->Map(cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &pm))) {
+            PackParams pp = { W, H, sub, ditherSeed, yuvBytes, totalWords, (k % cols) * W, (k / cols) * (H + 1) };
+            memcpy(pm.pData, &pp, sizeof(pp));
+            ctx->Unmap(cbPack, 0);
+          }
+        }
+        int slot = acquireNvencSlot(errOut);
+        if (slot < 0) { srcSrv->Release(); return false; }
+        double t0 = now_ms();
+        ID3D11UnorderedAccessView* uavs[2] = { nvUavY[slot], nvUavUV[slot] };
+        ctx->CSSetShader(csPackNv12Direct, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbPack);
+        ctx->CSSetShaderResources(0, 1, &srcSrv);
+        ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+        ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+        ctx->CSSetShaderResources(0, 1, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+        ctx->End(nvReadyQuery[slot]); ctx->Flush();
+        enqueueNvencSlot(slot, nvFrameIdx++, t0);
+        framesEncoded++;
+      }
+      recordTexQuery(); ctx->Flush();
+      srcSrv->Release();
+      return true;
+    }
+
+    // sub > 1 accumulation
+    double tAcc = now_ms();
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(ctx->Map(cbAccum, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      uint32_t first = (subInFrame == 0) ? 1u : 0u;
+      uint32_t grid = (cells > 1) ? ((uint32_t)cols | ((uint32_t)cells << 8)) : 0u;
+      AccumParams ap = { (uint32_t)W, (uint32_t)H, first, grid };
+      memcpy(mapped.pData, &ap, sizeof(ap));
+      ctx->Unmap(cbAccum, 0);
+    }
+    accumMask |= (1u << subInFrame);
+    ctx->CSSetShader(csAccum, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbAccum);
+    ctx->CSSetShaderResources(0, 1, &srcSrv);
+    ctx->CSSetUnorderedAccessViews(0, 1, &sumUav, nullptr);
+    ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
+    ctx->CSSetShaderResources(0, 1, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+    recordTexQuery();
+    subInFrame++;
+    accumMs += now_ms() - tAcc;
+
+    if (subInFrame == steps) {
+      uint32_t want = (steps == 32) ? 0xffffffffu : ((1u << steps) - 1u);
+      if (accumMask != want) { srcSrv->Release(); errOut = "subframe accumulation mask mismatch"; return false; }
+      int nvSlot = acquireNvencSlot(errOut);
+      if (nvSlot < 0) { srcSrv->Release(); return false; }
+      double tPack = now_ms();
+      ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
+      ctx->CSSetShader(csPackNv12Sum, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbPack);
+      ctx->CSSetShaderResources(0, 1, &sumSrv);
+      ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+      ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 1, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+      ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
+      enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
+      subInFrame = 0; accumMask = 0; framesEncoded++;
+    } else {
+      ctx->Flush();
+    }
+    srcSrv->Release();
+    return true;
+  }
+
+  void gpuWorkerLoop() {
+    while (true) {
+      GpuTask task = {};
+      {
+        std::unique_lock<std::mutex> lk(gpuMtx);
+        if (gpuTasks.empty()) {
+          if (!pendingTexQueries.empty()) {
+            gpuCv.wait_for(lk, std::chrono::microseconds(500), [&]() { return !gpuTasks.empty(); });
+          } else {
+            gpuCv.wait(lk, [&]() { return !gpuTasks.empty(); });
+          }
+        }
+        if (gpuTasks.empty()) {
+          lk.unlock();
+          pollTexQueriesInternal(false);
+          continue;
+        }
+        task = gpuTasks.front();
+        gpuTasks.pop_front();
+      }
+      if (task.kind == 2) {
+        pollTexQueriesInternal(true);
+        break;
+      }
+      if (task.kind == 1) {
+        pollTexQueriesInternal(true);
+        { std::lock_guard<std::mutex> lk(gpuMtx); gpuDrained = true; }
+        gpuDoneCv.notify_all();
+        continue;
+      }
+      if (!gpuFatal.load(std::memory_order_acquire) && task.srcTex) {
+        std::string err;
+        if (!processNvencTextureOnDevice(task.srcTex, task.isBgra, err)) {
+          { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = err; }
+          gpuFatal.store(true, std::memory_order_release);
+        }
+      }
+      if (task.srcTex) task.srcTex->Release();
+      pollTexQueriesInternal(false);
+      { std::lock_guard<std::mutex> lk(gpuMtx); gpuInFlight--; }
+      gpuSlotCv.notify_one();
+    }
+  }
+
+  void startGpuThread() {
+    if (gpuThreadStarted) return;
+    gpuFatal.store(false, std::memory_order_release);
+    gpuErr.clear(); gpuInFlight = 0; gpuDrained = false;
+    readyTexReleases.store(0, std::memory_order_release);
+    gpuThread = std::thread(&Engine::gpuWorkerLoop, this);
+    gpuThreadStarted = true;
+  }
+
+  void drainGpuThread() {
+    if (!gpuThreadStarted) return;
+    {
+      std::lock_guard<std::mutex> lk(gpuMtx);
+      gpuDrained = false;
+      gpuTasks.push_back({ 1, nullptr, true });
+    }
+    gpuCv.notify_one();
+    std::unique_lock<std::mutex> lk(gpuMtx);
+    gpuDoneCv.wait(lk, [&]() { return gpuDrained; });
+  }
+
+  void stopGpuThread() {
+    if (!gpuThreadStarted) return;
+    { std::lock_guard<std::mutex> lk(gpuMtx); gpuTasks.push_back({ 2, nullptr, true }); }
+    gpuCv.notify_one();
+    if (gpuThread.joinable()) gpuThread.join();
+    gpuThreadStarted = false;
+    for (auto& t : gpuTasks) if (t.srcTex) t.srcTex->Release();
+    gpuTasks.clear(); gpuInFlight = 0;
+  }
+
   void releaseAll() {
+    stopGpuThread();
     destroyNvenc();
     destroyNvof();
     auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
@@ -1432,9 +1853,16 @@ struct Engine {
     pendingStaging.clear(); pendingTexQueries.clear();
     rel(yuvGpuUav); rel(yuvGpuBuf); rel(sumUav); rel(sumSrv); rel(sumTex); rel(cbPack); rel(cbAccum);
     for (int i = 0; i < 2; i++) { rel(atlasMkStg[i]); rel(atlasFbStg[i]); }
+    rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
+    rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
+    rel(linSamp);
+    rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
+    rel(mkCtx); rel(mkDev1); rel(mkDev);
+    rel(ctx); rel(dev1); rel(dev);
   }
   ~Engine() { releaseAll(); }
 };
+
 static std::unordered_map<int, std::unique_ptr<Engine>> gEngines;
 static int gNextEngineId = 1;
 
@@ -1443,6 +1871,311 @@ static Engine* find_engine(napi_env env, napi_value arg) {
   if (p_get_value_int32(env, arg, &id) != 0) return nullptr;
   auto it = gEngines.find(id);
   return it == gEngines.end() ? nullptr : it->second.get();
+}
+
+static int acquire_staging_slot(Engine* e) {
+  for (int i = 0; i < STAGING_SLOTS; i++) if (!e->staging[i].busy) return i;
+  return -1;
+}
+
+static int count_free_staging_slots(Engine* e) {
+  int freeCnt = 0;
+  for (int i = 0; i < STAGING_SLOTS; i++) if (!e->staging[i].busy) freeCnt++;
+  return freeCnt;
+}
+
+static std::string format_renderer_label(const Engine* e) {
+  std::string label = gGpu.gpuRenderer;
+  if (e && e->nvofActive) label += " + NVOF";
+  if (e && e->nvencActive) label += " + Direct NVENC";
+  return label;
+}
+
+static napi_value js_hasNativeNvenc(napi_env env, napi_callback_info) {
+  std::string err;
+  bool ok = gGpu.ensureInit(err) && gGpu.nvApiLoaded;
+  napi_value out; p_get_boolean(env, ok, &out); return out;
+}
+
+static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
+  GpuCaps caps = gGpu.queryCapabilities();
+  napi_value out; p_create_object(env, &out);
+  set_prop_str(env, out, "gpuRenderer", caps.gpuRenderer.c_str());
+  set_prop_bool(env, out, "nvencAvailable", caps.nvencAvailable);
+  set_prop_int(env, out, "nvencEngines", caps.nvencEngines);
+  set_prop_str(env, out, "nvencEnginesSource", caps.nvencEnginesSource.c_str());
+  set_prop_int(env, out, "physicalGpus", caps.physicalGpus);
+  set_prop_bool(env, out, "nvofAvailable", caps.nvofAvailable);
+  set_prop_str(env, out, "nvofApiVersion", caps.nvofApiVersion.c_str());
+  napi_value arr = nullptr;
+  p_create_array_with_length(env, caps.gpus.size(), &arr);
+  for (size_t i = 0; i < caps.gpus.size(); i++) {
+    napi_value item = nullptr; p_create_object(env, &item);
+    set_prop_str(env, item, "name", caps.gpus[i].name.c_str());
+    set_prop_int(env, item, "nvencEngines", caps.gpus[i].nvencEngines);
+    p_set_element(env, arr, (uint32_t)i, item);
+  }
+  p_set_named_property(env, out, "gpus", arr);
+  return out;
+}
+
+static napi_value js_init(napi_env env, napi_callback_info info) {
+  size_t argc = 12; napi_value args[12];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 4) { p_throw_error(env, nullptr, "init requires (W, H, sub, ditherSeed, ...)"); return nullptr; }
+  std::string err;
+  if (!gGpu.ensureInit(err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+
+  int32_t W = 0, H = 0, sub = 1, fps = 60, qp = 14, cols = 1, rows = 1, blurMode = 0, presetMode = 0;
+  uint32_t seed = 1701;
+  bool wantNvenc = false;
+  double shutterD = 0.5;
+  p_get_value_int32(env, args[0], &W);
+  p_get_value_int32(env, args[1], &H);
+  p_get_value_int32(env, args[2], &sub);
+  p_get_value_uint32(env, args[3], &seed);
+  if (argc >= 5) p_get_value_bool(env, args[4], &wantNvenc);
+  if (argc >= 6) p_get_value_int32(env, args[5], &fps);
+  if (argc >= 7) p_get_value_int32(env, args[6], &qp);
+  if (argc >= 8) p_get_value_int32(env, args[7], &cols);
+  if (argc >= 9) p_get_value_int32(env, args[8], &rows);
+  if (argc >= 10) p_get_value_int32(env, args[9], &blurMode);
+  if (argc >= 11 && p_get_value_double) p_get_value_double(env, args[10], &shutterD);
+  if (argc >= 12) p_get_value_int32(env, args[11], &presetMode);
+  if (cols < 1) cols = 1;
+  if (rows < 1) rows = 1;
+  int32_t cells = cols * rows;
+
+  if (W <= 0 || H <= 0 || (W & 1) || (H & 1)) { p_throw_error(env, nullptr, "Invalid even dimensions"); return nullptr; }
+  if (cells > 1 && blurMode == 0 && sub > 1 && (sub % cells) != 0) {
+    p_throw_error(env, nullptr, "Invalid atlas grid"); return nullptr;
+  }
+
+  auto e = std::make_unique<Engine>();
+  e->W = W; e->H = H; e->sub = (blurMode == 1) ? 1 : std::max(1, sub);
+  e->ditherSeed = seed;
+  e->fps = std::max(1, fps); e->qp = std::max(0, std::min(51, qp));
+  e->presetMode = std::max(0, std::min(2, presetMode));
+  e->cols = cols; e->rows = rows; e->cells = cells;
+  e->steps = (blurMode == 1 || e->sub == 1) ? 1 : (e->sub / cells);
+  e->shutter = (float)std::max(0.0, std::min(1.0, shutterD));
+  e->yuvBytes = W * H * 3 / 2;
+  e->yuvBufBytes = (e->yuvBytes + 3) & ~3;
+  e->totalWords = e->yuvBufBytes / 4;
+
+  const bool wantAsyncGpu = wantNvenc && resolve_async_gpu(blurMode == 1);
+  if (!e->initEngineDevice(wantAsyncGpu, err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+
+  D3D11_BUFFER_DESC cbd = {};
+  cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  cbd.ByteWidth = sizeof(AccumParams);
+  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbAccum))) { p_throw_error(env, nullptr, "cbAccum failed"); return nullptr; }
+  cbd.ByteWidth = sizeof(PackParams);
+  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbPack))) { p_throw_error(env, nullptr, "cbPack failed"); return nullptr; }
+
+  D3D11_MAPPED_SUBRESOURCE mapped;
+  if (SUCCEEDED(e->ctx->Map(e->cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    PackParams pp = { e->W, e->H, e->sub, e->ditherSeed, e->yuvBytes, e->totalWords, 0, 0 };
+    memcpy(mapped.pData, &pp, sizeof(pp));
+    e->ctx->Unmap(e->cbPack, 0);
+  }
+
+  if (blurMode == 1) {
+    std::string ofErr;
+    if (!e->initNvof(ofErr)) { p_throw_error(env, nullptr, ofErr.c_str()); return nullptr; }
+  }
+
+  if (e->sub > 1 && !e->nvofActive) {
+    D3D11_TEXTURE2D_DESC sd = {};
+    sd.Width = (UINT)W; sd.Height = (UINT)H; sd.MipLevels = 1; sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_R16G16B16A16_UINT; sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_DEFAULT; sd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(e->dev->CreateTexture2D(&sd, nullptr, &e->sumTex)) ||
+        FAILED(e->dev->CreateShaderResourceView(e->sumTex, nullptr, &e->sumSrv)) ||
+        FAILED(e->dev->CreateUnorderedAccessView(e->sumTex, nullptr, &e->sumUav))) {
+      p_throw_error(env, nullptr, "sumTex creation failed"); return nullptr;
+    }
+  }
+
+  if (wantNvenc && gGpu.nvApiLoaded && W >= 145 && H >= 49) {
+    e->initNvencSession();
+  }
+
+  if (e->nvencActive && wantAsyncGpu && e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba) {
+    e->asyncGpu = true;
+    e->startGpuThread();
+  }
+
+  if (!e->nvencActive) {
+    D3D11_BUFFER_DESC ybd = {};
+    ybd.ByteWidth = (UINT)e->yuvBufBytes; ybd.Usage = D3D11_USAGE_DEFAULT;
+    ybd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; ybd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    if (FAILED(e->dev->CreateBuffer(&ybd, nullptr, &e->yuvGpuBuf))) { p_throw_error(env, nullptr, "yuvGpuBuf failed"); return nullptr; }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
+    uavd.Format = DXGI_FORMAT_R32_TYPELESS; uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavd.Buffer.NumElements = (UINT)e->totalWords; uavd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(e->dev->CreateUnorderedAccessView(e->yuvGpuBuf, &uavd, &e->yuvGpuUav))) { p_throw_error(env, nullptr, "yuvGpuUav failed"); return nullptr; }
+    D3D11_BUFFER_DESC stgd = {};
+    stgd.ByteWidth = (UINT)e->yuvBufBytes; stgd.Usage = D3D11_USAGE_STAGING; stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_QUERY_DESC qd = {}; qd.Query = D3D11_QUERY_EVENT;
+    for (int i = 0; i < STAGING_SLOTS; i++) {
+      if (FAILED(e->dev->CreateBuffer(&stgd, nullptr, &e->staging[i].buf)) ||
+          FAILED(e->dev->CreateQuery(&qd, &e->staging[i].query))) { p_throw_error(env, nullptr, "staging ring failed"); return nullptr; }
+    }
+  }
+
+  D3D11_QUERY_DESC tqd = {}; tqd.Query = D3D11_QUERY_EVENT;
+  for (int i = 0; i < TEX_QUERY_SLOTS; i++) {
+    if (FAILED(e->dev->CreateQuery(&tqd, &e->texQueries[i]))) { p_throw_error(env, nullptr, "texQuery failed"); return nullptr; }
+  }
+
+  if (cells > 1) {
+    auto makeAtlasStg = [&](ID3D11Device* d, DXGI_FORMAT fmt) -> ID3D11Texture2D* {
+      D3D11_TEXTURE2D_DESC td = {};
+      td.Width = (UINT)MK; td.Height = (UINT)cells; td.MipLevels = 1; td.ArraySize = 1;
+      td.Format = fmt; td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ID3D11Texture2D* t = nullptr; d->CreateTexture2D(&td, nullptr, &t); return t;
+    };
+    e->atlasFbStg[0] = makeAtlasStg(e->dev, DXGI_FORMAT_B8G8R8A8_UNORM);
+    e->atlasFbStg[1] = makeAtlasStg(e->dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (e->mkDev) {
+      e->atlasMkStg[0] = makeAtlasStg(e->mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
+      e->atlasMkStg[1] = makeAtlasStg(e->mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+  }
+
+  int id = gNextEngineId++;
+  int yBytes = e->yuvBytes;
+  bool nvActive = e->nvencActive;
+  bool ofActive = e->nvofActive;
+  std::string label = format_renderer_label(e.get());
+  gEngines[id] = std::move(e);
+  napi_value out; p_create_object(env, &out);
+  set_prop_bool(env, out, "ok", true); set_prop_int(env, out, "id", id);
+  set_prop_str(env, out, "gpuRenderer", label.c_str()); set_prop_int(env, out, "yuvBytes", yBytes);
+  set_prop_bool(env, out, "nvencActive", nvActive); set_prop_bool(env, out, "nvofActive", ofActive);
+  return out;
+}
+
+static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
+  size_t argc = 7; napi_value args[7];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 3 ? find_engine(env, args[0]) : nullptr;
+  if (!e) { set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "invalid engine id"); return out; }
+
+  int32_t frames = 0, initEpoch = 0, outMode = 0;
+  p_get_value_int32(env, args[1], &frames);
+  p_get_value_int32(env, args[2], &initEpoch);
+  std::string h264Path = argc >= 4 ? get_utf8_arg(env, args[3]) : "";
+  if (argc >= 5) p_get_value_int32(env, args[4], &outMode);
+  std::string directTarget = argc >= 6 ? get_utf8_arg(env, args[5]) : "";
+  double directOffsetD = -1.0;
+  if (argc >= 7) p_get_value_double(env, args[6], &directOffsetD);
+
+  if (e->asyncGpu) e->drainGpuThread();
+  e->gpuFatal.store(false, std::memory_order_release);
+  e->gpuErr.clear();
+  e->readyTexReleases.store(0, std::memory_order_release);
+
+  e->pendingTexQueries.clear(); e->texQueryNext = 0;
+  e->pendingStaging.clear();
+  for (int i = 0; i < STAGING_SLOTS; i++) e->staging[i].busy = false;
+  e->totalFrames = frames; e->maxRewinds = std::max(200, frames * 4);
+  e->framesEncoded = 0; e->framesAccepted = 0; e->nextExpected = 1;
+  e->subInFrame = 0; e->acceptedSubInFrame = 0; e->epoch = initEpoch & 0xf;
+  e->accumMask = 0; e->rejectedStale = 0; e->rewinds = 0; e->markerDisagreements = 0;
+  e->accumMs = 0.0; e->readMs = 0.0; e->nvEncodeMs = 0.0;
+  e->nvBytesWritten = 0; e->nvFrameIdx = 0;
+  e->nvofHasPrev = false; e->acceptedNvofHasPrev = false; e->nvofPrevSlot = 0;
+
+  if (e->nvofActive) {
+    if (e->nvofSegCount > 0) {
+      e->destroyNvof();
+      std::string ofResetErr;
+      if (!e->initNvof(ofResetErr)) {
+        set_prop_bool(env, out, "ok", false);
+        set_prop_str(env, out, "error", ofResetErr.c_str());
+        return out;
+      }
+    }
+    e->nvofSegCount++;
+  }
+
+  if (e->nvencActive) {
+    std::string drainErr;
+    e->flushNvencAsync(false, drainErr);
+    { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvThreadErr.clear(); e->nvBytesWritten = 0; e->nvEncodeMs = 0.0; e->readMs = 0.0; }
+    e->closeOutFile();
+    if (outMode != 1) e->closeDirectFile();
+    if (e->nvSegCount > 0) {
+      NV_ENC_RECONFIGURE_PARAMS rcp = {};
+      rcp.version = NVENCAPI_STRUCT_VERSION(1) | (1u << 31);
+      rcp.reInitEncodeParams = e->nvInit; rcp.resetEncoder = 1; rcp.forceIDR = 1;
+      NVENCSTATUS rSt;
+      { std::lock_guard<std::mutex> dlk(e->devMtx); rSt = gGpu.nvFn.nvEncReconfigureEncoder(e->nvEnc, &rcp); }
+      if (rSt != NV_ENC_SUCCESS) {
+        e->destroyNvenc();
+        if (!e->initNvencSession()) {
+          set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "NVENC session reset failed"); return out;
+        }
+      }
+    }
+    e->nvSps.clear(); e->nvPps.clear();
+    e->nvMemBuf.clear(); e->nvDirectBuf.clear();
+    e->nvSampleSizes.clear(); e->nvSyncSamples.clear();
+    e->nvSampleSizes.reserve((size_t)std::max(1, frames));
+    e->nvSyncSamples.reserve(8);
+    e->nvOutMode = outMode;
+    e->nvShmName.clear();
+
+    if (outMode == 1) {
+      e->nvInMemory = false;
+      if (directTarget.empty()) {
+        set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "direct-file mode missing target path"); return out;
+      }
+      if (e->directHandle == INVALID_HANDLE_VALUE || e->directPathOpen != directTarget) {
+        e->closeDirectFile();
+        std::wstring wp = utf8_to_wide(directTarget);
+        e->directHandle = CreateFileW(wp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (e->directHandle == INVALID_HANDLE_VALUE) {
+          set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "failed to open direct streaming MP4 output"); return out;
+        }
+        e->directPathOpen = directTarget;
+        int64_t seekOff = directOffsetD >= 0.0 ? (int64_t)directOffsetD : 0;
+        LARGE_INTEGER li; li.QuadPart = seekOff;
+        if (!SetFilePointerEx(e->directHandle, li, nullptr, FILE_BEGIN)) {
+          e->closeDirectFile();
+          set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "SetFilePointerEx failed on direct streaming MP4"); return out;
+        }
+        e->directPos = (uint64_t)seekOff;
+      } else if (directOffsetD >= 0.0 && (uint64_t)directOffsetD != e->directPos) {
+        LARGE_INTEGER li; li.QuadPart = (int64_t)directOffsetD;
+        if (!SetFilePointerEx(e->directHandle, li, nullptr, FILE_BEGIN)) {
+          e->closeDirectFile();
+          set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "SetFilePointerEx seek failed"); return out;
+        }
+        e->directPos = (uint64_t)directOffsetD;
+      }
+    } else if (outMode == 2) {
+      e->nvInMemory = false;
+      e->nvShmName = directTarget;
+      e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
+    } else if (h264Path.empty()) {
+      e->nvInMemory = true;
+      e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
+    } else {
+      e->nvInMemory = false;
+      e->outFp = fopen_utf8(h264Path, L"wb");
+      if (!e->outFp) { set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "failed to open segment .h264 output file"); return out; }
+      if (!e->outFileBuf.empty()) setvbuf(e->outFp, e->outFileBuf.data(), _IOFBF, e->outFileBuf.size());
+    }
+    e->nvSegCount++;
+  }
+  set_prop_bool(env, out, "ok", true); set_prop_bool(env, out, "nvencActive", e->nvencActive); set_prop_bool(env, out, "nvofActive", e->nvofActive);
+  return out;
 }
 
 static int decode_marker_px(const uint8_t* px, bool isBgra, int& disagreements) {
@@ -1475,258 +2208,19 @@ static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID
   return raw;
 }
 
-static int acquire_staging_slot(Engine* e) {
-  for (int i = 0; i < STAGING_SLOTS; i++) if (!e->staging[i].busy) return i;
-  return -1;
-}
-static int count_free_staging_slots(Engine* e) {
-  int n = 0;
-  for (int i = 0; i < STAGING_SLOTS; i++) if (!e->staging[i].busy) n++;
-  return n;
-}
-
-static napi_value js_hasNativeNvenc(napi_env env, napi_callback_info info) {
-  bool ok = gGpu.ensureNvencApi();
-  napi_value v; p_get_boolean(env, ok, &v); return v;
-}
-
-static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info info) {
-  GpuCaps caps = gGpu.queryCapabilities();
-  napi_value out; p_create_object(env, &out);
-  set_prop_str(env, out, "gpuRenderer", caps.gpuRenderer.c_str());
-  set_prop_bool(env, out, "nvencAvailable", caps.nvencAvailable);
-  set_prop_int(env, out, "nvencEngines", caps.nvencEngines);
-  set_prop_str(env, out, "nvencEnginesSource", caps.nvencEnginesSource.c_str());
-  set_prop_int(env, out, "physicalGpus", caps.physicalGpus);
-  set_prop_bool(env, out, "nvofAvailable", caps.nvofAvailable);
-  set_prop_str(env, out, "nvofApiVersion", caps.nvofApiVersion.c_str());
-  napi_value arr;
-  p_create_array_with_length(env, caps.gpus.size(), &arr);
-  for (size_t i = 0; i < caps.gpus.size(); i++) {
-    napi_value item; p_create_object(env, &item);
-    set_prop_str(env, item, "name", caps.gpus[i].name.c_str());
-    set_prop_int(env, item, "nvencEngines", caps.gpus[i].nvencEngines);
-    p_set_element(env, arr, (uint32_t)i, item);
-  }
-  p_set_named_property(env, out, "gpus", arr);
-  return out;
-}
-
-static std::string format_renderer_label(const Engine* e) {
-  std::string s = gGpu.gpuRenderer;
-  if (e->nvofActive) s += " + NVOF";
-  if (e->nvencActive) s += " + Direct NVENC";
-  return s;
-}
-
-static napi_value js_init(napi_env env, napi_callback_info info) {
-  size_t argc = 12; napi_value args[12];
-  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 4) { p_throw_error(env, nullptr, "init requires (W, H, sub, ditherSeed[, useNvenc, fps, qp, cols, rows, blurMode, shutter, presetMode])"); return nullptr; }
-  std::string err;
-  if (!gGpu.ensureInit(err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
-
-  auto e = std::make_unique<Engine>();
-  p_get_value_int32(env, args[0], &e->W);
-  p_get_value_int32(env, args[1], &e->H);
-  p_get_value_int32(env, args[2], &e->sub);
-  p_get_value_uint32(env, args[3], &e->ditherSeed);
-  bool wantNvenc = false;
-  if (argc >= 5) p_get_value_bool(env, args[4], &wantNvenc);
-  if (argc >= 6) p_get_value_int32(env, args[5], &e->fps);
-  if (argc >= 7) p_get_value_int32(env, args[6], &e->qp);
-  if (e->fps < 1) e->fps = 60;
-  if (e->qp < 1 || e->qp > 51) e->qp = 14;
-  if (argc >= 8) p_get_value_int32(env, args[7], &e->cols);
-  if (argc >= 9) p_get_value_int32(env, args[8], &e->rows);
-  if (e->cols < 1) e->cols = 1;
-  if (e->rows < 1) e->rows = 1;
-  int32_t blurMode = 0; double shutterD = 0.5;
-  if (argc >= 10) p_get_value_int32(env, args[9], &blurMode);
-  if (argc >= 11 && p_get_value_double) p_get_value_double(env, args[10], &shutterD);
-  if (shutterD < 0.0) shutterD = 0.0;
-  if (shutterD > 1.0) shutterD = 1.0;
-  e->shutter = (float)shutterD;
-  if (argc >= 12) p_get_value_int32(env, args[11], &e->presetMode);
-  if (e->presetMode < 0 || e->presetMode > 2) e->presetMode = 0;
-  if (blurMode == 1) { e->sub = 1; }
-
-  e->cells = e->cols * e->rows;
-  if (e->cells > 1) {
-    if (e->cells > 64) { p_throw_error(env, nullptr, "atlas cells exceeds maximum (64)"); return nullptr; }
-    if (e->sub > 1 && (e->sub > 32 || e->sub % e->cells != 0)) {
-      p_throw_error(env, nullptr, "atlas cells must divide subframes (2..32)"); return nullptr;
-    }
-  }
-  // When sub == 1 and cells > 1, atlas operates in Temporal Frame Atlas mode (cells consecutive output frames per paint).
-  e->steps = (e->sub == 1) ? 1 : (e->sub / e->cells);
-  e->yuvBytes = (e->W * e->H * 3) / 2;
-  e->yuvBufBytes = (e->yuvBytes + 3) & ~3;
-  e->totalWords = e->yuvBufBytes / 4;
-
-  D3D11_BUFFER_DESC cbd = {};
-  cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-  cbd.ByteWidth = sizeof(AccumParams);
-  if (FAILED(gGpu.dev->CreateBuffer(&cbd, nullptr, &e->cbAccum))) { p_throw_error(env, nullptr, "cbAccum failed"); return nullptr; }
-  cbd.ByteWidth = sizeof(PackParams);
-  if (FAILED(gGpu.dev->CreateBuffer(&cbd, nullptr, &e->cbPack))) { p_throw_error(env, nullptr, "cbPack failed"); return nullptr; }
-
-  D3D11_MAPPED_SUBRESOURCE mapped;
-  if (SUCCEEDED(gGpu.ctx->Map(e->cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-    PackParams pp = { e->W, e->H, e->sub, e->ditherSeed, e->yuvBytes, e->totalWords, 0, 0 };
-    memcpy(mapped.pData, &pp, sizeof(pp));
-    gGpu.ctx->Unmap(e->cbPack, 0);
-  }
-
-  if (blurMode == 1) {
-    std::string ofErr;
-    if (!e->initNvof(ofErr)) { p_throw_error(env, nullptr, ofErr.c_str()); return nullptr; }
-  }
-
-  if (e->sub > 1 && !e->nvofActive) {
-    D3D11_TEXTURE2D_DESC sumDesc = {};
-    sumDesc.Width = (UINT)e->W; sumDesc.Height = (UINT)e->H; sumDesc.MipLevels = 1; sumDesc.ArraySize = 1;
-    sumDesc.Format = DXGI_FORMAT_R16G16B16A16_UINT; sumDesc.SampleDesc.Count = 1;
-    sumDesc.Usage = D3D11_USAGE_DEFAULT;
-    sumDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    if (FAILED(gGpu.dev->CreateTexture2D(&sumDesc, nullptr, &e->sumTex)) ||
-        FAILED(gGpu.dev->CreateShaderResourceView(e->sumTex, nullptr, &e->sumSrv)) ||
-        FAILED(gGpu.dev->CreateUnorderedAccessView(e->sumTex, nullptr, &e->sumUav))) {
-      p_throw_error(env, nullptr, "sumTex creation failed"); return nullptr;
-    }
-  }
-
-  if (e->cells > 1) {
-    auto makeStg = [&](ID3D11Device* d, DXGI_FORMAT fmt) -> ID3D11Texture2D* {
-      D3D11_TEXTURE2D_DESC td = {};
-      td.Width = MK; td.Height = (UINT)e->cells; td.MipLevels = 1; td.ArraySize = 1;
-      td.Format = fmt; td.SampleDesc.Count = 1;
-      td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      ID3D11Texture2D* t = nullptr; d->CreateTexture2D(&td, nullptr, &t); return t;
-    };
-    if (gGpu.mkDev) {
-      e->atlasMkStg[0] = makeStg(gGpu.mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
-      e->atlasMkStg[1] = makeStg(gGpu.mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
-    }
-    e->atlasFbStg[0] = makeStg(gGpu.dev, DXGI_FORMAT_B8G8R8A8_UNORM);
-    e->atlasFbStg[1] = makeStg(gGpu.dev, DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (!e->atlasFbStg[0] || !e->atlasFbStg[1]) { p_throw_error(env, nullptr, "atlas marker staging failed"); return nullptr; }
-  }
-
-  D3D11_QUERY_DESC qd = {}; qd.Query = D3D11_QUERY_EVENT;
-  for (int i = 0; i < TEX_QUERY_SLOTS; i++) {
-    if (FAILED(gGpu.dev->CreateQuery(&qd, &e->texQueries[i]))) { p_throw_error(env, nullptr, "texQueries failed"); return nullptr; }
-  }
-
-  if (wantNvenc) e->initNvencSession();
-  if (!e->nvencActive) {
-    D3D11_BUFFER_DESC ybd = {};
-    ybd.ByteWidth = (UINT)e->yuvBufBytes; ybd.Usage = D3D11_USAGE_DEFAULT;
-    ybd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; ybd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    if (FAILED(gGpu.dev->CreateBuffer(&ybd, nullptr, &e->yuvGpuBuf))) { p_throw_error(env, nullptr, "yuvGpuBuf failed"); return nullptr; }
-    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
-    uavd.Format = DXGI_FORMAT_R32_TYPELESS; uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    uavd.Buffer.NumElements = (UINT)e->totalWords; uavd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    if (FAILED(gGpu.dev->CreateUnorderedAccessView(e->yuvGpuBuf, &uavd, &e->yuvGpuUav))) { p_throw_error(env, nullptr, "yuvGpuUav failed"); return nullptr; }
-    D3D11_BUFFER_DESC stgDesc = {};
-    stgDesc.ByteWidth = (UINT)e->yuvBufBytes; stgDesc.Usage = D3D11_USAGE_STAGING; stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    for (int i = 0; i < STAGING_SLOTS; i++) {
-      if (FAILED(gGpu.dev->CreateBuffer(&stgDesc, nullptr, &e->staging[i].buf)) ||
-          FAILED(gGpu.dev->CreateQuery(&qd, &e->staging[i].query))) {
-        p_throw_error(env, nullptr, "staging ring failed"); return nullptr;
-      }
-      e->staging[i].busy = false;
-    }
-  }
-
-  int id = gNextEngineId++;
-  bool nvActive = e->nvencActive; bool ofActive = e->nvofActive; int yBytes = e->yuvBytes;
-  std::string label = format_renderer_label(e.get());
-  gEngines[id] = std::move(e);
-  napi_value out; p_create_object(env, &out);
-  set_prop_bool(env, out, "ok", true); set_prop_int(env, out, "id", id);
-  set_prop_str(env, out, "gpuRenderer", label.c_str()); set_prop_int(env, out, "yuvBytes", yBytes);
-  set_prop_bool(env, out, "nvencActive", nvActive); set_prop_bool(env, out, "nvofActive", ofActive);
-  return out;
-}
-
-static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
-  size_t argc = 4; napi_value args[4];
-  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  napi_value out; p_create_object(env, &out);
-  Engine* e = argc >= 3 ? find_engine(env, args[0]) : nullptr;
-  if (!e) { set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "invalid engine id"); return out; }
-
-  int32_t frames = 0, initEpoch = 0;
-  p_get_value_int32(env, args[1], &frames);
-  p_get_value_int32(env, args[2], &initEpoch);
-  std::string h264Path = argc >= 4 ? get_utf8_arg(env, args[3]) : "";
-
-  e->pendingTexQueries.clear(); e->texQueryNext = 0;
-  e->pendingStaging.clear();
-  for (int i = 0; i < STAGING_SLOTS; i++) e->staging[i].busy = false;
-  e->totalFrames = frames; e->maxRewinds = std::max(200, frames * 4);
-  e->framesEncoded = 0; e->nextExpected = 1; e->subInFrame = 0; e->epoch = initEpoch & 0xf;
-  e->accumMask = 0; e->rejectedStale = 0; e->rewinds = 0; e->markerDisagreements = 0;
-  e->accumMs = 0.0; e->readMs = 0.0; e->nvEncodeMs = 0.0;
-  e->nvBytesWritten = 0; e->nvFrameIdx = 0;
-  e->nvofHasPrev = false; e->nvofPrevSlot = 0;
-  if (e->nvofActive) {
-    if (e->nvofSegCount > 0) {
-      e->destroyNvof();
-      std::string ofResetErr;
-      if (!e->initNvof(ofResetErr)) {
-        set_prop_bool(env, out, "ok", false);
-        set_prop_str(env, out, "error", ofResetErr.c_str());
-        return out;
-      }
-    }
-    e->nvofSegCount++;
-  }
-
-  if (e->nvencActive) {
-    std::string drainErr;
-    e->flushNvencAsync(false, drainErr);
-    { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvThreadErr.clear(); e->nvBytesWritten = 0; e->nvEncodeMs = 0.0; e->readMs = 0.0; }
-    e->closeOutFile();
-    if (e->nvSegCount > 0) {
-      NV_ENC_RECONFIGURE_PARAMS rcp = {};
-      rcp.version = NVENCAPI_STRUCT_VERSION(1) | (1u << 31);
-      rcp.reInitEncodeParams = e->nvInit; rcp.resetEncoder = 1; rcp.forceIDR = 1;
-      NVENCSTATUS rSt; { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); rSt = gGpu.nvFn.nvEncReconfigureEncoder(e->nvEnc, &rcp); } if (rSt != NV_ENC_SUCCESS) {
-        e->destroyNvenc();
-        if (!e->initNvencSession()) {
-          set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "NVENC session reset failed"); return out;
-        }
-      }
-    }
-    e->nvSps.clear();
-    e->nvPps.clear();
-    e->nvMemBuf.clear();
-    e->nvSampleSizes.clear();
-    e->nvSyncSamples.clear();
-    if (h264Path.empty()) {
-      e->nvInMemory = true;
-      e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
-      e->nvSampleSizes.reserve((size_t)std::max(1, frames));
-      e->nvSyncSamples.reserve(8);
-    } else {
-      e->nvInMemory = false;
-      e->outFp = fopen_utf8(h264Path, L"wb");
-      if (!e->outFp) { set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "failed to open segment .h264 output file"); return out; }
-      if (!e->outFileBuf.empty()) setvbuf(e->outFp, e->outFileBuf.data(), _IOFBF, e->outFileBuf.size());
-    }
-    e->nvSegCount++;
-  }
-  set_prop_bool(env, out, "ok", true); set_prop_bool(env, out, "nvencActive", e->nvencActive); set_prop_bool(env, out, "nvofActive", e->nvofActive);
-  return out;
-}
 static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   size_t argc = 2; napi_value args[2];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   napi_value res; p_create_object(env, &res);
   Engine* e = argc >= 2 ? find_engine(env, args[0]) : nullptr;
-  if (!e || e->framesEncoded >= e->totalFrames) { set_prop_str(env, res, "status", "ignore"); return res; }
+  if (!e) { set_prop_str(env, res, "status", "ignore"); return res; }
+  if (e->gpuFatal.load(std::memory_order_acquire)) {
+    std::string err;
+    { std::lock_guard<std::mutex> lk(e->gpuMtx); err = e->gpuErr; }
+    set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", err.c_str()); return res;
+  }
+  const int curFrames = e->asyncGpu ? e->framesAccepted : e->framesEncoded;
+  if (curFrames >= e->totalFrames) { set_prop_str(env, res, "status", "ignore"); return res; }
 
   void* hData = nullptr; size_t hLen = 0;
   if (p_get_buffer_info(env, args[1], &hData, &hLen) != 0 || hLen < sizeof(HANDLE)) {
@@ -1737,45 +2231,45 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   const bool atlas = e->cells > 1;
   const int texW = e->W * e->cols, texH = (e->H + 1) * e->rows;
   int raw = -1; bool isBgra = true; ID3D11Texture2D* srcTex = nullptr;
-  if (gGpu.mkDev1 && gGpu.mkCtx && gGpu.mkStgBgra && gGpu.mkStgRgba && (!atlas || (e->atlasMkStg[0] && e->atlasMkStg[1]))) {
+  if (e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba && (!atlas || (e->atlasMkStg[0] && e->atlasMkStg[1]))) {
     ID3D11Texture2D* mkTex = nullptr;
-    if (SUCCEEDED(gGpu.mkDev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&mkTex)) && mkTex) {
+    if (SUCCEEDED(e->mkDev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&mkTex)) && mkTex) {
       D3D11_TEXTURE2D_DESC desc; mkTex->GetDesc(&desc);
       if ((int)desc.Width != texW || (int)desc.Height != texH) { mkTex->Release(); e->rejectedStale++; set_prop_str(env, res, "status", "stale"); return res; }
       isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
       if (atlas) {
-        raw = read_atlas_markers(gGpu.mkCtx, e->atlasMkStg[isBgra ? 0 : 1], mkTex, e->W, e->H, e->cols, e->cells, isBgra, e->markerDisagreements);
+        raw = read_atlas_markers(e->mkCtx, e->atlasMkStg[isBgra ? 0 : 1], mkTex, e->W, e->H, e->cols, e->cells, isBgra, e->markerDisagreements);
       } else {
-        ID3D11Texture2D* stg = isBgra ? gGpu.mkStgBgra : gGpu.mkStgRgba;
+        ID3D11Texture2D* stg = isBgra ? e->mkStgBgra : e->mkStgRgba;
         D3D11_BOX box = { 0, (UINT)e->H, 0, (UINT)MK, (UINT)(e->H + 1), 1 };
-        gGpu.mkCtx->CopySubresourceRegion(stg, 0, 0, 0, 0, mkTex, 0, &box);
+        e->mkCtx->CopySubresourceRegion(stg, 0, 0, 0, 0, mkTex, 0, &box);
         D3D11_MAPPED_SUBRESOURCE mapped;
-        if (SUCCEEDED(gGpu.mkCtx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+        if (SUCCEEDED(e->mkCtx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
           raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, e->markerDisagreements);
-          gGpu.mkCtx->Unmap(stg, 0);
+          e->mkCtx->Unmap(stg, 0);
         }
       }
       mkTex->Release();
     }
   }
-  if (raw < 0) {
-    HRESULT hr = gGpu.dev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
-    if (FAILED(hr) || !srcTex) hr = gGpu.dev->OpenSharedResource(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+  if (raw < 0 && !e->asyncGpu) {
+    HRESULT hr = e->dev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    if (FAILED(hr) || !srcTex) hr = e->dev->OpenSharedResource(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
     if (FAILED(hr) || !srcTex) { e->rejectedStale++; set_prop_str(env, res, "status", "stale"); return res; }
     D3D11_TEXTURE2D_DESC desc; srcTex->GetDesc(&desc);
     if ((int)desc.Width != texW || (int)desc.Height != texH) { srcTex->Release(); e->rejectedStale++; set_prop_str(env, res, "status", "stale"); return res; }
     isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
     if (atlas) {
       ID3D11Texture2D* stg = e->atlasFbStg[isBgra ? 0 : 1];
-      if (stg) raw = read_atlas_markers(gGpu.ctx, stg, srcTex, e->W, e->H, e->cols, e->cells, isBgra, e->markerDisagreements);
+      if (stg) raw = read_atlas_markers(e->ctx, stg, srcTex, e->W, e->H, e->cols, e->cells, isBgra, e->markerDisagreements);
     } else {
-      ID3D11Texture2D* stg = isBgra ? gGpu.fallbackStgBgra : gGpu.fallbackStgRgba;
+      ID3D11Texture2D* stg = isBgra ? e->fallbackStgBgra : e->fallbackStgRgba;
       D3D11_BOX box = { 0, (UINT)e->H, 0, (UINT)MK, (UINT)(e->H + 1), 1 };
-      gGpu.ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
+      e->ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
       D3D11_MAPPED_SUBRESOURCE mapped;
-      if (SUCCEEDED(gGpu.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+      if (SUCCEEDED(e->ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
         raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, e->markerDisagreements);
-        gGpu.ctx->Unmap(stg, 0);
+        e->ctx->Unmap(stg, 0);
       }
     }
   }
@@ -1787,29 +2281,89 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   }
   if (id > e->nextExpected) {
     if (srcTex) srcTex->Release();
+    if (e->asyncGpu) e->drainGpuThread();
     e->rewinds++;
     if (e->rewinds > e->maxRewinds) { set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "seek2mp4 rewind limit exceeded"); return res; }
     e->epoch = (e->epoch + 1) & 0xf;
     if (e->sub == 1 && e->cells > 1) {
-      // Temporal Frame Atlas: paint nextExpected was never applied, so keep prev state (NVOF) and re-request exact paint.
+      // Temporal Frame Atlas: paint nextExpected was never applied; preserve prev state.
     } else {
       e->nextExpected = e->framesEncoded * e->steps + 1;
-      e->subInFrame = 0; e->accumMask = 0;
-      e->nvofHasPrev = false; e->nvofPrevSlot = 0;
+      e->subInFrame = 0; e->acceptedSubInFrame = 0; e->accumMask = 0;
+      e->nvofHasPrev = false; e->acceptedNvofHasPrev = false; e->nvofPrevSlot = 0;
+      e->framesAccepted = e->framesEncoded;
     }
     if (e->ofDonePending && e->ofDoneQuery) {
       BOOL done = FALSE;
-      gGpu.ctx->Flush();
-      while (gGpu.ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+      e->ctx->Flush();
+      while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
       e->ofDonePending = false;
     }
     set_prop_str(env, res, "status", "rewind"); set_prop_int(env, res, "rewindId", e->nextExpected); set_prop_int(env, res, "epoch", e->epoch); return res;
   }
 
   if (!srcTex) {
-    HRESULT hr = gGpu.dev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
-    if (FAILED(hr) || !srcTex) hr = gGpu.dev->OpenSharedResource(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    HRESULT hr = e->dev1->OpenSharedResource1(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    if (FAILED(hr) || !srcTex) hr = e->dev->OpenSharedResource(ntHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
     if (FAILED(hr) || !srcTex) { e->rejectedStale++; set_prop_str(env, res, "status", "stale"); return res; }
+  }
+
+  if (e->asyncGpu) {
+    {
+      std::unique_lock<std::mutex> lk(e->gpuMtx);
+      e->gpuSlotCv.wait(lk, [&]() { return e->gpuInFlight < MAX_GPU_QUEUE || e->gpuFatal.load(std::memory_order_acquire); });
+      if (e->gpuFatal.load(std::memory_order_acquire)) {
+        std::string err = e->gpuErr;
+        lk.unlock();
+        srcTex->Release();
+        set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", err.c_str()); return res;
+      }
+      e->gpuTasks.push_back({ 0, srcTex, isBgra });
+      e->gpuInFlight++;
+    }
+    e->gpuCv.notify_one();
+
+    bool emittedFrame = false;
+    if (e->nvofActive) {
+      int avail = e->cells;
+      if (!e->acceptedNvofHasPrev) { e->acceptedNvofHasPrev = true; avail = std::max(0, e->cells - 1); }
+      int emit = std::min(avail, e->totalFrames - e->framesAccepted);
+      e->framesAccepted += emit;
+      emittedFrame = emit > 0;
+    } else if (e->sub == 1) {
+      int emit = std::min(e->cells, e->totalFrames - e->framesAccepted);
+      e->framesAccepted += emit;
+      emittedFrame = emit > 0;
+    } else {
+      e->acceptedSubInFrame++;
+      if (e->acceptedSubInFrame == e->steps) {
+        e->acceptedSubInFrame = 0;
+        e->framesAccepted++;
+        emittedFrame = true;
+      }
+    }
+    e->nextExpected++;
+    set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id);
+    set_prop_int(env, res, "epoch", e->epoch); set_prop_bool(env, res, "emitted", emittedFrame);
+    set_prop_bool(env, res, "done", e->framesAccepted >= e->totalFrames);
+    set_prop_int(env, res, "frames", e->framesAccepted);
+    set_prop_int(env, res, "pendingYuv", 0); set_prop_bool(env, res, "holdTex", true);
+    return res;
+  }
+
+  if (e->nvencActive) {
+    int before = e->framesEncoded;
+    std::string err;
+    bool ok = e->processNvencTextureOnDevice(srcTex, isBgra, err);
+    srcTex->Release();
+    if (!ok) { set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", err.c_str()); return res; }
+    e->nextExpected++;
+    set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id);
+    set_prop_int(env, res, "epoch", e->epoch); set_prop_bool(env, res, "emitted", e->framesEncoded > before);
+    set_prop_bool(env, res, "done", e->framesEncoded >= e->totalFrames);
+    set_prop_int(env, res, "frames", e->framesEncoded);
+    set_prop_int(env, res, "pendingYuv", 0); set_prop_bool(env, res, "holdTex", true);
+    return res;
   }
 
   bool emittedFrame = false;
@@ -1819,151 +2373,64 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   auto recordTexQuery = [&]() {
     int tq = e->texQueryNext;
     e->texQueryNext = (e->texQueryNext + 1) % TEX_QUERY_SLOTS;
-    gGpu.ctx->End(e->texQueries[tq]);
+    e->ctx->End(e->texQueries[tq]);
     e->pendingTexQueries.push_back(tq);
   };
 
   if (e->nvofActive) {
-    if (!isBgra) {
-      srcTex->Release();
-      set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "NVOF requires BGRA8 shared texture"); return res;
-    }
+    if (!isBgra) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "NVOF requires BGRA8 shared texture"); return res; }
     const int needEmit = std::min(e->cells - (e->nvofHasPrev ? 0 : 1), e->totalFrames - e->framesEncoded);
-    if (!e->nvencActive && needEmit > 0 && count_free_staging_slots(e) < needEmit) {
-      srcTex->Release(); set_prop_str(env, res, "status", "need_drain"); return res;
-    }
+    if (needEmit > 0 && count_free_staging_slots(e) < needEmit) { srcTex->Release(); set_prop_str(env, res, "status", "need_drain"); return res; }
     const UINT fgx = (UINT)((e->flowW + 15) / 16), fgy = (UINT)((e->flowH + 15) / 16);
     for (int k = 0; k < e->cells && e->framesEncoded < e->totalFrames; k++) {
       UINT ox = (UINT)((k % e->cols) * e->W), oy = (UINT)((k / e->cols) * (e->H + 1));
       D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)e->W, oy + (UINT)e->H, 1 };
       if (!e->nvofHasPrev) {
-        gGpu.ctx->CopySubresourceRegion(e->ofFrameTex[0], 0, 0, 0, 0, srcTex, 0, &copyBox);
-        gGpu.ctx->End(e->ofDoneQuery);
-        gGpu.ctx->Flush();
-        {
-          BOOL done = FALSE;
-          while (gGpu.ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-        }
-        e->nvofHasPrev = true; e->nvofPrevSlot = 0;
-        continue;
+        e->ctx->CopySubresourceRegion(e->ofFrameTex[0], 0, 0, 0, 0, srcTex, 0, &copyBox);
+        e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
+        { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+        e->nvofHasPrev = true; e->nvofPrevSlot = 0; continue;
       }
-
       if (e->ofDonePending && e->ofDoneQuery) {
-        BOOL done = FALSE;
-        while (gGpu.ctx->GetData(e->ofDoneQuery, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) SwitchToThread();
+        BOOL done = FALSE; e->ctx->Flush(); while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
         e->ofDonePending = false;
       }
       int prevSlot = e->nvofPrevSlot; int curSlot = 1 - prevSlot;
       double tOf = now_ms();
-      gGpu.ctx->CopySubresourceRegion(e->ofFrameTex[curSlot], 0, 0, 0, 0, srcTex, 0, &copyBox);
-      gGpu.ctx->End(e->ofDoneQuery);
-      gGpu.ctx->Flush();
-      {
-        BOOL done = FALSE;
-        while (gGpu.ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-      }
-
-      NV_OF_EXECUTE_INPUT_PARAMS exIn = {};
-      exIn.inputFrame = e->ofFrameBuf[prevSlot];
-      exIn.referenceFrame = e->ofFrameBuf[curSlot];
-      exIn.disableTemporalHints = 1;
-      NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
-      exOut.outputBuffer = e->ofFlowBuf;
-      NV_OF_STATUS ofSt;
-      { std::lock_guard<std::mutex> dlk(gGpu.nvDevMtx); ofSt = gGpu.nvofFn.nvOFExecute(e->nvOf, &exIn, &exOut); }
-      if (ofSt != NV_OF_SUCCESS) {
-        srcTex->Release();
-        char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
-        if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(e->nvOf, ebuf, &elen);
-        std::string em = "nvOFExecute failed (status=" + std::to_string(ofSt) + (ebuf[0] ? std::string(": ") + ebuf : "") + ")";
-        set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", em.c_str()); return res;
-      }
-      {
-        D3D11_BOX b1 = { 0, 0, 0, 1, 1, 1 };
-        gGpu.ctx->CopySubresourceRegion(e->ofFlowSyncStg, 0, 0, 0, 0, e->ofFlowTex, 0, &b1);
-        D3D11_MAPPED_SUBRESOURCE sm;
-        if (SUCCEEDED(gGpu.ctx->Map(e->ofFlowSyncStg, 0, D3D11_MAP_READ, 0, &sm))) {
-          gGpu.ctx->Unmap(e->ofFlowSyncStg, 0);
-        }
-      }
-
+      e->ctx->CopySubresourceRegion(e->ofFrameTex[curSlot], 0, 0, 0, 0, srcTex, 0, &copyBox);
+      e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
+      { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+      NV_OF_EXECUTE_INPUT_PARAMS exIn = {}; exIn.inputFrame = e->ofFrameBuf[prevSlot]; exIn.referenceFrame = e->ofFrameBuf[curSlot]; exIn.disableTemporalHints = 1;
+      NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf;
+      NV_OF_STATUS ofSt; { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); ofSt = gGpu.nvofFn.nvOFExecute(e->nvOf, &exIn, &exOut); }
+      if (ofSt != NV_OF_SUCCESS) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "nvOFExecute failed"); return res; }
+      { D3D11_BOX b1 = { (UINT)(e->flowW - 1), (UINT)(e->flowH - 1), 0, (UINT)e->flowW, (UINT)e->flowH, 1 }; e->ctx->CopySubresourceRegion(e->ofFlowSyncStg, 0, 0, 0, 0, e->ofFlowTex, 0, &b1); D3D11_MAPPED_SUBRESOURCE sm; if (SUCCEEDED(e->ctx->Map(e->ofFlowSyncStg, 0, D3D11_MAP_READ, 0, &sm))) e->ctx->Unmap(e->ofFlowSyncStg, 0); }
       ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv };
-      gGpu.ctx->CSSetShader(gGpu.csNvofPrepFlow, nullptr, 0);
-      gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
-      gGpu.ctx->CSSetSamplers(0, 1, &gGpu.linSamp);
-      gGpu.ctx->CSSetShaderResources(0, 3, prepSrvs);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->ofCleanFlowUav, nullptr);
-      gGpu.ctx->Dispatch(fgx, fgy, 1);
-      gGpu.ctx->CSSetShaderResources(0, 3, nullSrvs);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-
-      gGpu.ctx->CSSetShader(gGpu.csNvofDilateH, nullptr, 0);
-      gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
-      gGpu.ctx->CSSetShaderResources(0, 1, &e->ofCleanFlowSrv);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->ofDilateTempUav, nullptr);
-      gGpu.ctx->Dispatch(fgx, fgy, 1);
-      gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-
-      gGpu.ctx->CSSetShader(gGpu.csNvofDilateV, nullptr, 0);
-      gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
-      gGpu.ctx->CSSetShaderResources(0, 1, &e->ofDilateTempSrv);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->ofDilateFlowUav, nullptr);
-      gGpu.ctx->Dispatch(fgx, fgy, 1);
-      gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-      gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      e->ctx->CSSetShader(e->csNvofPrepFlow, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof); e->ctx->CSSetSamplers(0, 1, &e->linSamp);
+      e->ctx->CSSetShaderResources(0, 3, prepSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->ofCleanFlowUav, nullptr); e->ctx->Dispatch(fgx, fgy, 1);
+      e->ctx->CSSetShaderResources(0, 3, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      e->ctx->CSSetShader(e->csNvofDilateH, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
+      e->ctx->CSSetShaderResources(0, 1, &e->ofCleanFlowSrv); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->ofDilateTempUav, nullptr); e->ctx->Dispatch(fgx, fgy, 1);
+      e->ctx->CSSetShaderResources(0, 1, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      e->ctx->CSSetShader(e->csNvofDilateV, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
+      e->ctx->CSSetShaderResources(0, 1, &e->ofDilateTempSrv); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->ofDilateFlowUav, nullptr); e->ctx->Dispatch(fgx, fgy, 1);
+      e->ctx->CSSetShaderResources(0, 1, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
       e->accumMs += now_ms() - tOf;
-
       ID3D11ShaderResourceView* blurSrvs[4] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofCleanFlowSrv, e->ofDilateFlowSrv };
-      if (e->nvencActive) {
-        std::string nvErr;
-        int nvSlot = e->acquireNvencSlot(nvErr);
-        if (nvSlot < 0) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", nvErr.c_str()); return res; }
-        double tPack = now_ms();
-        ID3D11UnorderedAccessView* uavs[2] = { e->nvUavY[nvSlot], e->nvUavUV[nvSlot] };
-        gGpu.ctx->CSSetShader(gGpu.csNvofBlurNv12, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
-        gGpu.ctx->CSSetSamplers(0, 1, &gGpu.linSamp);
-        gGpu.ctx->CSSetShaderResources(0, 4, blurSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->W / 2 + 15) / 16), (UINT)((e->H / 2 + 15) / 16), 1);
-        gGpu.ctx->CSSetShaderResources(0, 4, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-        gGpu.ctx->CSSetSamplers(0, 1, &nullSamp);
-        gGpu.ctx->End(e->ofDoneQuery);
-        e->ofDonePending = true;
-        gGpu.ctx->End(e->nvReadyQuery[nvSlot]);
-        gGpu.ctx->Flush();
-        e->enqueueNvencSlot(nvSlot, e->nvFrameIdx++, tPack);
-      } else {
-        int slotIdx = acquire_staging_slot(e);
-        double tPack = now_ms();
-        gGpu.ctx->CSSetShader(gGpu.csNvofBlurYuv, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbNvof);
-        gGpu.ctx->CSSetSamplers(0, 1, &gGpu.linSamp);
-        gGpu.ctx->CSSetShaderResources(0, 4, blurSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
-        gGpu.ctx->CSSetShaderResources(0, 4, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-        gGpu.ctx->CSSetSamplers(0, 1, &nullSamp);
-        gGpu.ctx->End(e->ofDoneQuery);
-        e->ofDonePending = true;
-        gGpu.ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf);
-        gGpu.ctx->End(e->staging[slotIdx].query); gGpu.ctx->Flush();
-        e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = tPack;
-        e->pendingStaging.push_back(slotIdx);
-      }
+      int slotIdx = acquire_staging_slot(e); double tPack = now_ms();
+      e->ctx->CSSetShader(e->csNvofBlurYuv, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof); e->ctx->CSSetSamplers(0, 1, &e->linSamp);
+      e->ctx->CSSetShaderResources(0, 4, blurSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
+      e->ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
+      e->ctx->CSSetShaderResources(0, 4, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr); e->ctx->CSSetSamplers(0, 1, &nullSamp);
+      e->ctx->End(e->ofDoneQuery); e->ofDonePending = true;
+      e->ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf); e->ctx->End(e->staging[slotIdx].query); e->ctx->Flush();
+      e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = tPack; e->pendingStaging.push_back(slotIdx);
       e->nvofPrevSlot = curSlot; e->framesEncoded++; emittedFrame = true;
     }
-    recordTexQuery(); gGpu.ctx->Flush();
-    srcTex->Release();
-    e->nextExpected++;
-    set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id);
-    set_prop_int(env, res, "epoch", e->epoch); set_prop_bool(env, res, "emitted", emittedFrame);
-    set_prop_bool(env, res, "done", e->framesEncoded >= e->totalFrames);
-    set_prop_int(env, res, "frames", e->framesEncoded);
-    set_prop_int(env, res, "pendingYuv", (int)e->pendingStaging.size()); set_prop_bool(env, res, "holdTex", true);
+    recordTexQuery(); e->ctx->Flush(); srcTex->Release(); e->nextExpected++;
+    set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id); set_prop_int(env, res, "epoch", e->epoch);
+    set_prop_bool(env, res, "emitted", emittedFrame); set_prop_bool(env, res, "done", e->framesEncoded >= e->totalFrames);
+    set_prop_int(env, res, "frames", e->framesEncoded); set_prop_int(env, res, "pendingYuv", (int)e->pendingStaging.size()); set_prop_bool(env, res, "holdTex", true);
     return res;
   }
 
@@ -1971,167 +2438,152 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
   srvd.Format = isBgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
   srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; srvd.Texture2D.MipLevels = 1;
-  if (FAILED(gGpu.dev->CreateShaderResourceView(srcTex, &srvd, &srcSrv))) {
-    srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "CreateShaderResourceView failed"); return res;
-  }
+  if (FAILED(e->dev->CreateShaderResourceView(srcTex, &srvd, &srcSrv))) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "CreateShaderResourceView failed"); return res; }
 
   if (e->sub == 1) {
     const int emitCnt = std::min(e->cells, e->totalFrames - e->framesEncoded);
-    if (!e->nvencActive && count_free_staging_slots(e) < emitCnt) {
-      srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "need_drain"); return res;
-    }
+    if (count_free_staging_slots(e) < emitCnt) { srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "need_drain"); return res; }
     for (int k = 0; k < emitCnt; k++) {
       if (e->cells > 1) {
         D3D11_MAPPED_SUBRESOURCE pm;
-        if (SUCCEEDED(gGpu.ctx->Map(e->cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &pm))) {
+        if (SUCCEEDED(e->ctx->Map(e->cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &pm))) {
           PackParams pp = { e->W, e->H, e->sub, e->ditherSeed, e->yuvBytes, e->totalWords, (k % e->cols) * e->W, (k / e->cols) * (e->H + 1) };
-          memcpy(pm.pData, &pp, sizeof(pp));
-          gGpu.ctx->Unmap(e->cbPack, 0);
+          memcpy(pm.pData, &pp, sizeof(pp)); e->ctx->Unmap(e->cbPack, 0);
         }
       }
-      if (e->nvencActive) {
-        std::string nvErr;
-        int slot = e->acquireNvencSlot(nvErr);
-        if (slot < 0) { srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", nvErr.c_str()); return res; }
-        double t0 = now_ms();
-        ID3D11UnorderedAccessView* uavs[2] = { e->nvUavY[slot], e->nvUavUV[slot] };
-        gGpu.ctx->CSSetShader(gGpu.csPackNv12Direct, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
-        gGpu.ctx->CSSetShaderResources(0, 1, &srcSrv);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->W / 2 + 15) / 16), (UINT)((e->H / 2 + 15) / 16), 1);
-        gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-        gGpu.ctx->End(e->nvReadyQuery[slot]);
-        gGpu.ctx->Flush();
-        e->enqueueNvencSlot(slot, e->nvFrameIdx++, t0);
-      } else {
-        int slotIdx = acquire_staging_slot(e);
-        double t0 = now_ms();
-        gGpu.ctx->CSSetShader(gGpu.csPackYuvDirect, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
-        gGpu.ctx->CSSetShaderResources(0, 1, &srcSrv);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
-        gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-        gGpu.ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf);
-        gGpu.ctx->End(e->staging[slotIdx].query); gGpu.ctx->Flush();
-        e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = t0;
-        e->pendingStaging.push_back(slotIdx);
-      }
+      int slotIdx = acquire_staging_slot(e); double t0 = now_ms();
+      e->ctx->CSSetShader(e->csPackYuvDirect, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
+      e->ctx->CSSetShaderResources(0, 1, &srcSrv); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
+      e->ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
+      e->ctx->CSSetShaderResources(0, 1, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      e->ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf); e->ctx->End(e->staging[slotIdx].query); e->ctx->Flush();
+      e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = t0; e->pendingStaging.push_back(slotIdx);
       e->framesEncoded++; emittedFrame = true;
     }
-    recordTexQuery(); gGpu.ctx->Flush();
-    e->nextExpected++;
+    recordTexQuery(); e->ctx->Flush(); e->nextExpected++;
   } else {
     int slotIdx = -1;
-    if (!e->nvencActive && e->subInFrame == e->steps - 1) {
+    if (e->subInFrame == e->steps - 1) {
       slotIdx = acquire_staging_slot(e);
       if (slotIdx < 0) { srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "need_drain"); return res; }
     }
     double tAcc = now_ms();
     D3D11_MAPPED_SUBRESOURCE mapped;
-    if (SUCCEEDED(gGpu.ctx->Map(e->cbAccum, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (SUCCEEDED(e->ctx->Map(e->cbAccum, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       uint32_t first = (e->subInFrame == 0) ? 1u : 0u;
       uint32_t grid = (e->cells > 1) ? ((uint32_t)e->cols | ((uint32_t)e->cells << 8)) : 0u;
       AccumParams ap = { (uint32_t)e->W, (uint32_t)e->H, first, grid };
-      memcpy(mapped.pData, &ap, sizeof(ap));
-      gGpu.ctx->Unmap(e->cbAccum, 0);
+      memcpy(mapped.pData, &ap, sizeof(ap)); e->ctx->Unmap(e->cbAccum, 0);
     }
     e->accumMask |= (1u << e->subInFrame);
-    gGpu.ctx->CSSetShader(gGpu.csAccum, nullptr, 0);
-    gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbAccum);
-    gGpu.ctx->CSSetShaderResources(0, 1, &srcSrv);
-    gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->sumUav, nullptr);
-    gGpu.ctx->Dispatch((UINT)((e->W + 15) / 16), (UINT)((e->H + 15) / 16), 1);
-    gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-    gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-    recordTexQuery();
-    e->accumMs += now_ms() - tAcc;
-    e->nextExpected++; e->subInFrame++;
-
+    e->ctx->CSSetShader(e->csAccum, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbAccum);
+    e->ctx->CSSetShaderResources(0, 1, &srcSrv); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->sumUav, nullptr);
+    e->ctx->Dispatch((UINT)((e->W + 15) / 16), (UINT)((e->H + 15) / 16), 1);
+    e->ctx->CSSetShaderResources(0, 1, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+    recordTexQuery(); e->subInFrame++; e->nextExpected++; e->accumMs += now_ms() - tAcc;
     if (e->subInFrame == e->steps) {
-      uint32_t fullMask = (1u << e->steps) - 1u;
-      if (e->accumMask != fullMask) {
-        srcSrv->Release(); srcTex->Release();
-        set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "incomplete subframe bitmask"); return res;
-      }
-      if (e->nvencActive) {
-        std::string nvErr;
-        int nvSlot = e->acquireNvencSlot(nvErr);
-        if (nvSlot < 0) { srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", nvErr.c_str()); return res; }
-        double tPack = now_ms();
-        ID3D11UnorderedAccessView* uavs[2] = { e->nvUavY[nvSlot], e->nvUavUV[nvSlot] };
-        gGpu.ctx->CSSetShader(gGpu.csPackNv12Sum, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
-        gGpu.ctx->CSSetShaderResources(0, 1, &e->sumSrv);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->W / 2 + 15) / 16), (UINT)((e->H / 2 + 15) / 16), 1);
-        gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-        gGpu.ctx->End(e->nvReadyQuery[nvSlot]);
-        gGpu.ctx->Flush();
-        e->enqueueNvencSlot(nvSlot, e->nvFrameIdx++, tPack);
-      } else {
-        double tPack = now_ms();
-        gGpu.ctx->CSSetShader(gGpu.csPackYuvSum, nullptr, 0);
-        gGpu.ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
-        gGpu.ctx->CSSetShaderResources(0, 1, &e->sumSrv);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
-        gGpu.ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
-        gGpu.ctx->CSSetShaderResources(0, 1, nullSrvs);
-        gGpu.ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-        gGpu.ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf);
-        gGpu.ctx->End(e->staging[slotIdx].query); gGpu.ctx->Flush();
-        e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = tPack;
-        e->pendingStaging.push_back(slotIdx);
-      }
+      uint32_t want = (e->steps == 32) ? 0xffffffffu : ((1u << e->steps) - 1u);
+      if (e->accumMask != want) { srcSrv->Release(); srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "subframe accumulation mask mismatch"); return res; }
+      double tPack = now_ms();
+      e->ctx->CSSetShader(e->csPackYuvSum, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbPack);
+      e->ctx->CSSetShaderResources(0, 1, &e->sumSrv); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->yuvGpuUav, nullptr);
+      e->ctx->Dispatch((UINT)((e->totalWords + 255) / 256), 1, 1);
+      e->ctx->CSSetShaderResources(0, 1, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      e->ctx->CopyResource(e->staging[slotIdx].buf, e->yuvGpuBuf); e->ctx->End(e->staging[slotIdx].query); e->ctx->Flush();
+      e->staging[slotIdx].busy = true; e->staging[slotIdx].queuedAt = tPack; e->pendingStaging.push_back(slotIdx);
       e->subInFrame = 0; e->accumMask = 0; e->framesEncoded++; emittedFrame = true;
     } else {
-      gGpu.ctx->Flush();
+      e->ctx->Flush();
     }
   }
 
   srcSrv->Release(); srcTex->Release();
-  set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id);
-  set_prop_int(env, res, "epoch", e->epoch); set_prop_bool(env, res, "emitted", emittedFrame);
-  set_prop_bool(env, res, "done", e->framesEncoded >= e->totalFrames);
-  set_prop_int(env, res, "frames", e->framesEncoded);
-  set_prop_int(env, res, "pendingYuv", (int)e->pendingStaging.size()); set_prop_bool(env, res, "holdTex", true);
+  set_prop_str(env, res, "status", "ok"); set_prop_int(env, res, "id", id); set_prop_int(env, res, "epoch", e->epoch);
+  set_prop_bool(env, res, "emitted", emittedFrame); set_prop_bool(env, res, "done", e->framesEncoded >= e->totalFrames);
+  set_prop_int(env, res, "frames", e->framesEncoded); set_prop_int(env, res, "pendingYuv", (int)e->pendingStaging.size()); set_prop_bool(env, res, "holdTex", true);
   return res;
 }
 
 static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
-  size_t argc = 1; napi_value args[1];
+  size_t argc = 2; napi_value args[2];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   napi_value out; p_create_object(env, &out);
   Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
   if (!e || !e->nvencActive) { set_prop_bool(env, out, "ok", false); return out; }
+  bool closeDirect = true;
+  if (argc >= 2) p_get_value_bool(env, args[1], &closeDirect);
+
   double t0 = now_ms();
+  if (e->asyncGpu) e->drainGpuThread();
+  if (e->gpuFatal.load(std::memory_order_acquire)) {
+    std::string gErr; { std::lock_guard<std::mutex> lk(e->gpuMtx); gErr = e->gpuErr; }
+    if (closeDirect) e->closeDirectFile();
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", gErr.c_str()); return out;
+  }
+
   std::string err;
   bool ok = e->flushNvencAsync(true, err);
   e->closeOutFile();
+  uint64_t endOffset = e->directPos;
+  if (closeDirect) e->closeDirectFile();
   size_t bytes = 0;
   { std::lock_guard<std::mutex> lk(e->nvMtx); bytes = e->nvBytesWritten; }
+
+  auto mkBuf = [&](const void* data, size_t n) -> napi_value {
+    napi_value b = nullptr; uint8_t dummy = 0;
+    p_create_buffer_copy(env, n, n > 0 ? data : &dummy, nullptr, &b);
+    return b;
+  };
+
+  if (ok && e->nvOutMode == 2 && !e->nvShmName.empty()) {
+    const size_t sz = e->nvMemBuf.size();
+    const uint64_t mapSz = sz > 0 ? (uint64_t)sz : 16ull;
+    std::wstring wName = utf8_to_wide(e->nvShmName);
+    HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                     (DWORD)(mapSz >> 32), (DWORD)(mapSz & 0xFFFFFFFFull), wName.c_str());
+    if (!hMap) {
+      ok = false; err = "CreateFileMappingW failed for shared memory segment";
+    } else {
+      if (sz > 0) {
+        void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sz);
+        if (!view) {
+          CloseHandle(hMap); ok = false; err = "MapViewOfFile failed for shared memory segment";
+        } else {
+          memcpy(view, e->nvMemBuf.data(), sz);
+          UnmapViewOfFile(view);
+        }
+      }
+      if (ok) {
+        std::lock_guard<std::mutex> slk(gShmMtx);
+        auto it = gShmMap.find(e->nvShmName);
+        if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
+        else gShmMap.emplace(e->nvShmName, hMap);
+      }
+    }
+    e->nvMemBuf.clear(); e->nvMemBuf.shrink_to_fit();
+  }
+
   set_prop_bool(env, out, "ok", ok);
   if (!ok) set_prop_str(env, out, "error", err.c_str());
   set_prop_double(env, out, "bytes", (double)bytes);
   set_prop_double(env, out, "flushMs", now_ms() - t0);
+  set_prop_int(env, out, "outMode", e->nvOutMode);
   set_prop_bool(env, out, "inMemory", e->nvInMemory);
-  if (ok && e->nvInMemory && p_create_buffer_copy) {
-    auto mkBuf = [&](const void* data, size_t n) -> napi_value {
-      napi_value b = nullptr;
-      uint8_t dummy = 0;
-      p_create_buffer_copy(env, n, n > 0 ? data : &dummy, nullptr, &b);
-      return b;
-    };
+  if (ok && (e->nvOutMode == 1 || e->nvOutMode == 2 || e->nvInMemory) && p_create_buffer_copy) {
     p_set_named_property(env, out, "sps", mkBuf(e->nvSps.data(), e->nvSps.size()));
     p_set_named_property(env, out, "pps", mkBuf(e->nvPps.data(), e->nvPps.size()));
-    p_set_named_property(env, out, "mdat", mkBuf(e->nvMemBuf.data(), e->nvMemBuf.size()));
     p_set_named_property(env, out, "sampleSizes", mkBuf(e->nvSampleSizes.data(), e->nvSampleSizes.size() * sizeof(uint32_t)));
     p_set_named_property(env, out, "syncSamples", mkBuf(e->nvSyncSamples.data(), e->nvSyncSamples.size() * sizeof(uint32_t)));
-    e->nvMemBuf.clear(); e->nvMemBuf.shrink_to_fit();
+    if (e->nvOutMode == 1) {
+      set_prop_double(env, out, "directEndOffset", (double)endOffset);
+      set_prop_double(env, out, "mdatBytes", (double)bytes);
+    } else if (e->nvOutMode == 2) {
+      set_prop_str(env, out, "shmName", e->nvShmName.c_str());
+      set_prop_double(env, out, "mdatBytes", (double)bytes);
+    } else {
+      p_set_named_property(env, out, "mdat", mkBuf(e->nvMemBuf.data(), e->nvMemBuf.size()));
+      e->nvMemBuf.clear(); e->nvMemBuf.shrink_to_fit();
+    }
     e->nvSampleSizes.clear(); e->nvSyncSamples.clear();
   }
   return out;
@@ -2152,13 +2604,13 @@ static napi_value js_readYuvFrame(napi_env env, napi_callback_info info) {
   int slotIdx = e->pendingStaging.front();
   StagingSlot& slot = e->staging[slotIdx];
   BOOL signaled = FALSE;
-  HRESULT hr = gGpu.ctx->GetData(slot.query, &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-  if (hr != S_OK || !signaled) { if (!blocking) return falseVal; gGpu.ctx->Flush(); }
+  HRESULT hr = e->ctx->GetData(slot.query, &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  if (hr != S_OK || !signaled) { if (!blocking) return falseVal; e->ctx->Flush(); }
   D3D11_MAPPED_SUBRESOURCE mapped;
-  hr = gGpu.ctx->Map(slot.buf, 0, D3D11_MAP_READ, 0, &mapped);
+  hr = e->ctx->Map(slot.buf, 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr)) { p_throw_error(env, nullptr, "D3D11 Map(staging) failed"); return nullptr; }
   memcpy(dstPtr, mapped.pData, (size_t)e->yuvBytes);
-  gGpu.ctx->Unmap(slot.buf, 0);
+  e->ctx->Unmap(slot.buf, 0);
   e->readMs += now_ms() - slot.queuedAt;
   slot.busy = false;
   e->pendingStaging.pop_front();
@@ -2172,18 +2624,13 @@ static napi_value js_pollTexReleases(napi_env env, napi_callback_info info) {
   if (!e) { napi_value z; p_create_int32(env, 0, &z); return z; }
   bool blocking = false;
   if (argc >= 2) p_get_value_bool(env, args[1], &blocking);
-  int released = 0;
-  while (!e->pendingTexQueries.empty()) {
-    int qIdx = e->pendingTexQueries.front();
-    BOOL signaled = FALSE;
-    HRESULT hr = gGpu.ctx->GetData(e->texQueries[qIdx], &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_OK && signaled) { e->pendingTexQueries.pop_front(); released++; }
-    else if (blocking) {
-      gGpu.ctx->Flush();
-      while (true) { hr = gGpu.ctx->GetData(e->texQueries[qIdx], &signaled, sizeof(signaled), 0); if (hr != S_FALSE) break; SwitchToThread(); }
-      e->pendingTexQueries.pop_front(); released++;
-    } else break;
+  if (e->asyncGpu) {
+    if (blocking) e->drainGpuThread();
+    int released = e->readyTexReleases.exchange(0, std::memory_order_acq_rel);
+    napi_value out; p_create_int32(env, released, &out); return out;
   }
+  e->pollTexQueriesInternal(blocking);
+  int released = e->readyTexReleases.exchange(0, std::memory_order_acq_rel);
   napi_value out; p_create_int32(env, released, &out); return out;
 }
 
@@ -2193,6 +2640,7 @@ static napi_value js_getStats(napi_env env, napi_callback_info info) {
   Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
   napi_value out; p_create_object(env, &out);
   if (!e) return out;
+  if (e->asyncGpu) e->drainGpuThread();
   double readMsVal = 0.0;
   { std::lock_guard<std::mutex> lk(e->nvMtx); readMsVal = e->readMs; }
   set_prop_int(env, out, "frames", e->framesEncoded);
@@ -2218,6 +2666,130 @@ static napi_value js_destroy(napi_env env, napi_callback_info info) {
   napi_value ok; p_get_boolean(env, true, &ok); return ok;
 }
 
+static napi_value js_releaseShm(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  uint32_t len = 0;
+  if (argc == 0 || !p_get_array_length || p_get_array_length(env, args[0], &len) != 0) {
+    std::lock_guard<std::mutex> slk(gShmMtx);
+    for (auto& kv : gShmMap) CloseHandle(kv.second);
+    gShmMap.clear();
+  } else {
+    std::lock_guard<std::mutex> slk(gShmMtx);
+    for (uint32_t i = 0; i < len; i++) {
+      napi_value item = nullptr;
+      if (p_get_element(env, args[0], i, &item) == 0) {
+        std::string name = get_utf8_arg(env, item);
+        auto it = gShmMap.find(name);
+        if (it != gShmMap.end()) { CloseHandle(it->second); gShmMap.erase(it); }
+      }
+    }
+  }
+  napi_value ok; p_get_boolean(env, true, &ok); return ok;
+}
+
+static napi_value js_appendShmToFile(napi_env env, napi_callback_info info) {
+  size_t argc = 3; napi_value args[3];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 3 || !p_get_array_length || !p_get_element || !p_get_named_property) {
+    p_throw_error(env, nullptr, "appendShmToFile requires (filePath, offset, entries)"); return nullptr;
+  }
+  std::string dstPath = get_utf8_arg(env, args[0]);
+  double offD = 0.0; p_get_value_double(env, args[1], &offD);
+  uint32_t count = 0;
+  if (p_get_array_length(env, args[2], &count) != 0) { p_throw_error(env, nullptr, "entries must be an array"); return nullptr; }
+
+  std::wstring wp = utf8_to_wide(dstPath);
+  HANDLE hFile = CreateFileW(wp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (hFile == INVALID_HANDLE_VALUE) { p_throw_error(env, nullptr, "appendShmToFile: CreateFileW failed"); return nullptr; }
+  LARGE_INTEGER li; li.QuadPart = (int64_t)offD;
+  if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) { CloseHandle(hFile); p_throw_error(env, nullptr, "appendShmToFile: seek failed"); return nullptr; }
+
+  uint64_t totalWritten = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value entry = nullptr, vName = nullptr, vBytes = nullptr;
+    if (p_get_element(env, args[2], i, &entry) != 0) { CloseHandle(hFile); p_throw_error(env, nullptr, "invalid entry"); return nullptr; }
+    p_get_named_property(env, entry, "name", &vName);
+    p_get_named_property(env, entry, "bytes", &vBytes);
+    std::string shmName = get_utf8_arg(env, vName);
+    double bytesD = 0.0; p_get_value_double(env, vBytes, &bytesD);
+    size_t sz = (size_t)std::max(0.0, bytesD);
+    if (sz == 0) continue;
+    std::wstring wShm = utf8_to_wide(shmName);
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, wShm.c_str());
+    if (!hMap) { CloseHandle(hFile); p_throw_error(env, nullptr, ("OpenFileMappingW failed: " + shmName).c_str()); return nullptr; }
+    const uint8_t* view = (const uint8_t*)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sz);
+    if (!view) { CloseHandle(hMap); CloseHandle(hFile); p_throw_error(env, nullptr, "MapViewOfFile failed"); return nullptr; }
+    bool ok = write_all_win32(hFile, view, sz);
+    UnmapViewOfFile(view);
+    CloseHandle(hMap);
+    if (!ok) { CloseHandle(hFile); p_throw_error(env, nullptr, "appendShmToFile: WriteFile failed"); return nullptr; }
+    totalWritten += (uint64_t)sz;
+  }
+  CloseHandle(hFile);
+  napi_value out; p_create_double(env, (double)totalWritten, &out); return out;
+}
+
+static napi_value js_appendFilesToFile(napi_env env, napi_callback_info info) {
+  size_t argc = 3; napi_value args[3];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 3 || !p_get_array_length || !p_get_element) {
+    p_throw_error(env, nullptr, "appendFilesToFile requires (dstPath, offset, srcPaths)"); return nullptr;
+  }
+  std::string dstPath = get_utf8_arg(env, args[0]);
+  double offD = 0.0; p_get_value_double(env, args[1], &offD);
+  uint32_t count = 0;
+  if (p_get_array_length(env, args[2], &count) != 0) { p_throw_error(env, nullptr, "srcPaths must be an array"); return nullptr; }
+
+  std::wstring wp = utf8_to_wide(dstPath);
+  HANDLE hDst = CreateFileW(wp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (hDst == INVALID_HANDLE_VALUE) { p_throw_error(env, nullptr, "appendFilesToFile: open dst failed"); return nullptr; }
+  LARGE_INTEGER li; li.QuadPart = (int64_t)offD;
+  if (!SetFilePointerEx(hDst, li, nullptr, FILE_BEGIN)) { CloseHandle(hDst); p_throw_error(env, nullptr, "appendFilesToFile: seek failed"); return nullptr; }
+
+  std::vector<uint8_t> buf(4u * 1024u * 1024u);
+  uint64_t totalWritten = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value item = nullptr;
+    p_get_element(env, args[2], i, &item);
+    std::wstring sp = utf8_to_wide(get_utf8_arg(env, item));
+    HANDLE hSrc = CreateFileW(sp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hSrc == INVALID_HANDLE_VALUE) { CloseHandle(hDst); p_throw_error(env, nullptr, "appendFilesToFile: open src failed"); return nullptr; }
+    while (true) {
+      DWORD br = 0;
+      if (!ReadFile(hSrc, buf.data(), (DWORD)buf.size(), &br, nullptr)) { CloseHandle(hSrc); CloseHandle(hDst); p_throw_error(env, nullptr, "appendFilesToFile: ReadFile failed"); return nullptr; }
+      if (br == 0) break;
+      if (!write_all_win32(hDst, buf.data(), br)) { CloseHandle(hSrc); CloseHandle(hDst); p_throw_error(env, nullptr, "appendFilesToFile: WriteFile failed"); return nullptr; }
+      totalWritten += (uint64_t)br;
+    }
+    CloseHandle(hSrc);
+  }
+  CloseHandle(hDst);
+  napi_value out; p_create_double(env, (double)totalWritten, &out); return out;
+}
+
+static napi_value js_readShmBuffer(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value args[2];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 2 || !p_create_buffer_copy) { p_throw_error(env, nullptr, "readShmBuffer requires (shmName, bytes)"); return nullptr; }
+  std::string shmName = get_utf8_arg(env, args[0]);
+  double bytesD = 0.0; p_get_value_double(env, args[1], &bytesD);
+  size_t sz = (size_t)std::max(0.0, bytesD);
+  napi_value buf = nullptr; uint8_t dummy = 0;
+  if (sz == 0) { p_create_buffer_copy(env, 0, &dummy, nullptr, &buf); return buf; }
+  std::wstring wShm = utf8_to_wide(shmName);
+  HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, wShm.c_str());
+  if (!hMap) { p_throw_error(env, nullptr, ("readShmBuffer: OpenFileMappingW failed: " + shmName).c_str()); return nullptr; }
+  const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sz);
+  if (!view) { CloseHandle(hMap); p_throw_error(env, nullptr, "readShmBuffer: MapViewOfFile failed"); return nullptr; }
+  p_create_buffer_copy(env, sz, view, nullptr, &buf);
+  UnmapViewOfFile(view);
+  CloseHandle(hMap);
+  return buf;
+}
+
 static void export_fn(napi_env env, napi_value exports, const char* name, napi_callback cb) {
   napi_value fn; p_create_function(env, name, NAPI_AUTO_LENGTH, cb, nullptr, &fn);
   p_set_named_property(env, exports, name, fn);
@@ -2227,6 +2799,7 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   HMODULE host = GetModuleHandleW(nullptr);
   p_create_function = (fn_napi_create_function)GetProcAddress(host, "napi_create_function");
   p_set_named_property = (fn_napi_set_named_property)GetProcAddress(host, "napi_set_named_property");
+  p_get_named_property = (fn_napi_get_named_property)GetProcAddress(host, "napi_get_named_property");
   p_get_cb_info = (fn_napi_get_cb_info)GetProcAddress(host, "napi_get_cb_info");
   p_get_value_int32 = (fn_napi_get_value_int32)GetProcAddress(host, "napi_get_value_int32");
   p_get_value_uint32 = (fn_napi_get_value_uint32)GetProcAddress(host, "napi_get_value_uint32");
@@ -2234,6 +2807,8 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   p_get_value_double = (fn_napi_get_value_double)GetProcAddress(host, "napi_get_value_double");
   p_get_value_string_utf8 = (fn_napi_get_value_string_utf8)GetProcAddress(host, "napi_get_value_string_utf8");
   p_create_array_with_length = (fn_napi_create_array_with_length)GetProcAddress(host, "napi_create_array_with_length");
+  p_get_array_length = (fn_napi_get_array_length)GetProcAddress(host, "napi_get_array_length");
+  p_get_element = (fn_napi_get_element)GetProcAddress(host, "napi_get_element");
   p_set_element = (fn_napi_set_element)GetProcAddress(host, "napi_set_element");
   p_get_buffer_info = (fn_napi_get_buffer_info)GetProcAddress(host, "napi_get_buffer_info");
   p_create_buffer_copy = (fn_napi_create_buffer_copy)GetProcAddress(host, "napi_create_buffer_copy");
@@ -2254,8 +2829,10 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   export_fn(env, exports, "pollTexReleases", js_pollTexReleases);
   export_fn(env, exports, "getStats", js_getStats);
   export_fn(env, exports, "destroy", js_destroy);
+  export_fn(env, exports, "releaseShm", js_releaseShm);
+  export_fn(env, exports, "appendShmToFile", js_appendShmToFile);
+  export_fn(env, exports, "appendFilesToFile", js_appendFilesToFile);
+  export_fn(env, exports, "readShmBuffer", js_readShmBuffer);
   return exports;
 }
-
-
 

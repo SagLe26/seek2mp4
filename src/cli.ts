@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { render, type BlurMode, type EncoderChoice, type NvencPreset, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
+import { render, renderStream, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -23,7 +23,8 @@ Commands:
   render                      Render an HTML page that defines window.seek(t) to MP4.
 
 Render options:
-  -o, --output <path>         Output MP4 file path (required)
+  -o, --output <path>         Output MP4 file path, or "-" to stream live fMP4 to stdout (required)
+  --format <fmt>              mp4 (+faststart, default) | fmp4 (fragmented live streaming MP4)
   --width <px>                Frame width, even integer (required)
   --height <px>               Frame height, even integer (required)
   --fps <n>                   Frames per second (required)
@@ -82,6 +83,7 @@ function parseArgs(argv: string[]) {
   let segmentSeconds: number | undefined;
   let seek: SeekMode | undefined;
   let encoder: EncoderChoice | undefined;
+  let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
   let qp: number | undefined;
   let crf: number | undefined;
@@ -111,6 +113,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--segment-seconds') { segmentSeconds = Number(take(i++, a)); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
+    else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
@@ -126,7 +129,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas };
+  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas };
 }
 
 function printStats(res: RenderResult): void {
@@ -170,6 +173,25 @@ async function main(): Promise<void> {
         ? `\nReady. Next: ${self} render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3`
         : `\nNot ready: fix the FAIL items above, then run "${self} setup" again.`);
       process.exit(ok ? 0 : 1);
+    }
+    if (opts.output === '-') {
+      if (opts.format === 'mp4') {
+        throw new Error('Streaming to stdout ("-o -") requires --format fmp4 (omit --format or pass --format fmp4).');
+      }
+      const { stream, done } = renderStream(opts);
+      const pipeDone = new Promise<void>((resolve, reject) => {
+        stream.once('end', resolve);
+        stream.once('error', reject);
+        process.stdout.once('error', reject);
+      });
+      stream.pipe(process.stdout, { end: false });
+      const [res] = await Promise.all([done, pipeDone]);
+      const kb = (res.outputBytes / 1024).toFixed(1);
+      process.stderr.write(
+        `Streamed ${res.frames} frames (${res.segments} fragments, ${res.workers} workers, ${res.encoder}, ${res.muxer}) -> stdout `
+        + `(${kb} KB in ${(res.wallMs / 1000).toFixed(2)}s)\n`
+      );
+      return;
     }
     const res = await render(opts);
     const kb = (res.outputBytes / 1024).toFixed(1);

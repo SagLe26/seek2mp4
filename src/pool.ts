@@ -73,10 +73,40 @@ export interface PersistentPoolOptions {
   waitReady?: boolean;
 }
 
+export interface DirectSegmentRecord {
+  segIndex: number;
+  outMode: 1 | 2;
+  sps: Buffer;
+  pps: Buffer;
+  sampleSizes: Uint32Array;
+  syncSamples: Uint32Array;
+  mdatBytes: number;
+  directPath?: string;
+  directEndOffset?: number;
+  shmName?: string;
+}
+
+export type DirectStreamConfig =
+  | {
+      mode: 'direct-file';
+      outputPath: string;
+      reserveBytes: number;
+      shmPrefix: string;
+      spillDir: string;
+      maxShmBytes: number;
+      estBytesPerFrame: number;
+    }
+  | {
+      mode: 'fmp4-shm';
+      shmPrefix: string;
+    };
+
 export interface PoolJobOptions {
   url: string;
   seekMode?: string;
   segments: SegmentJob[];
+  directStream?: DirectStreamConfig;
+  onSegmentDone?: (seg: DirectSegmentRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
   shutdownWhenIdle?: boolean;
@@ -85,22 +115,30 @@ export interface PoolJobOptions {
 export interface PoolJobResult {
   stats: SegmentStats[];
   avccSegments: Array<AvccSegment | undefined>;
+  directSegments: Array<DirectSegmentRecord | undefined>;
+  headLastSegIndex: number;
+  headEndOffset: number;
 }
 
 export interface PersistentPool {
   readonly workerCount: number;
   readonly gpuRenderer: string;
   runJob(job: PoolJobOptions): Promise<PoolJobResult>;
+  releaseShm(names?: string[]): void;
   close(): Promise<void>;
 }
 
 export interface PoolOptions extends PersistentPoolOptions {
   segments: SegmentJob[];
+  directStream?: DirectStreamConfig;
+  onSegmentDone?: (seg: DirectSegmentRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
 }
 
 export interface PoolResult extends PoolJobResult {
+  releaseShm(names?: string[]): void;
+  finishShutdown(): Promise<void>;
   shutdown: Promise<void>;
 }
 
@@ -176,11 +214,19 @@ interface ActiveJobState {
   segments: SegmentJob[];
   totalFrames: number;
   workerQueues: SegmentJob[][];
+  directStream?: DirectStreamConfig;
+  headSegSet: Set<number>;
+  headLastSegIndex: number;
+  headEndOffset: number;
+  tailShmEstBytes: number;
+  segDirectTarget: Map<number, string>;
   segFrameProgress: number[];
   results: SegmentStats[];
   avccSegments: Array<AvccSegment | undefined>;
+  directSegments: Array<DirectSegmentRecord | undefined>;
   completedSegs: number;
   shutdownWhenIdle: boolean;
+  onSegmentDone?: (seg: DirectSegmentRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   resolve: (res: PoolJobResult) => void;
   reject: (err: Error) => void;
@@ -366,9 +412,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const takeNextJob = (job: ActiveJobState, workerId: number): SegmentJob | undefined => {
     const own = job.workerQueues[workerId];
     if (own && own.length > 0) return own.shift();
+    const protectHead = job.directStream?.mode === 'direct-file';
     let bestIdx = -1;
     let bestFrames = 0;
     for (let j = 0; j < job.workerQueues.length; j++) {
+      if (protectHead && j === 0) continue;
       const q = job.workerQueues[j];
       if (!q || q.length === 0) continue;
       const rem = q.reduce((s, seg) => s + seg.frames, 0);
@@ -393,6 +441,36 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     slot.busy = true;
     slot.pendingSegs.add(seg.index);
+    let outMode = 0;
+    let directTarget = '';
+    let directOffset = -1;
+    let closeDirect = true;
+    const ds = activeJob.directStream;
+    if (ds?.mode === 'direct-file') {
+      if (slot.id === 0 && activeJob.headSegSet.has(seg.index)) {
+        outMode = 1;
+        directTarget = ds.outputPath;
+        directOffset = seg.index === 0 ? ds.reserveBytes : -1;
+        closeDirect = seg.index === activeJob.headLastSegIndex;
+      } else {
+        const segEst = seg.frames * ds.estBytesPerFrame;
+        if (activeJob.tailShmEstBytes + segEst <= ds.maxShmBytes) {
+          activeJob.tailShmEstBytes += segEst;
+          outMode = 2;
+          directTarget = `${ds.shmPrefix}-s${seg.index}`;
+        } else {
+          outMode = 1;
+          directTarget = path.join(ds.spillDir, `tail-${seg.index}.avcc`);
+          directOffset = 0;
+          closeDirect = true;
+        }
+      }
+      activeJob.segDirectTarget.set(seg.index, directTarget);
+    } else if (ds?.mode === 'fmp4-shm') {
+      outMode = 2;
+      directTarget = `${ds.shmPrefix}-s${seg.index}`;
+      activeJob.segDirectTarget.set(seg.index, directTarget);
+    }
     slot.sock.write(
       JSON.stringify({
         type: 'segment',
@@ -400,7 +478,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         frames: seg.frames,
         times: seg.times,
         ffmpegArgs: seg.ffmpegArgs,
-        ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {})
+        ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {}),
+        ...(outMode > 0 ? { outMode, directTarget, directOffset, closeDirect } : {})
       }) + '\n'
     );
   };
@@ -516,6 +595,28 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             ...(ev.rawH264 ? { rawH264: true } : {}),
             ...(ev.inMemoryAvcc ? { inMemoryAvcc: true } : {})
           };
+          if (ev.directMeta && (ev.directMeta.outMode === 1 || ev.directMeta.outMode === 2)) {
+            const dm = ev.directMeta;
+            const rec: DirectSegmentRecord = {
+              segIndex: ev.segIndex,
+              outMode: dm.outMode === 1 ? 1 : 2,
+              sps: Buffer.from(String(dm.spsBase64 || ''), 'base64'),
+              pps: Buffer.from(String(dm.ppsBase64 || ''), 'base64'),
+              sampleSizes: readUint32ArrayLE(Buffer.from(String(dm.sampleSizesBase64 || ''), 'base64')),
+              syncSamples: readUint32ArrayLE(Buffer.from(String(dm.syncSamplesBase64 || ''), 'base64')),
+              mdatBytes: num(dm.mdatBytes),
+              ...(dm.outMode === 1 ? { directPath: activeJob.segDirectTarget.get(ev.segIndex), directEndOffset: num(dm.directEndOffset) } : {}),
+              ...(dm.outMode === 2 ? { shmName: String(dm.shmName || '') } : {})
+            };
+            activeJob.directSegments[ev.segIndex] = rec;
+            if (ev.segIndex === activeJob.headLastSegIndex && rec.outMode === 1) {
+              activeJob.headEndOffset = rec.directEndOffset ?? activeJob.headEndOffset;
+            }
+            if (activeJob.onSegmentDone) {
+              try { activeJob.onSegmentDone(rec); } catch (cbErr) { failPool(cbErr instanceof Error ? cbErr : new Error(String(cbErr))); }
+            }
+          }
+          if (!activeJob) continue;
           activeJob.segFrameProgress[ev.segIndex] = ev.frames;
           emitProgress(activeJob);
           activeJob.completedSegs++;
@@ -530,7 +631,13 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
                 try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
               }
             }
-            finished.resolve({ stats: finished.results, avccSegments: finished.avccSegments });
+            finished.resolve({
+              stats: finished.results,
+              avccSegments: finished.avccSegments,
+              directSegments: finished.directSegments,
+              headLastSegIndex: finished.headLastSegIndex,
+              headEndOffset: finished.headEndOffset
+            });
           }
         } else if (ev.type === 'error') {
           failPool(new Error(ev.message || `Worker ${targetId} failed`));
@@ -685,7 +792,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const runJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
     if (closed || poolFatal) throw poolFatal || new Error('Renderer pool is closed');
     if (activeJob) throw new Error('Renderer pool only supports one active render job at a time');
-    if (jobOpts.segments.length === 0) return { stats: [], avccSegments: [] };
+    if (jobOpts.segments.length === 0) {
+      return { stats: [], avccSegments: [], directSegments: [], headLastSegIndex: -1, headEndOffset: 0 };
+    }
     if (jobOpts.signal?.aborted) throw new Error('Render aborted');
 
     const nextSeek = jobOpts.seekMode || 'auto';
@@ -695,6 +804,14 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
     const totalFrames = jobOpts.segments.reduce((sum, s) => sum + s.frames, 0);
     const workerQueues = buildContiguousQueues(jobOpts.segments, workerCount);
+    const headSegSet = new Set<number>();
+    let headLastSegIndex = -1;
+    if (jobOpts.directStream?.mode === 'direct-file' && workerQueues[0] && workerQueues[0].length > 0) {
+      for (const seg of workerQueues[0]) {
+        headSegSet.add(seg.index);
+        headLastSegIndex = seg.index;
+      }
+    }
 
     return await new Promise<PoolJobResult>((resolve, reject) => {
       const onAbort = () => failPool(new Error('Render aborted'));
@@ -703,11 +820,19 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         segments: jobOpts.segments,
         totalFrames,
         workerQueues,
+        directStream: jobOpts.directStream,
+        headSegSet,
+        headLastSegIndex,
+        headEndOffset: jobOpts.directStream?.mode === 'direct-file' ? jobOpts.directStream.reserveBytes : 0,
+        tailShmEstBytes: 0,
+        segDirectTarget: new Map(),
         segFrameProgress: new Array<number>(jobOpts.segments.length).fill(0),
         results: new Array<SegmentStats>(jobOpts.segments.length),
         avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
+        directSegments: new Array<DirectSegmentRecord | undefined>(jobOpts.segments.length).fill(undefined),
         completedSegs: 0,
         shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
+        onSegmentDone: jobOpts.onSegmentDone,
         onProgress: jobOpts.onProgress,
         resolve,
         reject,
@@ -716,6 +841,15 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       };
       for (const s of slots) dispatchNext(s);
     });
+  };
+
+  const releaseShm = (names?: string[]): void => {
+    const payload = JSON.stringify({ type: 'release-shm', ...(names ? { names } : {}) }) + '\n';
+    for (const s of slots) {
+      if (s.sock && !s.exited) {
+        try { s.sock.write(payload); } catch {}
+      }
+    }
   };
 
   const close = async (): Promise<void> => {
@@ -739,27 +873,47 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     get workerCount() { return workerCount; },
     get gpuRenderer() { return detectedGpuRenderer; },
     runJob,
+    releaseShm,
     close
   };
 }
 
 export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
-  if (opts.segments.length === 0) return { stats: [], avccSegments: [], shutdown: Promise.resolve() };
+  if (opts.segments.length === 0) {
+    return {
+      stats: [], avccSegments: [], directSegments: [], headLastSegIndex: -1, headEndOffset: 0,
+      releaseShm: () => {}, finishShutdown: () => Promise.resolve(), shutdown: Promise.resolve()
+    };
+  }
   if (opts.signal?.aborted) throw new Error('Render aborted');
 
   const workerCount = Math.max(1, Math.min(opts.workers, opts.segments.length));
   const pool = await createPersistentPool({ ...opts, workers: workerCount, waitReady: false });
+  const deferShutdown = Boolean(opts.directStream);
   try {
     const res = await pool.runJob({
       url: opts.url,
       seekMode: opts.seekMode,
       segments: opts.segments,
+      directStream: opts.directStream,
+      onSegmentDone: opts.onSegmentDone,
       onProgress: opts.onProgress,
       signal: opts.signal,
-      shutdownWhenIdle: true
+      shutdownWhenIdle: !deferShutdown
     });
+    if (deferShutdown) {
+      let closePromise: Promise<void> | null = null;
+      const finishShutdown = () => {
+        if (!closePromise) {
+          pool.releaseShm();
+          closePromise = pool.close();
+        }
+        return closePromise;
+      };
+      return { ...res, releaseShm: pool.releaseShm, finishShutdown, shutdown: Promise.resolve() };
+    }
     const shutdown = pool.close();
-    return { ...res, shutdown };
+    return { ...res, releaseShm: pool.releaseShm, finishShutdown: () => shutdown, shutdown };
   } catch (err) {
     await pool.close().catch(() => {});
     throw err;

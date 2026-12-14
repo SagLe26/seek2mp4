@@ -1,10 +1,10 @@
-﻿'use strict';
+'use strict';
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
-const { createNativeAccumulator } = require('./native-acc.cjs');
+const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
@@ -141,6 +141,7 @@ const failAndExit = async (err, workerId) => {
   for (const fn of Array.from(activeCleanups)) {
     try { await fn(); } catch {}
   }
+  releaseNativeShm();
   app.exit(1);
 };
 
@@ -754,6 +755,15 @@ async function runWorkerSlot(slotId) {
       ipcBuf = ipcBuf.slice(nl + 1);
       nl = ipcBuf.indexOf('\n');
       if (!line) continue;
+      if (line.includes('"release-shm"')) {
+        try {
+          const fastCmd = JSON.parse(line);
+          if (fastCmd && fastCmd.type === 'release-shm') {
+            releaseNativeShm(Array.isArray(fastCmd.names) ? fastCmd.names : undefined);
+            continue;
+          }
+        } catch {}
+      }
       cmdQueue.push(line);
       if (wakeReader) { const w = wakeReader; wakeReader = null; w(); }
     }
@@ -798,12 +808,13 @@ async function runWorkerSlot(slotId) {
       drainMs: d.drainMs,
       totalMs: meta.preDrainTotalMs + d.drainMs,
       rawH264: Boolean(d.rawH264),
-      inMemoryAvcc: Boolean(d.inMemoryAvcc)
+      inMemoryAvcc: Boolean(d.inMemoryAvcc),
+      ...(d.directMeta ? { directMeta: d.directMeta } : {})
     });
   };
   onNativeDrainDone = async (d) => {
     if (!d || typeof d.segEpoch !== 'number') return;
-    if (d.code === 0 && d.inMemoryAvcc && d.avccSegment && cfg.binPort) {
+    if (d.code === 0 && !d.directMeta && d.inMemoryAvcc && d.avccSegment && cfg.binPort) {
       try {
         await uploadAvccSegment(cfg.binPort, cfg.ipcToken, d.segIndex, d.avccSegment);
       } catch (err) {
@@ -862,7 +873,11 @@ async function runWorkerSlot(slotId) {
       frames: segFrames,
       ffmpegArgs: cmd.ffmpegArgs,
       rawH264Path: cmd.rawH264Path || '',
-      initialEpoch: segEpoch
+      initialEpoch: segEpoch,
+      outMode: typeof cmd.outMode === 'number' ? cmd.outMode : 0,
+      directTarget: typeof cmd.directTarget === 'string' ? cmd.directTarget : '',
+      directOffset: typeof cmd.directOffset === 'number' ? cmd.directOffset : -1,
+      closeDirect: cmd.closeDirect !== false
     };
     const beginRes = nativeAcc
       ? nativeAcc.beginSegment(beginPayload)

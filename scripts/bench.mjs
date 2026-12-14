@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRenderer, getGpuCapabilities, render } from '../dist/index.js';
+import { createRenderer, getGpuCapabilities, render, renderStream } from '../dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
@@ -32,6 +32,8 @@ Options:
   --encoder <mode>           auto | nvenc | x264 (default: auto)
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
   --warm <n>                 Benchmark n warm runs via createRenderer() persistent pool
+  --stream                   Benchmark live Fragmented MP4 renderStream() with TTFB measurement
+  --format <mp4|fmp4>        Output container format (default: mp4)
   --ffmpeg <path>            Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
   -o, --output <path>        Keep rendered MP4 at this path (default: temp file deleted after)
   -h, --help                 Show this help
@@ -52,6 +54,8 @@ function parseArgs(argv) {
   let encoder = 'auto';
   let preset = 'balanced';
   let warm = 0;
+  let stream = false;
+  let format = 'mp4';
   let ffmpegPath;
   let output = '';
   let atlas = false;
@@ -78,13 +82,15 @@ function parseArgs(argv) {
     else if (a === '--encoder') encoder = take(i++, a);
     else if (a === '--preset') preset = take(i++, a);
     else if (a === '--warm') warm = Number(take(i++, a));
+    else if (a === '--stream') stream = true;
+    else if (a === '--format') format = take(i++, a);
     else if (a === '--atlas') atlas = true;
     else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
     else if (a === '-o' || a === '--output') output = path.resolve(take(i++, a));
     else throw new Error(`Unknown option: ${a}`);
   }
 
-  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, ffmpegPath, output, atlas };
+  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, stream, format, ffmpegPath, output, atlas };
 }
 
 function printStatsTable(res) {
@@ -132,7 +138,61 @@ async function main() {
 
   try {
     let res;
-    if (opts.warm > 0) {
+    let streamTtfbMs = 0;
+    let streamChunks = 0;
+    let streamHash = '';
+    if (opts.stream && opts.warm > 0) {
+      const tBoot = performance.now();
+      const renderer = await createRenderer({
+        entry: opts.entry, width: opts.width, height: opts.height, fps: opts.fps,
+        subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
+        shutter: opts.shutter, blurMode: opts.blurMode, workers: effectiveWorkers,
+        encoder: opts.encoder, preset: opts.preset, atlas: opts.atlas, ffmpegPath: opts.ffmpegPath
+      });
+      console.log(`Warm stream renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
+      try {
+        for (let r = 0; r < opts.warm; r++) {
+          const t0 = performance.now();
+          let ttfb = 0, chunks = 0;
+          const h = crypto.createHash('sha256');
+          const { stream, done } = renderer.renderStream({ duration: opts.duration, segmentSeconds: opts.segmentSeconds });
+          const consumeDone = new Promise((resolve, reject) => {
+            stream.on('data', (chunk) => { if (!ttfb) ttfb = Math.round(performance.now() - t0); chunks++; h.update(chunk); });
+            stream.once('end', resolve);
+            stream.once('error', reject);
+          });
+          [res] = await Promise.all([done, consumeDone]);
+          streamTtfbMs = ttfb; streamChunks = chunks; streamHash = h.digest('hex');
+          console.log(`  Warm stream ${r + 1}/${opts.warm}: ${(res.wallMs / 1000).toFixed(2)}s (TTFB=${ttfb}ms, chunks=${chunks}, mux ${res.muxMs} ms [${res.muxer}])`);
+        }
+      } finally {
+        await renderer.close();
+      }
+    } else if (opts.stream) {
+      const t0 = performance.now();
+      const h = crypto.createHash('sha256');
+      const ws = opts.output ? fs.createWriteStream(outPath) : null;
+      const { stream, done } = renderStream({
+        entry: opts.entry, width: opts.width, height: opts.height, fps: opts.fps,
+        duration: opts.duration, subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
+        shutter: opts.shutter, blurMode: opts.blurMode, workers: effectiveWorkers,
+        segmentSeconds: opts.segmentSeconds, encoder: opts.encoder, preset: opts.preset,
+        atlas: opts.atlas, ffmpegPath: opts.ffmpegPath
+      });
+      const consumeDone = new Promise((resolve, reject) => {
+        stream.on('data', (chunk) => {
+          if (streamTtfbMs === 0) streamTtfbMs = Math.round(performance.now() - t0);
+          streamChunks++;
+          h.update(chunk);
+          if (ws) ws.write(chunk);
+        });
+        stream.once('end', () => { if (ws) ws.end(resolve); else resolve(); });
+        stream.once('error', reject);
+      });
+      [res] = await Promise.all([done, consumeDone]);
+      streamHash = h.digest('hex');
+      console.log(`Live fMP4 stream: TTFB=${streamTtfbMs}ms | chunks=${streamChunks} | total=${(res.outputBytes / (1024 * 1024)).toFixed(2)} MB`);
+    } else if (opts.warm > 0) {
       const tBoot = performance.now();
       const renderer = await createRenderer({
         entry: opts.entry,
@@ -143,6 +203,7 @@ async function main() {
         shutter: opts.shutter,
         blurMode: opts.blurMode,
         workers: effectiveWorkers,
+        format: opts.format,
         encoder: opts.encoder,
         preset: opts.preset,
         atlas: opts.atlas,
@@ -151,7 +212,7 @@ async function main() {
       console.log(`Warm renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
       try {
         for (let r = 0; r < opts.warm; r++) {
-          res = await renderer.render({ output: outPath, duration: opts.duration, segmentSeconds: opts.segmentSeconds });
+          res = await renderer.render({ output: outPath, duration: opts.duration, format: opts.format, segmentSeconds: opts.segmentSeconds });
           console.log(`  Warm run ${r + 1}/${opts.warm}: ${(res.wallMs / 1000).toFixed(2)}s (mux ${res.muxMs} ms [${res.muxer}])`);
         }
       } finally {
@@ -177,7 +238,7 @@ async function main() {
       });
     }
 
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
+    const sha256 = opts.stream ? streamHash : crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
     const wallSec = res.wallMs / 1000;
     const effFps = res.frames / wallSec;
     const speedX = opts.duration / wallSec;

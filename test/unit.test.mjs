@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, getGpuCapabilities, render, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, getGpuCapabilities, patchFaststartHeader, render, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -456,6 +456,56 @@ describe('chooseTemporalAtlasGrid and native faststart MP4 muxer', () => {
       assert.equal(parsed.samples[0].isKey, true);
       assert.equal(parsed.samples[1].isKey, false);
       assert.equal(parsed.samples[2].isKey, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('patches pre-reserved +faststart header and builds valid fMP4 init + media fragments', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-direct-unit-'));
+    try {
+      const sps = Buffer.from([0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9]);
+      const pps = Buffer.from([0x68, 0xee, 0x3c, 0x80]);
+      const idr = Buffer.from([0x65, 0x88, 0x84, 0x00, 0x11, 0x22]);
+      const pfr = Buffer.from([0x41, 0x9a, 0x22, 0x00, 0x33]);
+      const sc = Buffer.from([0, 0, 0, 1]);
+      const seg = annexBToAvccSegment(Buffer.concat([sc, sps, sc, pps, sc, idr, sc, pfr]));
+
+      // 1. Pre-reserved +faststart patch
+      const reserve = computeFaststartReserve({ totalFrames: 4, segmentCount: 2 });
+      assert.equal(reserve % 4096, 0);
+      const outPath = path.join(dir, 'patched.mp4');
+      const payload = Buffer.concat([Buffer.alloc(reserve), seg.mdat, seg.mdat]);
+      fs.writeFileSync(outPath, payload);
+      const meta = { sps: seg.sps, pps: seg.pps, sampleSizes: seg.sampleSizes, syncSamples: seg.syncSamples, mdatBytes: seg.mdat.length };
+      const patched = patchFaststartHeader({ outputPath: outPath, reserveBytes: reserve, width: 1920, height: 1080, fps: 60, segments: [meta, meta] });
+      const mp4 = fs.readFileSync(outPath);
+      assert.equal(mp4.length, patched.totalBytes);
+      const boxes = [];
+      for (let o = 0; o + 8 <= mp4.length;) {
+        let sz = mp4.readUInt32BE(o);
+        const t = mp4.subarray(o + 4, o + 8).toString('ascii');
+        if (sz === 1) sz = Number(mp4.readBigUInt64BE(o + 8));
+        boxes.push(t); o += sz;
+      }
+      assert.deepEqual(boxes, ['ftyp', 'moov', 'free', 'mdat']);
+      const parsed = parseMp4VideoTrack(mp4);
+      assert.equal(parsed.samples.length, 4);
+      assert.equal(parsed.samples[0].isKey, true);
+      assert.equal(parsed.samples[2].isKey, true);
+
+      // 2. Fragmented MP4 (fMP4) init + media fragments
+      const initBuf = buildFmp4InitSegment({ width: 1920, height: 1080, fps: 60, sps: seg.sps, pps: seg.pps });
+      const frag1 = buildFmp4MediaSegment({ sequenceNumber: 1, baseMediaDecodeTime: 0n, sampleDelta: 1000, mdat: seg.mdat, sampleSizes: seg.sampleSizes, syncSamples: seg.syncSamples });
+      const frag2 = buildFmp4MediaSegment({ sequenceNumber: 2, baseMediaDecodeTime: 2000n, sampleDelta: 1000, mdat: seg.mdat, sampleSizes: seg.sampleSizes, syncSamples: seg.syncSamples });
+      const fmp4 = Buffer.concat([initBuf, frag1, frag2]);
+      const fboxes = [];
+      for (let o = 0; o + 8 <= fmp4.length;) {
+        const sz = fmp4.readUInt32BE(o);
+        fboxes.push(fmp4.subarray(o + 4, o + 8).toString('ascii'));
+        o += sz;
+      }
+      assert.deepEqual(fboxes, ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

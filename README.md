@@ -4,7 +4,7 @@ Expose `window.seek(t)` as a pure function of time `t` (in seconds) on any HTML 
 
 ## How it works
 
-Each worker slot runs an offscreen Electron window whose D3D11 shared textures are opened zero-copy in-process by a native Direct3D 11 + HLSL Compute addon (`native/seek2mp4_gpu.node`, precompiled DXBC shaders) for subframe motion blur, seeded PCG3D dithering, and BT.709 TV-range NV12 packing — encoding directly in VRAM via NVIDIA NVENC (`nvEncodeAPI64.dll`) into canonical `.h264` segments before a single `ffmpeg` remux pass. Non-NVIDIA GPUs, `--encoder x264`, or `SEEK2MP4_BACKEND=webgl` fall back cleanly to planar YUV420p / WebGL2 `acc.html` + `ffmpeg`.
+Each worker slot runs an offscreen Electron window whose D3D11 shared textures are opened zero-copy in-process by a native Direct3D 11 + HLSL Compute addon (`native/seek2mp4_gpu.node`, precompiled DXBC shaders, per-engine isolated `ID3D11Device`) for subframe or NVIDIA Hardware Optical Flow (`--nvof`) motion blur, seeded PCG3D dithering, and BT.709 TV-range NV12 packing — encoding directly in VRAM via NVIDIA NVENC (`nvEncodeAPI64.dll`) and streaming AVCC frames straight from C++ into the final `+faststart` `.mp4` (or live fragmented MP4 `renderStream()` / `-o -`) with zero `ffmpeg`, zero temp video files, and zero V8/TCP video copies. Non-NVIDIA GPUs, `--encoder x264`, or `SEEK2MP4_BACKEND=webgl` fall back cleanly to planar YUV420p / WebGL2 `acc.html` + `ffmpeg`.
 
 ## Quick start (Windows)
 
@@ -81,7 +81,7 @@ node dist/cli.js render page.html -o out.mp4 --width 1080 --height 1920 --fps 60
 
 - **Node.js** `>= 22.12` (required by Electron 45)
 - **OS & GPU**: **Windows with a D3D11 hardware GPU** only. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
-- **ffmpeg**: Must be installed separately (never bundled), with `libx264` and/or `h264_nvenc`. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
+- **ffmpeg (optional on NVIDIA GPUs)**: Direct NVENC renders stream straight to `.mp4` / `fMP4` with zero `ffmpeg`. Install `ffmpeg` separately (never bundled) if you use `--encoder x264`, non-NVIDIA GPUs, `SEEK2MP4_MUX=ffmpeg`, or external audio muxing; pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
 - **NVENC (optional)**: An NVIDIA GPU with `h264_nvenc` support enables hardware encoding; otherwise `encoder: 'auto'` falls back to `libx264`.
 - **Electron runtime**: downloaded on first use (about 160 MB), by `setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
 
@@ -130,7 +130,8 @@ console.log(result);
 | API Option | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
 | `entry` | `<entry>` | *(required)* | Local HTML file path or `http(s)://` URL |
-| `output` | `-o, --output` | *(required)* | Output `.mp4` path |
+| `output` | `-o, --output` | *(required)* | Output `.mp4` path, or `-` (CLI) to stream live `fMP4` bytes to `stdout` |
+| `format` | `--format` | `'mp4'` | `'mp4'` (`+faststart` MP4) or `'fmp4'` (fragmented ISO-BMFF MP4) |
 | `width` | `--width` | *(required)* | Frame width in pixels (even integer) |
 | `height` | `--height` | *(required)* | Frame height in pixels (even integer) |
 | `fps` | `--fps` | *(required)* | Frames per second (`> 0`) |
@@ -192,10 +193,36 @@ seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --durat
 - **Deterministic:** NVOF resets cleanly at canonical segment boundaries with `disableTemporalHints = 1`, producing byte-identical MP4s across `--workers 1` and `--workers N`.
 - **Multi-NVENC auto-scaling:** `getGpuCapabilities()` detects physical NVIDIA GPUs via `nvml.dll` and reports total hardware NVENC engines (e.g. 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090/L40/RTX 6000 Ada; override with `SEEK2MP4_NVENC_ENGINES=<n>`). Each native engine encodes on its own dedicated C++ background NVENC thread, and default worker counts automatically scale to saturate all detected NVENC engines.
 
-## Direct HTML → MP4 pipeline (zero-FFmpeg native muxer & warm renderer)
+## TRUE Direct HTML → MP4 pipeline (zero-copy direct streaming, live fMP4 & warm renderer)
 
-- **Native Faststart MP4 Muxer (`native-mp4`):** on Direct NVENC renders (up to `SEEK2MP4_MUX_RAM_MB=512` MB estimated bitstream; override with `SEEK2MP4_MUX=ffmpeg`), the C++ `nvThread` packs NVENC Annex-B frames directly into 4-byte AVCC samples in RAM, uploads them over localhost loopback to Node.js, and `writeFaststartMp4()` writes `ftyp -> moov -> mdat` (+faststart) in **one sequential disk pass** (~1–30 ms). This cuts disk I/O by **3–4x** (no temp `.h264` files, no `ffmpeg` pipe, no second `+faststart` rewrite) and requires **no `ffmpeg.exe`** for NVENC renders.
-- **Warm Persistent Renderer (`createRenderer()`):** keeps Electron, D3D11, NVENC/NVOF, and the loaded page warm across multiple renders, eliminating ~450–650 ms of cold startup/teardown per job while staying byte-identical to cold `render()`:
+- **Zero-Copy Direct-to-File Streaming (`direct-stream`, default on Direct NVENC):** eliminates `ffmpeg.exe`, temp `.h264` files, V8 video buffer copies, and TCP video loopback — supporting **unlimited video duration** with **1.0x disk writes**:
+  - Worker 0's C++ `nvThread` streams converted 4-byte AVCC frames directly into `output.mp4` at a deterministic 4096-byte-aligned reserved offset `[reserveBytes ..)` during render (`CreateFileW`/`WriteFile`, 512 KB flushes).
+  - Tail workers (`w >= 2`) write AVCC segments directly into Windows Named Shared Memory (`Local\seek2mp4-shm-...`, spilling seamlessly to `.avcc` files only past `SEEK2MP4_MUX_RAM_MB=512`), returning only ~750 bytes of JSON metadata.
+  - At finalize, native `appendShmToFile()` appends tail SHM segments straight into `output.mp4` and `patchFaststartHeader()` writes `ftyp + moov (+faststart) + free + mdat_hdr` into `[0 .. reserveBytes)` in **~1–2 ms (`w=1`)** or **~12–19 ms (`w=2`, 45 MB)** — up to **140x faster than `ffmpeg` muxing** and byte-identical across `--workers 1` and `--workers N`.
+- **Live Fragmented MP4 Streaming (`renderStream()`, `renderer.renderStream()`, `--format fmp4`, `-o -`):** streams valid ISO-BMFF `fMP4` (`ftyp+moov` then `moof+mdat` per canonical segment) in real time with zero temp disk writes and **~500 ms warm TTFB** — ready for HTTP responses, MediaSource Extensions (MSE), or direct pipe to `ffmpeg` / RTMP / HLS:
+
+```ts
+import { renderStream } from 'seek2mp4';
+
+const { stream, done } = renderStream({
+  entry: './examples/motion-reel/index.html',
+  width: 1920,
+  height: 1080,
+  fps: 60,
+  duration: 15,
+  preset: 'fast'
+});
+stream.pipe(httpResponse); // emits init + moof/mdat fragments live as segments finish
+const result = await done;
+```
+
+```powershell
+# Stream fragmented MP4 straight to stdout (stats go to stderr)
+seek2mp4 render page.html -o - --width 1920 --height 1080 --fps 60 --duration 10 --preset fast | ffmpeg -i pipe:0 -c copy out.mp4
+```
+
+- **Per-Engine Isolated D3D11 + 4-Stage Async `gpuThread`:** each native engine owns an independent `ID3D11Device`/`ID3D11DeviceContext` (lock-free multi-NVENC scaling across 2–3 NVENC engines) with `NVENC_INFLIGHT_DEPTH = 4`, plus a dedicated per-engine C++ `gpuThread` (`Chromium Paint || C++ gpuThread NVOF/Compute || C++ nvThread NVENC || Direct File/SHM Stream`, auto-enabled for `--nvof`, overridable via `SEEK2MP4_ASYNC_GPU=0|1`).
+- **Warm Persistent Renderer (`createRenderer()`):** keeps Electron, D3D11, NVENC/NVOF, and the loaded page warm across multiple jobs for both `renderer.render()` and live `renderer.renderStream()`, eliminating ~450–650 ms of cold startup/teardown per job while staying byte-identical to cold `render()`:
 
 ```ts
 import { createRenderer } from 'seek2mp4';
@@ -210,7 +237,9 @@ const renderer = await createRenderer({
 });
 try {
   await renderer.render({ output: 'clip1.mp4', duration: 2 });
-  await renderer.render({ output: 'clip2.mp4', duration: 2 });
+  const { stream, done } = renderer.renderStream({ duration: 2 }); // ~500 ms TTFB
+  stream.resume();
+  await done;
 } finally {
   await renderer.close();
 }
@@ -245,24 +274,25 @@ Pass options after `--` to test different worker counts, motion blur, or save th
 npm run bench -- --workers 4 --subframes 4 -o motion-reel-out.mp4
 ```
 
-On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_MUX=ffmpeg` (force ffmpeg muxing), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`.
+On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_GPU=0|1`, `SEEK2MP4_MKDEV=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`.
 
-Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, `native-mp4` zero-FFmpeg muxer unless noted):
+Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, `direct-stream` zero-copy muxer unless noted):
 
-| Workload | Mode | Wall time | Effective FPS | Realtime | Mux |
+| Workload | Mode | Wall time | Effective FPS | Realtime | Mux / TTFB |
 | --- | --- | --- | --- | --- | --- |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `balanced` (`SEEK2MP4_MUX=ffmpeg`) | 3.17 s | 284 fps | 4.7x | 201 ms (`ffmpeg`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `--preset fast` (`native-mp4`) | 2.81 s | 320 fps | 5.3x | 28 ms (`native-mp4`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `balanced` | 2.18 s | 413 fps | 6.9x | 27 ms (`native-mp4`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--preset fast` | **1.80–1.96 s** | **459–500 fps** | **7.7–8.3x** | 26 ms (`native-mp4`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` | **2.40 s** | **375 fps** | **6.3x** | 28 ms (`native-mp4`) |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `sub=8` (baseline blur) | 2.28 s | 53 fps | 0.9x | 5 ms (`native-mp4`) |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `--nvof` | 1.07 s | 112 fps | 1.9x | 5 ms (`native-mp4`) |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `--nvof` | **0.35 s** | **343 fps** | **5.7x** | 1 ms (`native-mp4`) |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `sub=1 --atlas --preset fast` | **0.20 s** | **600 fps** | **10.0x** | 1 ms (`native-mp4`) |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Cold, `w=4`, `sub=8` (baseline blur) | 4.29 s | 112 fps | 1.9x | 4 ms (`native-mp4`) |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` | **1.23 s** | **390 fps** | **6.5x** | 2 ms (`native-mp4`) |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `sub=1 --atlas --preset fast` | **0.76 s** | **632 fps** | **10.5x** | 2 ms (`native-mp4`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `balanced` (`SEEK2MP4_MUX=ffmpeg`) | 3.17 s | 284 fps | 4.7x | 201–286 ms (`ffmpeg`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=1`, `--preset fast` (`direct-stream`) | 3.69 s | 244 fps | 4.1x | **2 ms** (`direct-stream`, 143x faster) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `--preset fast` (`direct-stream`) | 2.90 s | 311 fps | 5.2x | **15 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--preset fast` | **1.78–2.10 s** | **428–506 fps** | **7.1–8.4x** | **12–19 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--preset fast` | **1.86 s** | **483 fps** | **8.0x** | **TTFB 507 ms** (`fmp4-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` | **2.13–2.19 s** | **410–422 fps** | **6.8–7.0x** | **12–13 ms** (`direct-stream`) |
+| `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `sub=8` (baseline blur) | 2.28 s | 53 fps | 0.9x | 5 ms |
+| `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `--nvof` | 1.07 s | 112 fps | 1.9x | 5 ms |
+| `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `--nvof` | **0.44 s** | **273 fps** | **4.5x** | **1 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Cold, `w=4`, `sub=8` (baseline blur) | 4.29 s | 112 fps | 1.9x | 4 ms |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` | **1.16 s** | **412 fps** | **6.9x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `renderer.renderStream()`, `w=2`, `--nvof --atlas --preset fast` | **1.17 s** | **411 fps** | **6.8x** | **TTFB 531 ms** (`fmp4-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `sub=1 --atlas --preset fast` | **0.74 s** | **651 fps** | **10.9x** | **2 ms** (`direct-stream`) |
 
 ### Reference GPU numbers
 
