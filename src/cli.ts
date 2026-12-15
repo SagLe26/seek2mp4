@@ -53,6 +53,8 @@ Render options:
   --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
   --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes (default: auto)
+  --composition <id>          Remotion bundle: composition to render (needed if it has more than one)
+  --props <json|file.json>    Remotion bundle: input props, like remotion render --props
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
                               frames (Temporal Frame Atlas with --subframes 1 / --nvof) per paint
                               (local files only; slower on <video> pages)
@@ -65,6 +67,17 @@ Render options:
   --stats                     Print per-segment timings after rendering
   -h, --help                  Show this help
 `);
+}
+
+// --props takes inline JSON or a path to a .json file, like `remotion render --props`.
+function parseProps(v: string): Record<string, unknown> {
+  const text = v.trim().startsWith('{') ? v : fs.readFileSync(v, 'utf8');
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch (err) {
+    throw new Error(`Invalid --props: not valid JSON (${(err as Error).message}).`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid --props: must be a JSON object.');
+  return parsed as Record<string, unknown>;
 }
 
 function parseArgs(argv: string[]) {
@@ -126,6 +139,8 @@ function parseArgs(argv: string[]) {
   let workers: number | undefined;
   let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
+  let composition: string | undefined;
+  let props: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
@@ -159,6 +174,8 @@ function parseArgs(argv: string[]) {
     else if (a === '--workers') { workers = Number(take(i++, a)); }
     else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
+    else if (a === '--composition') { composition = take(i++, a); }
+    else if (a === '--props') { props = parseProps(take(i++, a)); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
@@ -187,7 +204,9 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, daemon, chunkFrames };
+  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek,
+    remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
+    encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, daemon, chunkFrames };
 }
 
 function printStats(res: RenderResult): void {

@@ -736,8 +736,123 @@ async function createNativeVideoDriver(videoEl) {
   return { kind: 'native-video', seekTo, destroy: () => {} };
 }
 
+// Drives a Remotion bundle the way @remotion/renderer does: evaluate the compositions, pick one,
+// switch the bundle to composition mode with its resolved props, then per frame call
+// remotion_setFrame(frame, composition, attempt) and wait until every delayRender() is released.
+// Needs the globals page-hosts.cjs sets before the bundle runs.
+function installRemotionAdapter(opts, remotionOpts) {
+  if (window.__seek2mp4RemotionInstall) return window.__seek2mp4RemotionInstall;
+  window.__seek2mp4RemotionInstall = (async () => {
+    if (!window.__seek2mp4RemotionPrimed) {
+      throw new Error('This Remotion bundle started without the render environment seek2mp4 sets up before the page runs, '
+        + 'so it booted the Studio UI. This happens with http(s) entries in --seek auto: render it with --seek remotion.');
+    }
+    const ready = window.__seek2mp4RemotionReady;
+    window.remotion_setBundleMode({ type: 'evaluation' });
+    await ready('evaluating the compositions');
+    // React commits the evaluation tree (CompositionManager, then each <Composition>) on its own
+    // schedule, which may be after renderReady; poll until the compositions are registered.
+    let names = [];
+    const evalDeadline = Date.now() + 30000;
+    for (;;) {
+      try {
+        names = window.remotion_getCompositionNames();
+      } catch (err) {
+        if (!/CompositionManager|registerRoot/.test(String(err && err.message))) throw err;
+        if (Date.now() > evalDeadline) throw err;
+      }
+      if (names.length > 0) break;
+      if (Date.now() > evalDeadline) throw new Error('This Remotion bundle registered no compositions within 30 s.');
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await ready('evaluating the compositions');
+    let id = remotionOpts && remotionOpts.composition;
+    if (!id) {
+      if (names.length !== 1) {
+        throw new Error(`This Remotion bundle has ${names.length} compositions (${names.join(', ')}). Choose one with --composition <id>.`);
+      }
+      id = names[0];
+    } else if (!names.includes(id)) {
+      throw new Error(`Remotion composition "${id}" not found. Available: ${names.join(', ')}.`);
+    }
+    const meta = await window.remotion_calculateComposition(id);
+    await ready(`running calculateMetadata() for "${id}"`);
+    const W = Number(opts.width) || 0;
+    const H = Number(opts.height) || 0;
+    if (W && H && (meta.width !== W || meta.height !== H)) {
+      throw new Error(`Remotion composition "${id}" is ${meta.width}x${meta.height}; render it with --width ${meta.width} --height ${meta.height}`
+        + ` (it is ${meta.fps} fps, ${meta.durationInFrames} frames = ${+(meta.durationInFrames / meta.fps).toFixed(3)} s).`);
+    }
+    const evaluationSetFrame = window.remotion_setFrame;
+    window.remotion_setBundleMode({
+      type: 'composition',
+      compositionName: id,
+      serializedResolvedPropsWithSchema: meta.serializedResolvedPropsWithCustomSchema,
+      compositionDurationInFrames: meta.durationInFrames,
+      compositionFps: meta.fps,
+      compositionHeight: meta.height,
+      compositionWidth: meta.width,
+      compositionDefaultCodec: meta.defaultCodec,
+      compositionDefaultOutName: meta.defaultOutName,
+      compositionDefaultVideoImageFormat: meta.defaultVideoImageFormat,
+      compositionDefaultPixelFormat: meta.defaultPixelFormat,
+      compositionDefaultProResProfile: meta.defaultProResProfile,
+      compositionDefaultSampleRate: meta.defaultSampleRate
+    });
+    // Composition mode mounts asynchronously (React): wait until its timeline has replaced the
+    // evaluation-mode frame setter, then until its delayRender() handles are released.
+    const mountDeadline = Date.now() + 30000;
+    while (typeof window.remotion_setFrame !== 'function' || window.remotion_setFrame === evaluationSetFrame) {
+      if (Date.now() > mountDeadline) throw new Error(`Remotion composition "${id}" did not mount within 30 s.`);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await ready(`mounting composition "${id}"`);
+    if (typeof window.remotion_setMediaEnabled === 'function') window.remotion_setMediaEnabled(true, false);
+    const last = meta.durationInFrames - 1;
+    window.seek = (t) => {
+      const f = Math.min(last, Math.max(0, Math.floor((Number(t) || 0) * meta.fps + 1e-6)));
+      window.remotion_setFrame(f, id, 1);
+      return ready(`rendering frame ${f} of "${id}"`);
+    };
+    return { installed: true, driver: `remotion(${id})`, destroy: () => {} };
+  })();
+  return window.__seek2mp4RemotionInstall;
+}
+
+// A HyperFrames composition without HyperFrames' runtime (window.__hf): seek every GSAP timeline
+// in window.__timelines and show each .clip only inside its window. data-start / data-duration
+// are seconds, relative to the nearest ancestor that has a data-start (nested compositions).
+function hyperframesCompositionSeek() {
+  const reg = window.__timelines;
+  if (!reg || typeof reg !== 'object') return null;
+  const timelines = () => Object.keys(reg).map((k) => reg[k])
+    .filter((tl) => tl && (typeof tl.totalTime === 'function' || typeof tl.seek === 'function'));
+  if (timelines().length === 0) return null;
+  for (const tl of timelines()) { try { tl.pause(); } catch {} }
+  const clipWindow = (el) => {
+    let start = Number(el.getAttribute('data-start')) || 0;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      if (p.hasAttribute('data-start')) start += Number(p.getAttribute('data-start')) || 0;
+    }
+    const d = el.getAttribute('data-duration');
+    return { start, end: d === null || d === '' ? Infinity : start + (Number(d) || 0) };
+  };
+  return (t) => {
+    const time = Number(t) || 0;
+    for (const tl of timelines()) {
+      if (typeof tl.totalTime === 'function') tl.totalTime(time, false);
+      else tl.seek(time, false);
+    }
+    for (const el of document.querySelectorAll('.clip[data-start]')) {
+      const w = clipWindow(el);
+      el.style.visibility = time >= w.start && time < w.end ? '' : 'hidden';
+    }
+  };
+}
+
 async function installSeekAdapter(opts = {}) {
-  const mode = String(opts.mode || 'auto').toLowerCase();
+  const parsed = require('./page-hosts.cjs').parseSeekMode(opts.mode);
+  const mode = parsed.mode;
   const fps = Number(opts.fps) || 60;
 
   // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
@@ -748,7 +863,11 @@ async function installSeekAdapter(opts = {}) {
     return { installed: false, driver: null, destroy: () => {} };
   }
 
-  // 2. Remotion adapter (window.remotion_setFrame / window.__remotion_setFrame).
+  // 2. Remotion: a real bundle (render protocol), or a page exposing remotion_setFrame(frame).
+  if ((mode === 'auto' || mode === 'remotion')
+    && typeof window.remotion_setBundleMode === 'function' && typeof window.remotion_getCompositionNames === 'function') {
+    return installRemotionAdapter(opts, parsed.remotion);
+  }
   if (mode === 'auto' || mode === 'remotion') {
     const setFrame = typeof window.remotion_setFrame === 'function'
       ? window.remotion_setFrame
@@ -764,9 +883,23 @@ async function installSeekAdapter(opts = {}) {
 
   // 3. Hyperframes / generic seekTo adapter.
   if (mode === 'auto' || mode === 'hyperframes') {
-    const hfSeek = (window.__hf && typeof window.__hf.seek === 'function' && ((t) => window.__hf.seek(t)))
+    if (typeof window.__hfStartupError === 'string') {
+      throw new Error(`HyperFrames runtime failed to start: ${window.__hfStartupError}`);
+    }
+    // The HyperFrames runtime defines __hf before the composition is ready; its own engine waits
+    // for duration > 0. Not ready yet: report not installed so the worker retries.
+    if (window.__hf && typeof window.__hf.seek === 'function' && typeof window.__hf.duration === 'number' && !(window.__hf.duration > 0)) {
+      return { installed: false, driver: null, destroy: () => {} };
+    }
+    // Like HyperFrames' engine: seek, then wait for the runtime's pending seek work (media, LUTs).
+    const hfSeek = (window.__hf && typeof window.__hf.seek === 'function' && ((t) => {
+      window.__hf.seek(t);
+      const wait = window.__hfWaitForSeekCompletion;
+      return typeof wait === 'function' ? wait() : undefined;
+    }))
       || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => window.__hyperframes.seek(t)))
       || (typeof window.seekTo === 'function' && ((t) => window.seekTo(t)))
+      || hyperframesCompositionSeek()
       || null;
     if (hfSeek) {
       window.seek = hfSeek;

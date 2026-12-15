@@ -42,6 +42,35 @@ import {
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes';
+
+/** Remotion bundle options (the entry is the bundle's index.html, e.g. from `npx remotion bundle`). */
+export interface RemotionOptions {
+  /** Composition id. Optional when the bundle has exactly one composition. */
+  composition?: string;
+  /** Input props, merged over the composition's defaultProps (like `remotion render --props`). */
+  props?: Record<string, unknown>;
+}
+
+// The pool, daemon and worker carry the seek mode as one string; Remotion options ride along as
+// "remotion:{json}" (or "auto:{json}"), parsed again in electron/page-hosts.cjs.
+function validateRemotionOptions(remotion: RemotionOptions | undefined, seek: SeekMode): void {
+  if (remotion === undefined) return;
+  if (seek !== 'auto' && seek !== 'remotion') {
+    throw new Error(`Remotion options (composition, props) need seek "auto" or "remotion", not "${seek}".`);
+  }
+  if (remotion.composition !== undefined && (typeof remotion.composition !== 'string' || remotion.composition === '')) {
+    throw new Error('Invalid Remotion composition: must be a non-empty string.');
+  }
+  if (remotion.props !== undefined && (remotion.props === null || typeof remotion.props !== 'object' || Array.isArray(remotion.props))) {
+    throw new Error('Invalid Remotion props: must be a JSON object.');
+  }
+}
+
+function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined): string {
+  const mode = seek ?? 'auto';
+  if (!remotion || (remotion.composition === undefined && remotion.props === undefined)) return mode;
+  return `${mode}:${JSON.stringify({ composition: remotion.composition, props: remotion.props })}`;
+}
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
 export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'x264';
@@ -101,6 +130,8 @@ export interface RenderOptions {
   workers?: number;
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
+  /** Remotion bundle options: which composition to render and its input props. */
+  remotion?: RemotionOptions;
   /**
    * With subframes >= 2, paint up to 8 subframes of a frame in one Chromium paint, one per copy
    * of the page in a grid (local file entries only). Output is repeatable but not byte-identical
@@ -159,6 +190,7 @@ export interface RendererOptions {
   blurMode?: BlurMode;
   workers?: number;
   seek?: SeekMode;
+  remotion?: RemotionOptions;
   atlas?: boolean;
   encoder?: EncoderChoice;
   preset?: NvencPreset;
@@ -175,6 +207,7 @@ export interface RendererJobOptions {
   format?: OutputFormat;
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
+  remotion?: RemotionOptions;
   audio?: AudioOption;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
@@ -238,6 +271,7 @@ function validateOptions(opts: RenderOptions): void {
   if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes') {
     throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", or "hyperframes".`);
   }
+  validateRemotionOptions(opts.remotion, seekMode);
   const blurMode = opts.blurMode ?? 'subframe';
   if (blurMode !== 'subframe' && blurMode !== 'optical-flow') {
     throw new Error(`Invalid blurMode (${blurMode}): must be "subframe" or "optical-flow".`);
@@ -1133,7 +1167,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     try {
       poolResult = await runWorkerPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: options.seek ?? 'auto', atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
         tmpDir, segments, directStream,
@@ -1225,7 +1259,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: options.seek ?? 'auto', atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
         tmpDir, waitReady: false
@@ -1244,7 +1278,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: options.seek ?? 'auto', segments,
+          url, seekMode: seekModeWire(options.seek, options.remotion), segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -1288,7 +1322,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     entry: options.entry || 'about:blank', output: 'warm.mp4',
     width: options.width, height: options.height, fps: options.fps, duration: 1,
     subframes: options.subframes, shutter: options.shutter, blurMode: options.blurMode,
-    workers: options.workers, seek: options.seek, atlas: options.atlas,
+    workers: options.workers, seek: options.seek, remotion: options.remotion, atlas: options.atlas,
     encoder: options.encoder, preset: options.preset, qp: options.qp, crf: options.crf, ffmpegPath: options.ffmpegPath
   });
 
@@ -1306,7 +1340,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   try {
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: options.seek ?? 'auto', atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: rc.requestedWorkers,
       tmpDir, waitReady: true
@@ -1336,6 +1370,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
       const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
       if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.render()).');
+      if (job.remotion !== undefined) validateRemotionOptions(job.remotion, job.seek ?? options.seek ?? 'auto');
       if (options.atlas && !jobUrl.startsWith('file:')) {
         throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
       }
@@ -1394,7 +1429,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           };
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments, directStream,
+          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion), segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
@@ -1483,7 +1518,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
+              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion), segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),

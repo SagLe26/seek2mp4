@@ -21,12 +21,36 @@
 
 With the default `--seek auto`, seek2mp4 adapts, in this order:
 
-- Remotion (`window.remotion_setFrame`);
-- Hyperframes (`window.__hf.seek` / `window.seekTo`);
+- a Remotion bundle, or a page exposing `window.remotion_setFrame(frame)` ([Remotion](#remotion));
+- HyperFrames: `window.__hf.seek` / `window.seekTo`, or a composition's `window.__timelines` ([HyperFrames](#hyperframes));
 - HTML5 `<video>` elements, decoded sequentially on the GPU (native NVDEC on NVIDIA, WebCodecs otherwise);
 - CSS / Web Animations (WAAPI).
 
 A page with none of these fails after a 3 s grace period. Force one adapter with `--seek custom|media|remotion|hyperframes`.
+
+### Remotion
+
+Render the `index.html` of a bundle (`npx remotion bundle` writes it to `build/`):
+
+```
+seek2mp4 render build/index.html -o out.mp4 --composition HelloWorld --width 1920 --height 1080 --fps 30 --duration 5
+```
+
+seek2mp4 drives the bundle the way `@remotion/renderer` does: it sets the render globals before the bundle runs (so the bundle does not boot the Studio), evaluates the compositions, runs `calculateMetadata()`, and before each frame waits until every `delayRender()` is released.
+
+- `--composition <id>` picks the composition; it can be left out when the bundle has only one. `--props <json|file.json>` sets input props (merged over `defaultProps`, like `remotion render --props`). API: `remotion: { composition, props }`.
+- `--width`/`--height` must match the composition; the error message gives its size, fps and frame count. `--fps` may differ: output frame `t` shows composition frame `floor(t * compositionFps)`.
+- Checked against `npx remotion render` on the HelloWorld template (Remotion 4.0.550): every frame matches the same composition frame. Remotion's headless Chrome draws generic `monospace` text in Courier New, seek2mp4 (like desktop Chrome) in Consolas.
+- Not supported: `<OffthreadVideo>` (it needs Remotion's frame server) and page audio. `staticFile()` assets load from `file://`, which covers images and fonts but not `fetch()`. For an `http(s)` entry, pass `--seek remotion`: auto-detection reads the local `index.html`.
+
+### HyperFrames
+
+Render a composition's `index.html` directly. seek2mp4 does not load HyperFrames' runtime; it drives the composition itself:
+
+- every paused GSAP timeline in `window.__timelines` is moved to `t` (seek2mp4 creates `window.__timelines` before the page script runs, as the runtime does);
+- each `.clip` with `data-start` / `data-duration` is visible only inside its window (times add up through ancestors with `data-start`).
+
+Checked against `hyperframes render` (0.10.46) on its scaffold with tweens and a second clip: every frame and clip boundary matches. Not covered: media clips (`<video>`/`<audio>` with `data-start`), HyperFrames variables, Lottie/three.js adapters and color grading. A page that loads HyperFrames' runtime itself (`window.__hf`) is driven through `__hf.seek`.
 
 ## Determinism
 
@@ -49,7 +73,7 @@ Google Fonts can make renders differ. For the same CSS URL, Google sometimes ret
 
 ## Layout caveats
 
-- **Viewport height (`vh`):** the offscreen window is `width x (height + 1)`, with a 1-pixel marker row at `y = height`, and `html` is constrained to `width x height`. CSS `100vh` therefore evaluates to `height + 1`. Size root layouts with `100%` or `document.documentElement.clientHeight` instead.
+- **Viewport height (`vh`):** the offscreen window is `width x (height + 1)`, with a 1-pixel marker row at `y = height`. seek2mp4 constrains `html` to `width x height` and makes it `position: relative`, so `position: absolute` boxes without a positioned ancestor (`inset: 0`, `bottom: ...`, `height: 100%`) are laid out against exactly `width x height`. The viewport itself stays one pixel taller: CSS `100vh` and `position: fixed` boxes anchored to the bottom see `height + 1`. Size root layouts with `100%` or `position: absolute` instead.
 - **DPR** is always 1.
 
 ## Example pages

@@ -386,6 +386,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 });
 
 if (typeof window !== 'undefined') {
+  // Before any page script: set up the host environment Remotion bundles and HyperFrames
+  // compositions expect from their own renderers (see page-hosts.cjs).
+  if (ipcRenderer) {
+    try {
+      const seekModeWire = ipcRenderer.sendSync('seek2mp4-page-config');
+      if (seekModeWire) require('./page-hosts.cjs').primePageHost(window, seekModeWire);
+    } catch {}
+  }
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
   // frame drives the capture loop.
   if (window === window.top) {

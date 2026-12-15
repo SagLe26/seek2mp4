@@ -24,6 +24,8 @@ let jitterHtml;
 let videoPageHtml;
 let remotionHtml;
 let hyperframesHtml;
+let remotionBundleHtml;
+let hfCompositionHtml;
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -235,6 +237,86 @@ before(() => {
       document.body.style.background = 'rgb(' + r + ',' + g + ',' + b + ')';
     }
   };
+</script></body></html>`);
+
+  // A stand-in for a Remotion bundle (npx remotion bundle): the same index.html markers and window
+  // protocol as Remotion 4 (bundle modes, compositions, calculateMetadata, delayRender via
+  // remotion_renderReady, remotion_setFrame(frame, composition, attempt) applied one animation
+  // frame later). Without the render globals it boots "Studio" (magenta) like a real bundle.
+  remotionBundleHtml = path.join(tmpDir, 'remotion-bundle', 'index.html');
+  fs.mkdirSync(path.dirname(remotionBundleHtml), { recursive: true });
+  fs.writeFileSync(remotionBundleHtml, `<!doctype html>
+<html><head><style>html,body{margin:0}</style></head><body>
+<script>window.remotion_staticBase = '/public';</script>
+<script>window.siteVersion = '12'; window.remotion_version = '4.0.0';</script>
+<div id="video-container"></div>
+<script>
+(() => {
+  const rendering = window.process && window.process.env && window.process.env.NODE_ENV === 'production'
+    && window.remotion_puppeteerTimeout !== undefined;
+  let handles = 0;
+  const delayRender = () => { handles++; window.remotion_renderReady = false; return handles; };
+  const continueRender = () => { if (--handles === 0) window.remotion_renderReady = true; };
+  window.remotion_renderReady = true;
+  const comps = {
+    Swatch: { width: ${W}, height: ${H}, fps: 30, durationInFrames: 30, defaultProps: { base: 0 } },
+    Other: { width: 640, height: 360, fps: 30, durationInFrames: 30, defaultProps: {} }
+  };
+  const container = document.getElementById('video-container');
+  let mode = { type: 'index' };
+  let registered = false;
+  if (!rendering) { container.style.cssText = 'position:absolute;inset:0;background:rgb(255,0,255)'; return; }
+  window.remotion_setBundleMode = (m) => {
+    mode = m;
+    const h = delayRender();
+    setTimeout(() => {
+      if (m.type === 'evaluation') registered = true;
+      if (m.type === 'composition') {
+        const props = JSON.parse(m.serializedResolvedPropsWithSchema);
+        const frames = {};
+        container.style.cssText = 'position:absolute;inset:0;background:rgb(0,0,0)';
+        const paint = (f) => {
+          const i = f + props.base;
+          container.style.background = 'rgb(' + (((i * 3) % 240) + 8) + ',' + (((i * 7) % 240) + 8) + ',' + (240 - ((i * 2) % 220)) + ')';
+        };
+        paint(0);
+        window.remotion_setFrame = (f, comp, attempt) => {
+          if (comp !== m.compositionName || attempt !== 1) throw new Error('bad setFrame args');
+          const id = delayRender();
+          requestAnimationFrame(() => { paint(f); continueRender(id); });
+        };
+      }
+      requestAnimationFrame(() => continueRender(h));
+    }, 20);
+  };
+  window.remotion_getCompositionNames = () => {
+    if (!registered) throw new Error('Unexpectedly did not have a CompositionManager');
+    return Object.keys(comps);
+  };
+  window.remotion_calculateComposition = async (id) => {
+    const c = comps[id];
+    const inputProps = JSON.parse(window.remotion_inputProps || '{}');
+    return { ...c, id, serializedResolvedPropsWithCustomSchema: JSON.stringify({ ...c.defaultProps, ...inputProps }) };
+  };
+})();
+</script></body></html>`);
+
+  // A HyperFrames composition as \`hyperframes init\` writes it: it registers a paused GSAP-style
+  // timeline in window.__timelines without creating it (HyperFrames' runtime normally does), and
+  // a .clip that is only visible from 0.5 s to 0.8 s.
+  hfCompositionHtml = path.join(tmpDir, 'hf-composition.html');
+  fs.writeFileSync(hfCompositionHtml, `<!doctype html>
+<html><head><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}
+#bg{position:absolute;inset:0}#late{position:absolute;left:0;top:0;width:50%;height:50%;background:#fff}</style></head>
+<body><div id="root" data-composition-id="main" data-start="0" data-duration="1">
+<div id="bg"></div><div id="late" class="clip" data-start="0.5" data-duration="0.3"></div></div>
+<script>
+  const bg = document.getElementById('bg');
+  const tl = { t: 0, pause() {}, totalTime(t) {
+    const i = Math.round(t * ${FPS});
+    bg.style.background = 'rgb(' + (((i * 3) % 240) + 8) + ',' + (((i * 7) % 240) + 8) + ',' + (240 - ((i * 2) % 220)) + ')';
+  } };
+  window.__timelines["main"] = tl;
 </script></body></html>`);
 
   readySeekHtml = path.join(tmpDir, 'ready-seek.html');
@@ -510,6 +592,49 @@ describe('seek2mp4 render integration', () => {
       assert.ok(Math.abs(r - (((i * 3) % 240) + 8)) <= 4, `adapter frame ${i} R=${r}`);
       assert.ok(Math.abs(g - (((i * 7) % 240) + 8)) <= 4, `adapter frame ${i} G=${g}`);
       assert.ok(Math.abs(b - (240 - ((i * 2) % 220))) <= 4, `adapter frame ${i} B=${b}`);
+    }
+  });
+
+  it('drives a Remotion bundle with the render protocol: composition choice, props, delayRender', async () => {
+    // Two compositions and none chosen: a clear error instead of rendering the Studio UI.
+    await assert.rejects(
+      render({ entry: remotionBundleHtml, output: path.join(tmpDir, 'rb-none.mp4'), width: W, height: H, fps: 30, duration: 1, workers: 1 }),
+      /2 compositions \(Swatch, Other\)\. Choose one with --composition/
+    );
+    await assert.rejects(
+      render({ entry: remotionBundleHtml, output: path.join(tmpDir, 'rb-size.mp4'), width: W, height: H, fps: 30, duration: 1, workers: 1, remotion: { composition: 'Other' } }),
+      /"Other" is 640x360; render it with --width 640 --height 360/
+    );
+    const out = path.join(tmpDir, 'rb.mp4');
+    // 60 fps output of a 30 fps composition: output frame i shows composition frame floor(i / 2).
+    const res = await render({
+      entry: remotionBundleHtml, output: out, width: W, height: H, fps: 60, duration: 1, workers: 2, segmentSeconds: 0.5,
+      remotion: { composition: 'Swatch', props: { base: 5 } }
+    });
+    assert.equal(res.frames, 60);
+    const decoded = decodeRgbFrames(out, W, H);
+    for (const i of [0, 1, 2, 31, 59]) {
+      const c = Math.floor(i / 2) + 5;
+      const [r, g, b] = sampleCenterRgb(decoded.buf, i, W, H);
+      assert.ok(Math.abs(r - (((c * 3) % 240) + 8)) <= 4 && Math.abs(g - (((c * 7) % 240) + 8)) <= 4
+        && Math.abs(b - (240 - ((c * 2) % 220))) <= 4, `bundle frame ${i}: expected composition frame ${c - 5} (+5), got ${r},${g},${b}`);
+    }
+  });
+
+  it('drives a HyperFrames composition without its runtime: __timelines and clip windows', async () => {
+    const out = path.join(tmpDir, 'hf-comp.mp4');
+    await render({ entry: hfCompositionHtml, output: out, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    const decoded = decodeRgbFrames(out, W, H);
+    const at = (i, x, y) => { const o = i * decoded.frameSize + (y * W + x) * 3; return [decoded.buf[o], decoded.buf[o + 1], decoded.buf[o + 2]]; };
+    for (const i of [0, 10, 29]) {
+      const [r, g, b] = at(i, (W * 3) >> 2, (H * 3) >> 2);
+      assert.ok(Math.abs(r - (((i * 3) % 240) + 8)) <= 4 && Math.abs(g - (((i * 7) % 240) + 8)) <= 4
+        && Math.abs(b - (240 - ((i * 2) % 220))) <= 4, `timeline frame ${i} got ${r},${g},${b}`);
+    }
+    // The clip covers 0.5-0.8 s: frames 15..23 at 30 fps.
+    for (const [i, visible] of [[14, false], [15, true], [23, true], [24, false]]) {
+      const [r, g, b] = at(i, W >> 3, H >> 3);
+      assert.equal(r > 240 && g > 240 && b > 240, visible, `clip visibility at frame ${i}: ${r},${g},${b}`);
     }
   });
 

@@ -24,6 +24,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `workers` | `--workers` | auto | Parallel workers. The default scales with CPU cores (`cores / 2`, at most 4) and with the number of NVENC engines |
 | `segmentSeconds` | `--segment-seconds` | `2` | Segment length in seconds, or `'auto'`: split MP4 file renders evenly across workers (frame counts differ by at most 1); live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'` or `'hyperframes'` ([pages](pages.md#pages-without-windowseek)) |
+| `remotion` | `--composition`, `--props` | — | Remotion bundles: `{ composition, props }`. `--props` takes JSON or a `.json` file ([pages](pages.md#remotion)) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'`, `'amf'` or `'x264'` |
 | `preset` | `--preset` | `'balanced'` | `'fast'` (NVENC P1, OFA fast / QSV `veryfast` / AMF `speed`), `'balanced'` (P2 + AQ / `medium` / `balanced`), `'quality'` (P6 + AQ / `veryslow` / `quality`) |
 | `qp` | `--qp` | `11` (NVENC), `14` (QSV, AMF) | Constant QP. Lower values mean larger files and higher quality. On NVENC, QP ≤ 12 also encodes faster than QP 13–14 ([research, round 15](PERFORMANCE-RESEARCH.md#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11)) |

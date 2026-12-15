@@ -180,6 +180,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
         blurMode: reqOpts.blurMode,
         workers: reqOpts.workers,
         seek: reqOpts.seek,
+        remotion: reqOpts.remotion,
         atlas: reqOpts.atlas,
         encoder: reqOpts.encoder,
         preset: reqOpts.preset,
@@ -192,6 +193,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
     const res = await renderer.render({
       entry: reqOpts.entry,
       seek: reqOpts.seek,
+      remotion: reqOpts.remotion,
       output: reqOpts.output,
       format: reqOpts.format,
       duration: reqOpts.duration,

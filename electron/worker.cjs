@@ -84,6 +84,12 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (!fn) return { ok: false, error: 'no handler' };
   return await fn(req);
 });
+// The seek mode of the page each source window is loading. preload.cjs reads it synchronously,
+// before page scripts run, to set up Remotion/HyperFrames host globals (page-hosts.cjs).
+const pageSeekModes = new Map();
+ipcMain.on('seek2mp4-page-config', (ev) => {
+  ev.returnValue = pageSeekModes.get(ev.sender.id) || null;
+});
 
 // Slots of one host take turns for their first warm-up. Twice, when two slots started their
 // first segment within ~30 ms of each other, one page's compositor stopped producing frames for
@@ -465,6 +471,7 @@ async function runWorkerSlot(slotId) {
     const hostUrl = pathToFileURL(path.join(__dirname, 'atlas.html')).href + '?' + new URLSearchParams({
       cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: targetUrl
     }).toString();
+    pageSeekModes.set(wc.id, targetSeekMode || 'auto');
     await wc.loadURL(hostUrl);
     await wc.executeJavaScript(`(async () => {
       await window.__atlasLoaded;
@@ -474,7 +481,7 @@ async function runWorkerSlot(slotId) {
       }
       return 1;
     })()`);
-    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto' });
+    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
       for (const f of window.__atlasCells) {
@@ -503,7 +510,7 @@ async function runWorkerSlot(slotId) {
       return 1;
     })()`);
     const css =
-      `html{width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
+      `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
       + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
       + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
     await wc.executeJavaScript(`(() => {
@@ -529,6 +536,7 @@ async function runWorkerSlot(slotId) {
     currentUrl = targetUrl;
     currentSeekMode = targetSeekMode || 'auto';
     if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
+    pageSeekModes.set(wc.id, currentSeekMode);
     await wc.loadURL(targetUrl);
     await wc.executeJavaScript(`(async () => {
       if (window.ready && typeof window.ready.then === 'function') {
@@ -539,7 +547,9 @@ async function runWorkerSlot(slotId) {
 
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
-      mode: currentSeekMode || 'auto'
+      mode: currentSeekMode || 'auto',
+      width: W,
+      height: H
     });
     const tryInstallAdapter = () => wc.executeJavaScript(
       'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
@@ -568,7 +578,7 @@ async function runWorkerSlot(slotId) {
     })()`);
 
     const css =
-      `html{width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
+      `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
       + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
       + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
     await wc.insertCSS(css);
@@ -1099,6 +1109,7 @@ async function runWorkerSlot(slotId) {
   // Skip slow executeJavaScript + BrowserWindow teardown; app.exit(0) runs immediately after slots finish.
   try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
   nativeVideoHandlers.delete(wc.id);
+  pageSeekModes.delete(wc.id);
   activeCleanups.delete(cleanupSlot);
 }
 

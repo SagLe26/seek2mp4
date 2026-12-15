@@ -86,4 +86,5 @@ Both keep RAM and VRAM in use while alive. Output is byte-identical to cold rend
 - **Windows only**, with a hardware D3D11 GPU. The fast path is verified on NVIDIA. There is no CPU-only fallback.
 - **Electron 45.0.0 only:** the offscreen `sharedTexture` API is experimental and may change.
 - **`100vh` is one pixel too tall** ([pages](pages.md#layout-caveats)).
+- **Remotion:** no `<OffthreadVideo>` or page audio. **HyperFrames:** no media clips ([pages](pages.md#pages-without-windowseek)).
 - **H.264 only;** no HEVC/AV1 output yet.
