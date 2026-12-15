@@ -55,6 +55,20 @@ function installErrorCause(stderr: string): string {
   return (errLine || lines[lines.length - 1] || '').slice(0, 300);
 }
 
+/** Pinned Electron version and whether its runtime binary is already downloaded (no network, no spawn). */
+export function electronRuntimeStatus(): { version: string; installed: boolean } {
+  if (process.env.ELECTRON_OVERRIDE_DIST_PATH) return { version: 'override', installed: true };
+  const require = createRequire(import.meta.url);
+  const pkgJsonPath = require.resolve('electron/package.json');
+  const { version } = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { version: string };
+  return { version, installed: electronRuntimeInstalled(path.dirname(pkgJsonPath), version) };
+}
+
+/** Root folder of this seek2mp4 install (the folder holding package.json, dist/ and electron/). */
+export function packageRoot(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+}
+
 /**
  * Downloads the pinned Electron runtime into node_modules/electron/dist if it is missing
  * (about 160 MB, once). Resolves true when a download happened.

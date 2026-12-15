@@ -700,3 +700,37 @@ describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => 
     }
   });
 });
+
+describe('render preflight (setup state)', () => {
+  const cli = path.join(root, 'dist', 'cli.js');
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+  const electronVersion = JSON.parse(fs.readFileSync(require.resolve('electron/package.json'), 'utf8')).version;
+  const run = (statePath) => spawnSync(process.execPath, [
+    cli, 'render', path.join(root, 'examples', 'dom-motion.html'), '-o', path.join(os.tmpdir(), 'seek2mp4-preflight-never.mp4'),
+    '--width', '64', '--height', '64', '--fps', '30', '--duration', '1', '--daemon'
+  ], { encoding: 'utf8', windowsHide: true, env: { ...process.env, SEEK2MP4_SETUP_STATE: statePath, SEEK2MP4_SKIP_SETUP_CHECK: '' } });
+
+  it('refuses to render with exit code 3 when setup has not run', () => {
+    const r = run(path.join(os.tmpdir(), `seek2mp4-no-state-${process.pid}.json`));
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /Error \[SETUP_REQUIRED\]: seek2mp4 has not been set up/);
+  });
+
+  it('refuses to render when seek2mp4 or Electron changed since setup', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-state-'));
+    try {
+      const statePath = path.join(dir, 'state.json');
+      const base = { v: 1, packageVersion: pkgVersion, electronVersion, gpuRenderer: '', nvidiaGpus: [], nvenc: false, nvof: false, ffmpeg: null, checkedAt: '' };
+      fs.writeFileSync(statePath, JSON.stringify({ ...base, packageVersion: '0.0.0-old' }));
+      let r = run(statePath);
+      assert.equal(r.status, 3, r.stderr);
+      assert.match(r.stderr, /seek2mp4 was updated since the last setup/);
+      fs.writeFileSync(statePath, JSON.stringify({ ...base, electronVersion: '1.0.0' }));
+      r = run(statePath);
+      assert.equal(r.status, 3, r.stderr);
+      assert.match(r.stderr, /Electron runtime (changed|is missing)/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

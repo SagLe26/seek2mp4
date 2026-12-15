@@ -1,7 +1,10 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { render, renderStream, type AudioOption, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
-import { setup } from './setup.js';
+import { applyGpuPreference, checkSetup, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
+import { packageRoot } from './env.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -15,13 +18,22 @@ function selfCommand(): string {
 
 function printUsage(): void {
   console.log(`Usage:
-  seek2mp4 setup [--ffmpeg <path>]
+  seek2mp4 setup [--ffmpeg <path>] [--json] [--apply|--revert gpu-preference]
+  seek2mp4 skill [--path] [skills add options, e.g. -a claude-code -g -y]
+  seek2mp4 bench [options]        (seek2mp4 bench --help)
   seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> --fps <fps> --duration <sec> [options]
   seek2mp4 daemon <start|status|stop> [--idle-ms <ms>]
 
 Commands:
-  setup                       Download the Electron runtime (about 160 MB, once) and check
-                              Node.js, ffmpeg and the GPU. Run it once after installing.
+  setup                       Download the Electron runtime (about 160 MB, once), check Node.js,
+                              the GPU, NVENC/NVOF and ffmpeg, and render a 1 s self-test.
+                              Run it once after installing; "render" refuses to start until it passes.
+                              --json prints the checks for AI agents. Fixes that change the machine
+                              are never applied on their own: each one lists its command and trade-off.
+  skill                       Install the seek2mp4 agent skill with the skills CLI (npx skills add):
+                              it asks which agents (Claude Code, Codex, Cursor, ...) and whether to
+                              install for this project or globally. --path prints the skill folder.
+  bench                       Benchmark this machine on the bundled 15 s 1080p60 motion-reel page.
   render                      Render an HTML page that defines window.seek(t) to MP4.
 
 Render options:
@@ -55,13 +67,17 @@ Render options:
 }
 
 function parseArgs(argv: string[]) {
-  if (argv.length === 0 || argv.includes('-h') || argv.includes('--help')) {
+  // skill/bench pass their arguments (including --help) through to the tool they wrap.
+  const passThrough = argv[0] === 'skill' || argv[0] === 'bench';
+  if (argv.length === 0 || (!passThrough && (argv.includes('-h') || argv.includes('--help')))) {
     printUsage();
     process.exit(0);
   }
   const cmd = argv[0];
+  if (cmd === 'skill') return { cmd: 'skill', args: argv.slice(1) } as const;
+  if (cmd === 'bench') return { cmd: 'bench', args: argv.slice(1) } as const;
   if (cmd !== 'render' && cmd !== 'setup' && cmd !== 'daemon') {
-    console.error(`Unknown command "${cmd}". Expected "render", "setup", or "daemon".`);
+    console.error(`Unknown command "${cmd}". Expected "setup", "render", "skill", "bench" or "daemon".`);
     printUsage();
     process.exit(1);
   }
@@ -77,11 +93,20 @@ function parseArgs(argv: string[]) {
 
   if (cmd === 'setup') {
     let ffmpegPath: string | undefined;
+    let json = false;
+    let apply: string | undefined;
+    let revert: string | undefined;
     for (let i = 1; i < argv.length; i++) {
       if (argv[i] === '--ffmpeg' && i + 1 < argv.length) ffmpegPath = argv[++i];
-      else throw new Error(`"setup" only accepts --ffmpeg <path> (got "${argv[i]}").`);
+      else if (argv[i] === '--json') json = true;
+      else if (argv[i] === '--apply' && i + 1 < argv.length) apply = argv[++i];
+      else if (argv[i] === '--revert' && i + 1 < argv.length) revert = argv[++i];
+      else throw new Error(`"setup" accepts --ffmpeg <path>, --json, --apply <fix> and --revert <fix> (got "${argv[i]}").`);
     }
-    return { cmd, ffmpegPath } as const;
+    for (const fix of [apply, revert]) {
+      if (fix !== undefined && fix !== 'gpu-preference') throw new Error(`Unknown fix "${fix}". Known fixes: gpu-preference.`);
+    }
+    return { cmd, ffmpegPath, json, apply, revert } as const;
   }
 
   let entry = '';
@@ -194,13 +219,34 @@ async function main(): Promise<void> {
   try {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.cmd === 'setup') {
-      console.log('seek2mp4 setup');
-      const ok = await setup({ ffmpegPath: opts.ffmpegPath });
+      const say = opts.json ? (l: string) => process.stderr.write(l + '\n') : (l: string) => console.log(l);
+      if (opts.revert) {
+        say(`Removed the Windows GPU preference for ${revertGpuPreference()}.`);
+        process.exit(0);
+      }
+      if (opts.apply) say(`Set the Windows GPU preference to "High performance" for ${applyGpuPreference()}.`);
+      if (!opts.json) console.log('seek2mp4 setup');
+      const report = await runSetup({ ffmpegPath: opts.ffmpegPath, log: say });
       const self = selfCommand();
-      console.log(ok
-        ? `\nReady. Next: ${self} render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3`
-        : `\nNot ready: fix the FAIL items above, then run "${self} setup" again.`);
-      process.exit(ok ? 0 : 1);
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+      } else {
+        printSetupReport(report);
+        const pending = report.checks.filter((c) => c.fix);
+        console.log(report.ok
+          ? `\nReady. Next: ${self} render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3`
+          : `\nNot ready: fix the "fail" items above, then run "${self} setup" again.`);
+        if (pending.length > 0) {
+          console.log('Fixes listed above change this machine, so seek2mp4 does not run them on its own. Read the trade-off first.');
+        }
+      }
+      process.exit(report.ok ? 0 : 1);
+    }
+    if (opts.cmd === 'skill') {
+      process.exit(await installSkill(opts.args));
+    }
+    if (opts.cmd === 'bench') {
+      process.exit(await runChild(process.execPath, [path.join(packageRoot(), 'scripts', 'bench.mjs'), ...opts.args], false));
     }
     if (opts.cmd === 'daemon') {
       if (opts.action === '_serve') {
@@ -221,6 +267,7 @@ async function main(): Promise<void> {
       console.log(st.running ? JSON.stringify(st) : 'seek2mp4 daemon is not running.');
       return;
     }
+    checkSetup({ gpu: !opts.daemon });
     if (opts.output === '-') {
       if (opts.format === 'mp4') {
         throw new Error('Streaming to stdout ("-o -") requires --format fmp4 (omit --format or pass --format fmp4).');
@@ -252,9 +299,48 @@ async function main(): Promise<void> {
     );
     if (opts.stats) printStats(res);
   } catch (err) {
+    if (err instanceof SetupRequiredError) {
+      console.error(`Error [${err.code}]: ${err.message}`);
+      process.exit(3);
+    }
     console.error('Error:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   }
+}
+
+function runChild(cmd: string, args: string[], shell: boolean): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: 'inherit', shell, windowsHide: false });
+    child.on('error', (err) => { console.error(`Error: could not start ${cmd}: ${err.message}`); resolve(1); });
+    child.on('close', (code) => resolve(code ?? 1));
+  });
+}
+
+// The skills CLI (https://skills.sh, npm "skills") needs Node.js >= 22.20.
+const SKILLS_CLI_NODE = [22, 20] as const;
+
+async function installSkill(args: string[]): Promise<number> {
+  const skillDir = path.join(packageRoot(), 'skills', 'seek2mp4');
+  if (!fs.existsSync(path.join(skillDir, 'SKILL.md'))) {
+    console.error(`Error: the skill is missing from this install (${skillDir}).`);
+    return 1;
+  }
+  if (args.includes('--path')) {
+    console.log(skillDir);
+    return 0;
+  }
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < SKILLS_CLI_NODE[0] || (major === SKILLS_CLI_NODE[0] && minor < SKILLS_CLI_NODE[1])) {
+    console.error(`Error: the skills CLI needs Node.js >= ${SKILLS_CLI_NODE.join('.')} (this is ${process.versions.node}).`);
+    console.error(`Upgrade Node.js, or copy the folder printed by "${selfCommand()} skill --path" into your agent's skills folder.`);
+    return 1;
+  }
+  // Source is the skills/ folder of this install, so the skill always matches this seek2mp4 version.
+  // Without -a/-g/-y the skills CLI asks which agents to install for and whether to install globally.
+  const q = (a: string) => (/[\s"&|<>^%]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+  const cmd = ['npx', '-y', 'skills', 'add', path.join(packageRoot(), 'skills'), '--skill', 'seek2mp4', ...args].map(q).join(' ');
+  console.log(`> ${cmd}`);
+  return runChild(cmd, [], true);
 }
 
 void main();

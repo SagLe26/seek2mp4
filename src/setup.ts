@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   electronDir,
+  electronRuntimeStatus,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
+  packageRoot,
   resolveElectronBinary,
   resolveFfmpeg
 } from './env.js';
@@ -17,6 +19,7 @@ const MIN_NODE = [22, 12] as const;
 
 export interface SetupOptions {
   ffmpegPath?: string;
+  /** Progress lines (Electron download heartbeat). Default: stdout. */
   log?: (line: string) => void;
 }
 
@@ -106,68 +109,327 @@ function probeGpu(electronBin: string): Promise<string> {
   });
 }
 
-/**
- * Prefetches the Electron runtime and checks Node.js, ffmpeg and the GPU.
- * Returns true when this machine can render.
- */
-export async function setup(options: SetupOptions = {}): Promise<boolean> {
-  const log = options.log ?? ((l: string) => console.log(l));
-  let ok = true;
 
-  if (nodeVersionOk()) {
-    log(`  ok    Node.js ${process.versions.node}`);
-  } else {
-    log(`  warn  Node.js ${process.versions.node}: Electron 45 expects >= ${MIN_NODE.join('.')}. Install the current LTS from https://nodejs.org`);
+// ---------------------------------------------------------------------------------------------
+// Setup checks, setup state and render preflight.
+//
+// Rule: `setup` does on its own only what stays inside this seek2mp4 install and has no trade-off
+// (download the Electron runtime, probe the GPU, render a short self-test, write the state file).
+// Anything that changes the machine or trades something away is reported as a check with a `fix`
+// marked `consent: true`; the user (or their AI agent, after explaining the trade-off) runs it.
+// ---------------------------------------------------------------------------------------------
+
+export type CheckStatus = 'ok' | 'warn' | 'fail';
+
+export interface SetupFix {
+  /** Command that applies the fix. */
+  command: string;
+  /** True when the user must agree first (changes the machine or trades something away). */
+  consent: boolean;
+  /** What the command changes. */
+  scope: string;
+  /** How to undo it, when it can be undone. */
+  undo?: string;
+  /** What the user gives up or should know before agreeing. */
+  tradeoff: string;
+}
+
+export interface SetupCheck {
+  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'nvof' | 'ffmpeg' | 'self-test';
+  status: CheckStatus;
+  summary: string;
+  detail?: string;
+  fix?: SetupFix;
+}
+
+export interface SetupReport {
+  ok: boolean;
+  checks: SetupCheck[];
+  statePath: string;
+}
+
+interface SetupState {
+  v: 1;
+  packageVersion: string;
+  electronVersion: string;
+  gpuRenderer: string;
+  nvidiaGpus: string[];
+  nvenc: boolean;
+  nvof: boolean;
+  ffmpeg: string | null;
+  checkedAt: string;
+}
+
+const STATE_FILE = '.seek2mp4-setup.json';
+const GPU_PREF_KEY = 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences';
+
+/** Setup state file: `<install>/.seek2mp4-setup.json`, or SEEK2MP4_SETUP_STATE (e.g. for read-only installs). */
+export function setupStatePath(): string {
+  return process.env.SEEK2MP4_SETUP_STATE || path.join(packageRoot(), STATE_FILE);
+}
+
+function packageVersion(): string {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(packageRoot(), 'package.json'), 'utf8')).version || '0.0.0');
+  } catch {
+    return '0.0.0';
   }
+}
+
+function selfCmd(): string {
+  const script = process.argv[1] || '';
+  if (!script || script.split(/[\\/]/).includes('node_modules')) return 'seek2mp4';
+  const rel = path.relative(process.cwd(), script) || script;
+  return `node ${/\s/.test(rel) ? `"${rel}"` : rel}`;
+}
+
+function isNvidiaRenderer(renderer: string): boolean {
+  return /nvidia/i.test(renderer);
+}
+
+// Windows per-app GPU preference ("Settings > System > Display > Graphics"), scoped to one exe.
+function readGpuPreference(exe: string): string | null {
+  const r = spawnSync('reg', ['query', GPU_PREF_KEY, '/v', exe], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (r.status !== 0) return null;
+  const line = (r.stdout || '').split(/\r?\n/).find((l) => /REG_SZ/.test(l));
+  return line ? line.replace(/^.*REG_SZ\s+/, '').trim() : null;
+}
+
+/**
+ * Makes Windows run seek2mp4's own Electron runtime on the high-performance (NVIDIA) GPU on
+ * laptops with two GPUs. Only this electron.exe is affected; other apps keep their setting.
+ */
+export function applyGpuPreference(): string {
+  const exe = resolveElectronBinary();
+  const prev = readGpuPreference(exe);
+  const parts = (prev || '').split(';').map((p) => p.trim()).filter((p) => p && !/^GpuPreference=/i.test(p));
+  const value = [...parts, 'GpuPreference=2', ''].join(';');
+  const r = spawnSync('reg', ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', value, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (r.status !== 0) throw new Error(`Could not set the Windows GPU preference: ${(r.stderr || r.stdout || '').trim()}`);
+  return exe;
+}
+
+/** Removes the per-app GPU preference that applyGpuPreference() set. */
+export function revertGpuPreference(): string {
+  const exe = resolveElectronBinary();
+  const prev = readGpuPreference(exe);
+  if (prev === null) return exe;
+  const parts = prev.split(';').map((p) => p.trim()).filter((p) => p && !/^GpuPreference=/i.test(p));
+  const r = parts.length === 0
+    ? spawnSync('reg', ['delete', GPU_PREF_KEY, '/v', exe, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
+    : spawnSync('reg', ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', [...parts, ''].join(';'), '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (r.status !== 0) throw new Error(`Could not remove the Windows GPU preference: ${(r.stderr || r.stdout || '').trim()}`);
+  return exe;
+}
+
+// Renders one short frame sequence end to end (Electron + GPU + encoder + muxer) into a temp file.
+async function selfTest(ffmpegPath?: string): Promise<{ ms: number; encoder: string }> {
+  const { render } = await import('./index.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-selftest-'));
+  try {
+    const page = path.join(tmpDir, 'page.html');
+    fs.writeFileSync(page, '<!doctype html><html><body style="margin:0;background:#111">'
+      + '<div id="b" style="position:absolute;width:64px;height:64px;background:#4af"></div>'
+      + '<script>window.seek=(t)=>{document.getElementById("b").style.transform="translateX("+(t*200)+"px)"};'
+      + 'window.ready=Promise.resolve();</script></body></html>');
+    const out = path.join(tmpDir, 'out.mp4');
+    const res = await render({ entry: page, output: out, width: 320, height: 180, fps: 30, duration: 1, workers: 1, ffmpegPath });
+    if (!fs.existsSync(out) || fs.statSync(out).size === 0) throw new Error('self-test produced an empty file');
+    return { ms: res.wallMs, encoder: res.encoder };
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
+ * Prefetches the Electron runtime, checks Node.js, the GPU (and which adapter Chromium renders
+ * on), NVENC/NVOF and ffmpeg, renders a 1 s self-test and, when everything needed passes, writes
+ * the setup state that `seek2mp4 render` checks before rendering.
+ */
+export async function runSetup(options: SetupOptions = {}): Promise<SetupReport> {
+  const log = options.log ?? ((l: string) => console.log(l));
+  const checks: SetupCheck[] = [];
+  const self = selfCmd();
+  const statePath = setupStatePath();
+
+  checks.push(nodeVersionOk()
+    ? { id: 'node', status: 'ok', summary: `Node.js ${process.versions.node}` }
+    : {
+        id: 'node', status: 'warn',
+        summary: `Node.js ${process.versions.node}: Electron 45 expects >= ${MIN_NODE.join('.')}`,
+        fix: { command: 'winget install --id OpenJS.NodeJS.LTS -e', consent: true, scope: 'Installs or upgrades Node.js for the whole user account', tradeoff: 'Other Node.js projects on this machine will also use the new version.' }
+      });
 
   let electronBin = '';
   try {
     const downloaded = await ensureElectronRuntime((l) => log('        ' + l.replace(/^seek2mp4: /, '')));
     electronBin = resolveElectronBinary();
-    log(`  ok    Electron runtime ${downloaded ? 'downloaded' : 'already installed'} (${electronBin})`);
+    checks.push({ id: 'electron', status: 'ok', summary: `Electron runtime ${downloaded ? 'downloaded' : 'already installed'}`, detail: electronBin });
   } catch (err) {
-    ok = false;
-    log(`  FAIL  Electron runtime\n${indent(errorMessage(err))}`);
+    checks.push({ id: 'electron', status: 'fail', summary: 'Electron runtime could not be downloaded', detail: errorMessage(err) });
   }
 
-  try {
-    const ffmpegBin = resolveFfmpeg(options.ffmpegPath);
-    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(ffmpegBin);
-    const nvenc = nvencListed && probeNvenc(ffmpegBin);
-    const qsv = qsvListed && probeQsv(ffmpegBin);
-    const amf = amfListed && probeAmf(ffmpegBin);
-    if (!x264 && !nvenc && !qsv && !amf) {
-      ok = false;
-      log(`  FAIL  ffmpeg ${version} (${ffmpegBin}) has no working H.264 encoder (libx264/h264_nvenc/h264_qsv/h264_amf).`);
-      log('        Use a full build such as gyan.dev "release essentials": https://www.gyan.dev/ffmpeg/builds/');
-    } else {
-      log(`  ok    ffmpeg ${version} (${ffmpegBin})`);
-      log(
-        `        encoders: h264_nvenc ${nvenc ? 'yes' : nvencListed ? 'no (driver/GPU)' : 'no'}, `
-        + `h264_qsv ${qsv ? 'yes' : qsvListed ? 'no (Intel iGPU)' : 'no'}, `
-        + `h264_amf ${amf ? 'yes' : amfListed ? 'no (AMD GPU)' : 'no'}, `
-        + `libx264 ${x264 ? 'yes' : 'no'}`
-      );
-    }
-  } catch (err) {
-    ok = false;
-    log(`  FAIL  ffmpeg\n${indent(errorMessage(err))}`);
-  }
-
+  const caps = getGpuCapabilities();
+  const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
+  let renderer = '';
   if (electronBin) {
     try {
-      const renderer = await probeGpu(electronBin);
-      log(`  ok    GPU ${renderer}`);
-      const caps = getGpuCapabilities();
-      if (caps.nvencAvailable || caps.nvofAvailable || caps.nvencEngines > 0) {
-        const nvofText = caps.nvofAvailable ? `yes (API ${caps.nvofApiVersion || 'ok'})` : 'no';
-        log(`        hardware: NVENC engines ${caps.nvencEngines} (${caps.nvencEnginesSource}), NVOF optical flow ${nvofText}`);
-      }
+      renderer = await probeGpu(electronBin);
+      checks.push({ id: 'gpu', status: 'ok', summary: `GPU ${renderer}` });
     } catch (err) {
-      ok = false;
-      log(`  FAIL  GPU\n${indent(errorMessage(err))}`);
+      checks.push({ id: 'gpu', status: 'fail', summary: 'No usable hardware GPU in Electron', detail: errorMessage(err) });
     }
   }
 
-  return ok;
+  // Laptops with an integrated GPU + NVIDIA: Windows may start Electron on the integrated GPU,
+  // which silently loses NVENC, NVOF and NVDEC.
+  const exe = electronBin;
+  const pref = exe ? readGpuPreference(exe) : null;
+  const gpuFix: SetupFix = {
+    command: `${self} setup --apply gpu-preference`,
+    consent: true,
+    scope: `Sets the Windows graphics preference of seek2mp4's own Electron runtime (${exe || 'electron.exe'}) to "High performance". No other app changes.`,
+    undo: `${self} setup --revert gpu-preference`,
+    tradeoff: 'Renders use the NVIDIA GPU: much faster, but it draws more power (shorter battery life while rendering).'
+  };
+  if (renderer && nvidiaGpus.length > 0 && !isNvidiaRenderer(renderer)) {
+    checks.push({
+      id: 'gpu-adapter', status: 'fail',
+      summary: `Electron renders on "${renderer}", not on the NVIDIA GPU (${nvidiaGpus.join(', ')})`,
+      detail: 'Direct NVENC, NVOF and NVDEC need Chromium and seek2mp4 on the NVIDIA GPU.'
+        + (pref ? ` Current Windows preference for this exe: "${pref}".` : ''),
+      fix: gpuFix
+    });
+  } else if (renderer && nvidiaGpus.length > 0) {
+    checks.push({ id: 'gpu-adapter', status: 'ok', summary: 'Electron renders on the NVIDIA GPU' });
+  }
+
+  if (caps.nvencAvailable) {
+    checks.push({ id: 'nvenc', status: 'ok', summary: `Direct NVENC: ${caps.nvencEngines} engine${caps.nvencEngines === 1 ? '' : 's'}` });
+    checks.push(caps.nvofAvailable
+      ? { id: 'nvof', status: 'ok', summary: `NVIDIA Optical Flow (--nvof) API ${caps.nvofApiVersion || 'ok'}` }
+      : { id: 'nvof', status: 'warn', summary: 'NVIDIA Optical Flow not available: --nvof will not work (needs RTX 20 series or newer and a current driver)' });
+  } else {
+    checks.push({
+      id: 'nvenc', status: 'warn',
+      summary: 'No NVIDIA NVENC: seek2mp4 falls back to ffmpeg (Intel QSV, AMD AMF or libx264), which is several times slower',
+      detail: nvidiaGpus.length > 0 ? 'An NVIDIA GPU is present: update the NVIDIA driver from https://www.nvidia.com/Download/index.aspx' : undefined
+    });
+  }
+
+  // ffmpeg is only needed without Direct NVENC (or for --encoder qsv|amf|x264).
+  let ffmpegBin: string | null = null;
+  const ffmpegFix: SetupFix = {
+    command: 'winget install --id Gyan.FFmpeg -e',
+    consent: true,
+    scope: 'Installs ffmpeg for the whole user account and adds it to PATH (open a new terminal afterwards)',
+    undo: 'winget uninstall --id Gyan.FFmpeg -e',
+    tradeoff: caps.nvencAvailable
+      ? 'Optional on this machine: only needed for --encoder qsv|amf|x264.'
+      : 'Required on this machine: without NVIDIA NVENC every render encodes through ffmpeg.'
+  };
+  try {
+    const bin = resolveFfmpeg(options.ffmpegPath);
+    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(bin);
+    const qsv = qsvListed && probeQsv(bin);
+    const amf = amfListed && probeAmf(bin);
+    const nvenc = nvencListed && probeNvenc(bin);
+    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
+    if (!x264 && !nvenc && !qsv && !amf) {
+      checks.push({
+        id: 'ffmpeg', status: caps.nvencAvailable ? 'warn' : 'fail',
+        summary: `ffmpeg ${version} has no working H.264 encoder`, detail: `${bin}\nUse a full build such as gyan.dev "release essentials".`, fix: ffmpegFix
+      });
+    } else {
+      ffmpegBin = bin;
+      checks.push({ id: 'ffmpeg', status: 'ok', summary: `ffmpeg ${version}`, detail: `${bin}\nencoders: ${encoders}` });
+    }
+  } catch (err) {
+    checks.push(caps.nvencAvailable
+      ? { id: 'ffmpeg', status: 'warn', summary: 'ffmpeg not found (optional with Direct NVENC; needed only for --encoder qsv|amf|x264)', fix: ffmpegFix }
+      : { id: 'ffmpeg', status: 'fail', summary: 'ffmpeg not found (required without NVIDIA NVENC)', detail: errorMessage(err), fix: ffmpegFix });
+  }
+
+  const blocking = checks.some((c) => c.status === 'fail');
+  if (!blocking) {
+    try {
+      const t = await selfTest(options.ffmpegPath);
+      checks.push({ id: 'self-test', status: 'ok', summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})` });
+    } catch (err) {
+      checks.push({ id: 'self-test', status: 'fail', summary: 'Self-test render failed', detail: errorMessage(err) });
+    }
+  }
+
+  const ok = !checks.some((c) => c.status === 'fail');
+  if (ok) {
+    const state: SetupState = {
+      v: 1,
+      packageVersion: packageVersion(),
+      electronVersion: electronRuntimeStatus().version,
+      gpuRenderer: renderer,
+      nvidiaGpus,
+      nvenc: caps.nvencAvailable,
+      nvof: caps.nvofAvailable,
+      ffmpeg: ffmpegBin,
+      checkedAt: new Date().toISOString()
+    };
+    try { fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n'); } catch {}
+  } else {
+    try { fs.rmSync(statePath, { force: true }); } catch {}
+  }
+  return { ok, checks, statePath };
+}
+
+/** Back-compatible wrapper: prints the checks and returns true when this machine can render. */
+export async function setup(options: SetupOptions = {}): Promise<boolean> {
+  const log = options.log ?? ((l: string) => console.log(l));
+  const report = await runSetup(options);
+  printSetupReport(report, log);
+  return report.ok;
+}
+
+export function printSetupReport(report: SetupReport, log: (line: string) => void = (l) => console.log(l)): void {
+  for (const c of report.checks) {
+    log(`  ${c.status.padEnd(4)}  ${c.summary}`);
+    if (c.detail) log(indent(c.detail));
+    if (c.fix) {
+      log(`        fix: ${c.fix.command}`);
+      log(`             changes: ${c.fix.scope}`);
+      log(`             trade-off: ${c.fix.tradeoff}`);
+      if (c.fix.undo) log(`             undo: ${c.fix.undo}`);
+    }
+  }
+}
+
+export class SetupRequiredError extends Error {
+  readonly code = 'SETUP_REQUIRED';
+}
+
+/**
+ * Cheap check run by `seek2mp4 render` before it starts Electron: the setup state exists and
+ * still matches this install (seek2mp4 and Electron versions, runtime on disk and, unless
+ * `gpu: false`, the NVIDIA GPUs).
+ * Throws SetupRequiredError otherwise. SEEK2MP4_SKIP_SETUP_CHECK=1 skips it.
+ */
+export function checkSetup(options: { gpu?: boolean } = {}): void {
+  if (process.env.SEEK2MP4_SKIP_SETUP_CHECK === '1') return;
+  const self = selfCmd();
+  const fail = (why: string) => {
+    throw new SetupRequiredError(`${why} Run "${self} setup" first (it is quick once the runtime is downloaded).`);
+  };
+  let state: SetupState;
+  try {
+    state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
+  } catch {
+    return fail('seek2mp4 has not been set up on this machine yet.');
+  }
+  if (state.v !== 1 || state.packageVersion !== packageVersion()) return fail('seek2mp4 was updated since the last setup.');
+  const rt = electronRuntimeStatus();
+  if (!rt.installed) return fail('The Electron runtime is missing.');
+  if (state.electronVersion !== rt.version) return fail('The Electron runtime changed since the last setup.');
+  // The GPU comparison loads the native addon (~200 ms the first time in a process). render()
+  // loads it anyway, so it is nearly free there; daemon renders skip it to keep the RPC fast.
+  if (options.gpu === false) return;
+  const now = getGpuCapabilities().gpus.map((g) => g.name).filter(Boolean);
+  if (now.join('|') !== (state.nvidiaGpus || []).join('|')) return fail('The NVIDIA GPUs changed since the last setup.');
 }

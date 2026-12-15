@@ -776,7 +776,7 @@ describe('seek2mp4 render integration', () => {
     const stdoutBuf = execFileSync(process.execPath, [
       cliPath, 'render', indexHtml, '-o', '-',
       '--width', String(W), '--height', String(H), '--fps', String(FPS), '--duration', '2', '--segment-seconds', '1', '--workers', '2'
-    ], { maxBuffer: 64 * 1024 * 1024 });
+    ], { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' } });
     fs.writeFileSync(outStdoutFmp4, stdoutBuf);
     assert.equal(sha256File(outStdoutFmp4), sha256File(outFmp4), 'CLI -o - stdout fMP4 must match renderStream() byte-for-byte');
   });
@@ -1225,7 +1225,7 @@ window.seek(0);
       path.join(repoRoot, 'dist', 'cli.js'), 'render', reelHtml,
       '-o', outCli, '--width', '360', '--height', '640', '--fps', '30', '--duration', '2',
       '--workers', '1', '--preset', 'fast', '--audio'
-    ], { encoding: 'utf8', windowsHide: true });
+    ], { encoding: 'utf8', windowsHide: true, env: { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' } });
     assert.equal(cli.status, 0, `CLI --audio failed: ${cli.stderr}`);
     assert.match(cli.stdout, /audio=mp4a/);
   });

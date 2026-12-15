@@ -5,3 +5,4 @@ dist/
 !examples/motion-reel/reel.mp4
 .agent-dispatch/
 test-results/
+.seek2mp4-setup.json

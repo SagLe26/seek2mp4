@@ -6,11 +6,28 @@ Expose `window.seek(t)` as a pure function of time `t` (in seconds) on any HTML 
 
 Each worker slot runs an offscreen Electron window whose D3D11 shared textures are opened zero-copy in-process by a native Direct3D 11 + HLSL Compute addon (`native/seek2mp4_gpu.node`, precompiled DXBC shaders, per-engine isolated `ID3D11Device`) for subframe or NVIDIA Hardware Optical Flow (`--nvof`) motion blur, seeded PCG3D dithering, and BT.709 TV-range NV12 packing — encoding directly in VRAM via NVIDIA NVENC (`nvEncodeAPI64.dll`) and streaming AVCC frames straight from C++ into the final `+faststart` `.mp4` (or live fragmented MP4 `renderStream()` / `-o -`) with zero `ffmpeg`, zero temp video files, and zero V8/TCP video copies. Non-NVIDIA GPUs, `--encoder x264`, or `SEEK2MP4_BACKEND=webgl` fall back cleanly to planar YUV420p / WebGL2 `acc.html` + `ffmpeg`.
 
+## Install with your AI agent
+
+Paste this into Claude Code, Codex, Cursor or any coding agent running on the Windows machine:
+
+```text
+Install seek2mp4 for me: run `npx -y github:TongDucThanhNam/seek2mp4 setup --json`, explain each check to me,
+and before running any fix it lists, tell me what it changes and what I give up. Then run
+`npx -y github:TongDucThanhNam/seek2mp4 skill` so you know how to use seek2mp4 next time.
+```
+
+- `setup` does everything that stays inside the seek2mp4 install on its own: it downloads Electron (about 160 MB, once), checks Node.js, the GPU (and that Electron renders on the NVIDIA GPU), NVENC/NVOF and ffmpeg, and renders a 1 s self-test.
+- Anything that changes the machine is only listed, never run. Each fix comes with its command, what it changes, the trade-off and how to undo it. Examples: setting the Windows graphics preference of seek2mp4's own `electron.exe` to the NVIDIA GPU (`setup --apply gpu-preference`), or installing ffmpeg.
+- `render` refuses to start (exit code 3, `Error [SETUP_REQUIRED]`) until setup has passed, and again after seek2mp4, Electron or the GPU changes.
+- `skill` installs the seek2mp4 agent skill ([`skills/seek2mp4/SKILL.md`](skills/seek2mp4/SKILL.md)) through the [skills CLI](https://skills.sh) (`npx skills add`, Node.js `>= 22.20`). It asks which agents to install for and whether to install for the project or globally; an agent can pass the user's choice directly, for example `skill -a claude-code -g -y`. `skill --path` prints the skill folder for a manual copy.
+
+Once seek2mp4 is on npm, the commands become `npx -y seek2mp4 setup` and `npx -y seek2mp4 skill`.
+
 ## Quick start (Windows)
 
-You need Windows 10 or 11 with a hardware GPU, Node.js `>= 22.12` and ffmpeg. seek2mp4 is not published to npm yet, so you build it from this repository. Every command in this README is a single line, so it pastes into PowerShell, cmd.exe or Git Bash alike.
+You need Windows 10 or 11 with a hardware GPU and Node.js `>= 22.12`. ffmpeg is only needed without an NVIDIA GPU (or for `--encoder qsv|amf|x264`). seek2mp4 is not published to npm yet, so you build it from this repository. Every command in this README is a single line, so it pastes into PowerShell, cmd.exe or Git Bash alike.
 
-### 1. Install Node.js, ffmpeg and git
+### 1. Install Node.js, git and (optionally) ffmpeg
 
 With winget:
 
@@ -41,13 +58,12 @@ Open a **new** terminal afterwards so it sees the updated `PATH` and variables, 
 git clone https://github.com/TongDucThanhNam/seek2mp4.git
 cd seek2mp4
 npm install
-npm run build
 node dist/cli.js setup
 ```
 
-Without git: download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into the extracted `seek2mp4-main` folder and run the last three commands.
+Without git: download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into the extracted `seek2mp4-main` folder and run the last two commands.
 
-`npm install` does not download Electron (Electron 45 has no install script). `setup` downloads the Electron runtime seek2mp4 renders with (about 160 MB, once), then checks Node.js, ffmpeg (and whether it has `h264_nvenc` and `libx264`) and that the GPU is usable. Run it while online: later renders reuse the runtime. If you skip it, the first render downloads the runtime instead. Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` first; if github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
+`npm install` also builds `dist/` (the `prepare` script) but does not download Electron (Electron 45 has no install script). `setup` downloads the Electron runtime seek2mp4 renders with (about 160 MB, once), checks Node.js, the GPU and which adapter Electron renders on, NVENC/NVOF and ffmpeg, and renders a 1 s self-test. Run it while online. `render` does not start until setup has passed; run setup again after updating seek2mp4 or changing the GPU. Fixes that would change the machine are printed with their trade-off and never run on their own. Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` first; if github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
 
 ### 3. Write a page
 
@@ -75,13 +91,13 @@ Save this as `page.html` in the same folder:
 node dist/cli.js render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
-`examples/` includes the default real-world self-benchmark (`examples/motion-reel/index.html`, a 15 s 1080p60 showcase page with embedded H.264 `<video>`, live timeline UI, and Google Fonts) plus two synthetic pages (`dom-motion.html`, `canvas.html`). Run `npm run bench` to benchmark your machine immediately. Elsewhere in this README, `seek2mp4 <command>` means `node dist/cli.js <command>` run from the seek2mp4 folder.
+`examples/` includes the default real-world self-benchmark (`examples/motion-reel/index.html`, a 15 s 1080p60 showcase page with embedded H.264 `<video>`, live timeline UI, and Google Fonts) plus two synthetic pages (`dom-motion.html`, `canvas.html`). Run `node dist/cli.js bench` (or `seek2mp4 bench` from an npm install) to benchmark your machine immediately. Elsewhere in this README, `seek2mp4 <command>` means `node dist/cli.js <command>` run from the seek2mp4 folder.
 
 ## Requirements
 
 - **Node.js** `>= 22.12` (required by Electron 45)
 - **OS & GPU**: **Windows with a D3D11 hardware GPU** only. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
-- **ffmpeg (optional on NVIDIA GPUs)**: Direct NVENC renders — including `--audio` AAC/MP4 pass-through muxing — stream straight to `.mp4` / `fMP4` with zero `ffmpeg`. Install `ffmpeg` separately (never bundled) if you use `--encoder qsv|amf|x264`, non-NVIDIA GPUs, or `SEEK2MP4_MUX=ffmpeg`; pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
+- **ffmpeg (optional on NVIDIA GPUs; `setup` only warns when it is missing there)**: Direct NVENC renders — including `--audio` AAC/MP4 pass-through muxing — stream straight to `.mp4` / `fMP4` with zero `ffmpeg`. Install `ffmpeg` separately (never bundled) if you use `--encoder qsv|amf|x264`, non-NVIDIA GPUs, or `SEEK2MP4_MUX=ffmpeg`; pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
 - **Hardware encoders (optional)**: `encoder: 'auto'` prioritizes NVIDIA Direct NVENC (`nvenc`) → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → CPU `libx264`.
 - **Electron runtime**: downloaded on first use (about 160 MB), by `setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
 
@@ -285,7 +301,7 @@ How these numbers were reached (every bottleneck, the probe that exposed it, the
 
 ### Self-benchmark (default workload)
 
-Run the built-in real-world benchmark (`examples/motion-reel/index.html`: 15 s of `1920x1080 @ 60 fps` = 900 frames combining an embedded H.264 `<video>`, synced scene-timeline DOM animations, and web fonts — rendered directly with zero changes to the page):
+Run the built-in real-world benchmark with `seek2mp4 bench` (or `npm run bench` from a source checkout). It renders `examples/motion-reel/index.html` (15 s of `1920x1080 @ 60 fps` = 900 frames combining an embedded H.264 `<video>`, synced scene-timeline DOM animations, and web fonts — rendered directly with zero changes to the page):
 
 ```powershell
 npm run bench
@@ -297,7 +313,7 @@ Pass options after `--` to test different worker counts, motion blur, or save th
 npm run bench -- --workers 4 --subframes 4 -o motion-reel-out.mp4
 ```
 
-On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_NVENC_TUNING=hq|ll|ull`, `SEEK2MP4_NVOF_PERF=slow|medium|fast` (overrides the `--preset` OFA level), `SEEK2MP4_NVOF_LOCK=1` (global lock around `nvOFExecute`), `SEEK2MP4_NVOF_DIRECT_COMP=0` (keep the intermediate `<video>` composite texture), `SEEK2MP4_CMAF_SEGMENT_SHM=0` (one SHM per CMAF chunk), `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_PAINT=0|1`, `SEEK2MP4_NATIVE_VIDEO=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`, `SEEK2MP4_DAEMON_FILE=<path>`.
+On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~2.5–2.6 s** (**~5.8x realtime**, cold, including Electron startup) at the default `balanced` preset (P2 HQ+AQ, QP 11; round 18, December 2026). With a warm renderer, `seek2mp4 bench --preset fast --warm 3 --segment-seconds auto` takes **~1.35 s / 11x realtime** per render. `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_NVENC_TUNING=hq|ll|ull`, `SEEK2MP4_NVOF_PERF=slow|medium|fast` (overrides the `--preset` OFA level), `SEEK2MP4_NVOF_LOCK=1` (global lock around `nvOFExecute`), `SEEK2MP4_NVOF_DIRECT_COMP=0` (keep the intermediate `<video>` composite texture), `SEEK2MP4_CMAF_SEGMENT_SHM=0` (one SHM per CMAF chunk), `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_PAINT=0|1`, `SEEK2MP4_NATIVE_VIDEO=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`, `SEEK2MP4_DAEMON_FILE=<path>`, `SEEK2MP4_SETUP_STATE=<path>` (where `setup` stores its result; default `.seek2mp4-setup.json` in the install folder), `SEEK2MP4_SKIP_SETUP_CHECK=1` (let `render` start without a passed setup).
 
 Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, Core v3 `direct-stream` + Zero-Stall Async Paint + Native D3D11 NVDEC unless noted):
 

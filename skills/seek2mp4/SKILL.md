@@ -1,0 +1,77 @@
+---
+name: seek2mp4
+description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hyperframes) to deterministic MP4 on Windows with the seek2mp4 CLI. Use when the user wants to install or set up seek2mp4, turn a web page or animation into a video, pick render options (speed, quality, file size, motion blur), stream fMP4, or benchmark their machine.
+---
+
+# seek2mp4
+
+seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`, and seek2mp4 encodes on the GPU. It runs on **Windows only** and needs a hardware GPU. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs fall back to ffmpeg and are several times slower.
+
+Run commands as `seek2mp4 <command>`. Until it is published to npm, use `npx -y github:TongDucThanhNam/seek2mp4 <command>`.
+
+## 1. Set up (once per machine)
+
+Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to stderr.
+
+- `ok: true` means the machine can render. Setup has already downloaded the Electron runtime (about 160 MB), probed the GPU and rendered a 1 s self-test.
+- Every entry in `checks` has a `status` of `ok`, `warn` or `fail`. A `fail` blocks rendering. A `warn` means rendering works, but slower or with fewer features.
+- Some checks carry a `fix`. Setup never runs these on its own, because they change the machine. **Before running any `fix.command`, tell the user in plain words:**
+  - what it changes (`fix.scope`);
+  - what they give up (`fix.tradeoff`);
+  - how to undo it (`fix.undo`).
+
+  Run it only after they agree, then run `seek2mp4 setup --json` again.
+- Fixes you may see:
+  - `gpu-adapter`: a laptop with two GPUs runs Electron on the integrated GPU. The fix, `seek2mp4 setup --apply gpu-preference`, sets the Windows graphics preference for seek2mp4's own `electron.exe` only.
+  - `ffmpeg`: ffmpeg is only required without NVIDIA NVENC. It is installed with `winget`.
+  - `node`: Node.js is older than 22.12.
+- Tell the user these as well, even though setup cannot fix them:
+  - Laptops render much faster **on AC power** with Windows power mode set to **Best performance**.
+  - An old NVIDIA driver can hide NVENC or NVOF. Point the user to the NVIDIA driver download page; do not install drivers yourself.
+
+`seek2mp4 render` checks the setup state before it starts. If the state is missing, or seek2mp4, Electron or the GPU changed since setup, render exits with **code 3** and `Error [SETUP_REQUIRED]`. When that happens, run setup again.
+
+## 2. Write the page
+
+1. Define `window.seek(t)`, with `t` in seconds (`0 <= t < duration`). It can be sync or return a Promise.
+2. `seek(t)` must be a **pure function of `t`**: same `t`, same pixels, in any call order, because segments render in parallel. Do not use `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations or `requestAnimationFrame` timing.
+3. Optionally set `window.ready` to a Promise if the page loads assets or defines `seek` asynchronously. `document.fonts.ready` is always awaited.
+4. Without `window.seek`, seek2mp4 tries in turn: Remotion (`window.remotion_setFrame`), Hyperframes, `<video>` elements, and CSS/Web Animations.
+5. The viewport is exactly `width x height` at DPR 1. Serve fonts as local files for byte-identical output; Google Fonts can occasionally change glyph positions.
+
+## 3. Render
+
+```
+seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10
+```
+
+Explain the relevant trade-offs to the user before you pick non-default options. The numbers below come from the reference RTX 3060 Laptop; other GPUs differ.
+
+| Goal | Option | Trade-off |
+|---|---|---|
+| Fastest encode | `--preset fast` (NVENC P1, no AQ) | About 5% faster than the default `balanced` (P2 + AQ). Flat areas lose about 0.25 dB PSNR. |
+| Best compression | `--preset quality` (P6 + AQ) | Much slower (P4 alone was about 1.7x slower than P2); slightly smaller files. |
+| Smaller file | `--qp 18` to `--qp 22` (default QP 11 on NVENC) | QP 22 gives about 40% of the size of QP 11; PSNR drops from about 52 to about 48.6 dB, still hard to see. Speed varies by QP and GPU. |
+| Motion blur, fast | `--nvof` (NVIDIA RTX 20+) | One capture per frame, with blur from hardware optical flow. Close to real blur (about 47 dB against `--subframes 8`). |
+| Motion blur, exact | `--subframes 8` | Real temporal blur, but about 8x the paint work. Add `--atlas` (local files only) for about 1.5–2x; pages with `<video>` get slower with `--atlas`. |
+| Faster on one file | `--segment-seconds auto` | Splits frames evenly across workers. Output bytes then depend on `--workers` (the picture is the same). The default of 2 s keeps output byte-identical for any worker count. |
+| Many renders in a row | `--daemon`, or `createRenderer()` from the Node API | Keeps Electron warm and skips about 0.7 s of startup per render. The daemon holds RAM/VRAM until it idles out (`seek2mp4 daemon stop`). |
+| Audio | `--audio` (uses the page's `<video>`/`<audio>` MP4 track) or `--audio file.m4a` | AAC pass-through, no re-encode. |
+| Live streaming | `-o - --chunk-frames 15` (fragmented MP4 to stdout) | Time to first byte of about 70–90 ms. |
+
+Other options: `--workers <n>` (the default scales to the NVENC engines), `--encoder auto|nvenc|qsv|amf|x264`, `--stats` (per-segment timings). Run `seek2mp4 --help` for the full list.
+
+## 4. Benchmark
+
+`seek2mp4 bench` renders the bundled 15 s 1080p60 `motion-reel` page.
+
+- Use `seek2mp4 bench --preset fast --warm 3 --segment-seconds auto` for the warm best case.
+- Reference RTX 3060 Laptop: about 1.37 s warm (`--warm 3`, fast). A cold run also includes Electron startup.
+- Before you benchmark, close other GPU-heavy apps. Use warm runs: after more than about 1.5 s idle, the GPU clocks down and the first render pays about 0.2–0.5 s to clock back up.
+
+## 5. Troubleshooting
+
+- **Exit code 3 / `SETUP_REQUIRED`:** run `seek2mp4 setup --json`.
+- **Electron download fails:** set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1`, or set `ELECTRON_MIRROR`.
+- **"Pages with none of these fail fast":** the page defines no `window.seek` and has no supported animation source.
+- **Output differs between runs:** look for time-, randomness- or network-dependent content in the page.

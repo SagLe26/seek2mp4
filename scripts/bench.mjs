@@ -13,7 +13,7 @@ function printHelp() {
   console.log(`seek2mp4 default self-benchmark (examples/motion-reel/index.html)
 
 Usage:
-  npm run bench [-- [options]]
+  seek2mp4 bench [options]        (from a source checkout: npm run bench [-- [options]])
   node scripts/bench.mjs [options]
 
 Options:
