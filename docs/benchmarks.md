@@ -37,13 +37,14 @@ Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` 
 
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60, defaults) | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
-| `seek2mp4 bench` (`w=2`) | Cold | **10.5 s** | 1.4x |
-| `--warm 3` | Warm renderer | **9.7 s** | 1.55x |
-| `--nvof --warm 2` | Warm renderer | 9.7 s | 1.55x |
+| `seek2mp4 bench` (`w=2`) | Cold | **7.1 s** | 2.1x |
+| `--warm 3` (`w=2`) | Warm renderer | **5.7–6.1 s** | 2.5–2.6x |
+| `--workers 4 --warm 3` | Warm renderer | **5.7 s** | 2.6x |
+| `--nvof --warm 3` | Warm renderer | **5.7 s** | 2.6x |
 | `--subframes 8 --workers 4 --warm 2` | Warm renderer | 44.3 s | 0.34x |
-| `--video --warm 3` (the video page, defaults) | Warm renderer | 1.65 s | 9.1x |
+| `--video --warm 3` (the video page, defaults) | Warm renderer | 1.63 s | 9.2x |
 
-The canvas reel is limited by Chromium drawing the canvas, not by seek2mp4: `window.seek` returns in about 0.6 ms, then each worker waits about 38 ms per frame for Chromium's raster, and 4 workers are no faster than 2. `--nvof` motion blur adds almost nothing on top. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
+The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `--video` or `dom-motion`. `--nvof` motion blur adds almost nothing on top. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
 
 The rows below were measured on the video page:
 

@@ -255,9 +255,9 @@ describe('media-seek MP4 demuxer and object-fit geometry', () => {
 });
 
 describe('shouldUseSharedHost', () => {
-  it('uses shared host for subframes < 3 and multi-process for subframes >= 3 when unset', () => {
-    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true }), true);
-    assert.equal(shouldUseSharedHost({ workerCount: 4, subframes: 2, hasNativeAddon: true }), true);
+  it('uses multi-process by default for workerCount >= 2 regardless of subframes', () => {
+    assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true }), false);
+    assert.equal(shouldUseSharedHost({ workerCount: 4, subframes: 2, hasNativeAddon: true }), false);
     assert.equal(shouldUseSharedHost({ workerCount: 2, subframes: 3, hasNativeAddon: true }), false);
     assert.equal(shouldUseSharedHost({ workerCount: 4, subframes: 8, hasNativeAddon: true }), false);
   });
@@ -266,6 +266,10 @@ describe('shouldUseSharedHost', () => {
     assert.equal(
       shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true, multiProcessEnv: '1' }),
       false
+    );
+    assert.equal(
+      shouldUseSharedHost({ workerCount: 2, subframes: 1, hasNativeAddon: true, multiProcessEnv: '0' }),
+      true
     );
     assert.equal(
       shouldUseSharedHost({ workerCount: 4, subframes: 8, hasNativeAddon: true, multiProcessEnv: '0' }),

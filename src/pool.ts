@@ -217,7 +217,10 @@ export function shouldUseSharedHost(opts: {
   const mp = String(opts.multiProcessEnv ?? '');
   if (mp === '1') return false;
   if (mp === '0') return true;
-  return opts.subframes < 3;
+  // Multi-process by default for workerCount >= 2: shared-host serializes all workers on one
+  // CrGpuMain thread, slowing heavy canvas pages by ~40% warm (motion-reel w=2: 10.08 -> 6.10 s,
+  // w=4: 9.85 -> 5.70 s) while video/DOM warm times are within 0.0-0.4%.
+  return false;
 }
 
 function readUint32ArrayLE(buf: Buffer): Uint32Array {

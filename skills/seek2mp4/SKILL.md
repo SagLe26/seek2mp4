@@ -68,7 +68,7 @@ Other options: `--workers <n>` (the default scales to the NVENC engines), `--enc
 `seek2mp4 bench` renders the bundled 15 s 1080p60 `motion-reel` page, which draws a heavy motion reel on canvas 2D. `seek2mp4 bench --video` renders the same reel as a `<video>` instead (the hardware video path).
 
 - Use `--warm 3` to measure without Electron startup.
-- Reference RTX 3060 Laptop, warm: about 9.7 s for the canvas reel (Chromium's canvas raster is the limit) and 1.65 s with `--video`.
+- Reference RTX 3060 Laptop, warm: about 5.7 s for the canvas reel (Chromium's canvas raster is the limit) and 1.65 s with `--video`.
 - Before you benchmark, close other GPU-heavy apps. Use warm runs: after more than about 1.5 s idle, the GPU clocks down and the first render pays about 0.2–0.5 s to clock back up.
 
 ## 5. Troubleshooting
