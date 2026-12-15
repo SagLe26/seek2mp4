@@ -36,8 +36,9 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | `dom-motion` 24 s không blur (1.440 frame), 2 worker | — | 2,09 s ở QP 14 · **1,68 s** ở QP 11 (858 fps, warm) | Vòng 15, `--preset fast` |
 | Như trên, **preset mặc định** `balanced` | — | 3,06 s (P4) · **1,81 s** (P2, 797 fps) | Vòng 16 |
 | `motion-reel` 15 s, **preset mặc định** `balanced` | — | 2,13 s (P4) · **1,37 s** (P2) | Vòng 16 |
-| `dom-motion` 6 s không blur (360 frame) | Playwright 1 trình duyệt PNG: 79,18 s · 6 trình duyệt JPEG: 7,84 s | **0,54 s** (664 fps, warm) | Nhanh hơn 14,5–146,6× |
-| `dom-motion` 6 s có blur | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps) | Nhanh hơn 84× và chất lượng cao hơn |
+| `dom-motion` 6 s không blur (360 frame), **RTX 3060 Laptop** | Playwright 1 trình duyệt PNG: 79,18 s · 6 trình duyệt JPEG: 7,84 s | **0,54 s** (664 fps, warm) | Nhanh hơn 14,5–146,6×, nhưng so Playwright lạnh với seek2mp4 ấm |
+| `dom-motion` 6 s có blur, **RTX 3060 Laptop** | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps, warm) | Cùng lưu ý: lạnh so với ấm |
+| `dom-motion` 6 s, **RTX 5060, cả hai bên đều lạnh, cùng QP 14** ([bảng đầy đủ](benchmarks.md#compared-with-playwright-screenshots--ffmpeg)) | Playwright ×6 JPEG: 4,50 s · PNG: 13,75 s · JPEG + `tmix` 8: 27,56 s | **1,07 s** không blur · **2,25 s** `sub=8` · **1,18 s** `--nvof` | Nhanh hơn 4,2× / 12,9× / 12,2× (23× với `--nvof`). Đây là con số công bằng nên trích dẫn |
 | Live fMP4, `motion-reel` 15 s | không có | 1,49 s, **TTFB 68 ms** | `--stream --chunk-frames 8` |
 
 ¹ Đo lúc máy đang có app khác chiếm ~2,3 GB VRAM. Khi máy rảnh hơn, cùng workload đầu đợt mất 7,4–8,1 s wall.

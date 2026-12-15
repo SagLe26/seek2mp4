@@ -17,7 +17,7 @@
 seek2mp4 bench
 ```
 
-It renders `examples/motion-reel/index.html`, a real-world page: 15 s of 1920x1080 at 60 fps (900 frames). The page combines an embedded H.264 `<video>`, scene-timeline DOM animations and web fonts, and it renders unchanged. Pass render options to try other settings:
+It renders `examples/motion-reel/index.html`: 15 s of 1920x1080 at 60 fps (900 frames). The page is a single H.264 `<video>` (`reel.mp4`) filling the frame, with no other DOM content or web fonts, so it measures the native D3D11/NVDEC video path and NVENC on dense, high-detail content. Pass render options to try other settings:
 
 ```powershell
 seek2mp4 bench --workers 4 --subframes 4 -o motion-reel-out.mp4
@@ -29,6 +29,8 @@ seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 ## Current numbers (RTX 3060 Laptop)
 
 Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` = P2 + AQ, QP 11, 2 workers.
+
+> The `motion-reel` rows in this file were measured on the earlier version of `examples/motion-reel/index.html`, which framed the video at 1200x675 inside a header, scene timeline and Google Fonts text. The current page shows the reel full-frame, which gives NVENC more detail to encode: on the same machine and session, `--preset fast --warm 3 --segment-seconds auto` took 1.61 s (about 560 fps) instead of 1.43 s for the earlier page.
 
 | Workload | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
@@ -117,24 +119,26 @@ With the defaults the same render took 25.1 s.
 
 ## Compared with Playwright screenshots + ffmpeg
 
-This comparison is from an earlier version; the baseline is reproducible with [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs). The usual alternative drives headless Chromium with Playwright: for each frame it calls `window.seek(t)`, waits two animation frames, takes `page.screenshot()` and pipes it into ffmpeg.
+The usual alternative drives headless Chromium with Playwright: for each frame it calls `window.seek(t)`, waits two animation frames, takes `page.screenshot()` and pipes it into ffmpeg. [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) does exactly that, tuned to use the whole machine:
+- 6 headless browsers run in parallel, each rendering a contiguous share of the frames into its own ffmpeg (`h264_nvenc`, constant QP);
+- motion blur takes 8 screenshots per frame, at the same subframe times seek2mp4 uses, averaged with ffmpeg `tmix`;
+- the wall time includes browser launches and the final concat, as seek2mp4's cold time includes Electron startup.
 
-Both sides were tuned to use the whole machine:
-- Playwright ran 6 browsers in parallel, each rendering its share of the frames into its own segment, and averaged 8 screenshots per frame with ffmpeg `tmix` for motion blur.
-- seek2mp4 ran with `--workers 6 --segment-seconds 1`.
+RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-motion.html` at 1080x1920 @ 60 fps, 6 s (360 frames), QP 14 on both sides, median of 3 runs (December 2026):
 
-The workload was 1080x1920 @ 60 fps, 6 s.
-
-| Pipeline | No motion blur | 8 subframes |
+| Pipeline | No motion blur | 8-subframe motion blur |
 | --- | --- | --- |
-| seek2mp4 | 3.18 s | 6.18 s |
-| Playwright, 6 browsers, JPEG (quality 90) | 4.42 s (1.4x slower) | 27.87 s (4.5x slower) |
-| Playwright, 6 browsers, PNG | 13.89 s (4.4x slower) | not run |
+| Playwright x6, JPEG q90 | 4.50 s | 27.56 s |
+| Playwright x6, PNG | 13.75 s | not run |
+| **seek2mp4, cold** (default workers) | **1.07 s** (4.2x faster than JPEG, 12.9x than PNG) | **2.25 s** with `--subframes 8` (12.2x faster) |
+| **seek2mp4, cold, `--nvof`** | — | **1.18 s** (23x faster) |
+| seek2mp4, warm renderer (2 workers, QP 11) | 0.43 s | 0.44 s with `--nvof` |
 
-- Without blur, Playwright still encodes every frame as an image in Chromium and decodes it again in ffmpeg. seek2mp4 keeps frames on the GPU.
-- With blur the gap widens to 4.5x, because Playwright needs 8 screenshots per output frame.
-- PSNR between the two outputs: 47 dB without blur, and 30.9 dB on average with blur. The blur difference is mostly JPEG artifacts, plus `tmix` averaging in YUV.
-- A simple sequential Playwright script (one page) was 4.3x (JPEG) to 15x (PNG) slower than seek2mp4.
+- **Where Playwright's time goes:** `page.screenshot()` costs 43 ms per capture as JPEG and 202 ms as PNG, against 7.5–11 ms for the seek and two animation frames. seek2mp4 never copies a frame off the GPU.
+- **Same picture:** without blur, the Playwright JPEG output matches seek2mp4 at 46.0 dB PSNR, and with blur at 46.2 dB. `--nvof` matches real 8-subframe blur at 48.3 dB.
+- **The baseline is stable:** the same Playwright runs on this machine on December 14 took 4.42 s (JPEG), 13.89 s (PNG) and 27.87 s (blur), within 2% of these. In that older measurement seek2mp4 itself took 3.18 s and 6.18 s.
+- The warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` uses 2 workers by default while `render` uses 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Pass `--workers 4` to compare.
+- A simple sequential Playwright script (one browser) is several times slower again: on an RTX 3060 Laptop, 79 s with PNG for the same 6 s clip.
 
 ## Measuring fairly
 

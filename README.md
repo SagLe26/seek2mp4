@@ -2,7 +2,7 @@
 
 Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.seek(t)`, a pure function of time `t` in seconds, and seek2mp4 renders every frame on the GPU.
 
-- **Fast:** frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. A 15 s 1080p60 page renders in about 1.35 s with a warm renderer and `--preset fast` (11x realtime) on an RTX 3060 Laptop.
+- **Fast:** frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. A 15 s 1080p60 page renders in about 1.35 s with a warm renderer and `--preset fast` (11x realtime) on an RTX 3060 Laptop. Against 6 parallel Playwright browsers taking screenshots into ffmpeg, it is 4x faster without blur and 12x faster with 8-subframe blur, both cold ([benchmarks](docs/benchmarks.md#compared-with-playwright-screenshots--ffmpeg)).
 - **Deterministic:** the same page gives byte-identical MP4s on every run and with any number of workers.
 - **Motion blur:** real subframe blur, or hardware optical-flow blur from one capture per frame (`--nvof`).
 - **More than a file:** live fragmented MP4 streaming, audio pass-through from the page's video, and a warm renderer for many renders in a row.
