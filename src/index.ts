@@ -59,6 +59,9 @@ export type OutputFormat = 'mp4' | 'fmp4';
 /**
  * Segment length in seconds, or "auto": one segment per worker for MP4 file renders
  * (max(1, ceil(duration / workers)) seconds). Live fMP4 streams keep the 2 s default with "auto".
+ * With "auto" the keyframe positions follow the worker count, so output bytes differ between
+ * worker counts (frames differ only at the encoder level). Use a fixed number for byte-identical
+ * output across worker counts.
  */
 export type SegmentSecondsOption = number | 'auto';
 export type ResolvedMuxer = 'direct-stream' | 'fmp4-stream' | 'native-mp4' | 'ffmpeg';
@@ -465,7 +468,7 @@ export function buildFfmpegArgs(
   if (encoder === 'nvenc') {
     codecArgs = [
       '-c:v', 'h264_nvenc',
-      '-preset', preset === 'fast' ? 'p1' : preset === 'quality' ? 'p6' : 'p4',
+      '-preset', preset === 'fast' ? 'p1' : preset === 'quality' ? 'p6' : 'p2',
       '-tune', 'hq', '-rc', 'constqp', '-qp', String(qp),
       '-spatial-aq', '1', '-aq-strength', '1'
     ];

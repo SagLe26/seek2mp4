@@ -845,7 +845,9 @@ static GUID resolve_nvenc_preset(int presetMode) {
   }
   if (presetMode == 1) return NV_ENC_PRESET_P1_GUID;
   if (presetMode == 2) return NV_ENC_PRESET_P6_GUID;
-  return NV_ENC_PRESET_P4_GUID;
+  // balanced: P2 (+ spatial AQ below). On RTX 3060 Laptop at QP 11, P4 took 1.5-1.8x longer than P2
+  // for -0.03..-0.05 dB PSNR and only ~4% smaller files (docs/PERFORMANCE-RESEARCH.md, round 16).
+  return NV_ENC_PRESET_P2_GUID;
 }
 
 static uint32_t resolve_nvenc_tuning() {

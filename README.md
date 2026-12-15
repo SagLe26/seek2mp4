@@ -146,7 +146,7 @@ console.log(result);
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, or `'hyperframes'` |
 | `atlas` | `--atlas` | off | Subframe Atlas (`subframes >= 2`) or Temporal Frame Atlas (`subframes = 1` / `--nvof`): paint 4–8 frames/subframes per Chromium paint (local files only) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'` (Intel QuickSync), `'amf'` (AMD AMF), or `'x264'` |
-| `preset` | `--preset` | `'balanced'` | Hardware preset: `'fast'` (NVENC P1 + `NV_OF_PERF_LEVEL_FAST` / QSV `veryfast` / AMF `speed`), `'balanced'` (P4 HQ+AQ / `medium` / `balanced`), or `'quality'` (P6 HQ+AQ / `veryslow` / `quality`) |
+| `preset` | `--preset` | `'balanced'` | Hardware preset: `'fast'` (NVENC P1 + `NV_OF_PERF_LEVEL_FAST` / QSV `veryfast` / AMF `speed`), `'balanced'` (P2 HQ+AQ / `medium` / `balanced`), or `'quality'` (P6 HQ+AQ / `veryslow` / `quality`) |
 | `audio` | `--audio` | `'none'` | `'none'`, `'auto'` (pass-through mux local `<video>`/`<audio>` MP4 track without FFmpeg), or explicit `.mp4`/`.m4a` path (bare `--audio` = `auto`) |
 | `qp` | `--qp` | `11` (NVENC) / `14` (QSV, AMF) | Constant QP / quality for `nvenc`, `qsv` (`-global_quality`), and `amf` (`-qp_i/-qp_p`). On NVENC, QP ≤ 12 encodes faster than QP 13–14 (see [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md), round 15) |
 | `crf` | `--crf` | `16` | `libx264` CRF (encoded with fixed `-threads 2`) |

@@ -1,6 +1,6 @@
 # Nhật ký nghiên cứu hiệu năng seek2mp4: từ baseline tới Core v4.3
 
-Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
+Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) và [vòng 16](#vòng-16--preset-mặc-định-balanced-p4--p2) (preset mặc định) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
 
 Cách làm việc trong đợt này là một vòng lặp giữa người và agent: người dùng đưa trực giác ("chưa phải đáy", "core chưa direct", "dữ liệu còn bị chuyển qua lại"), agent biến trực giác đó thành giả thuyết đo được, dựng công cụ đo, rồi sửa. Gần như mọi bước nhảy lớn đều bắt đầu từ một lần người dùng không chịu tin kết luận "đã chạm trần".
 
@@ -33,7 +33,9 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | Như trên, thêm `--atlas` | — | **0,58 s** (warm) | |
 | `dom-motion` 8 s, `sub=8`, 4 worker | 16,59 s wall¹ | 2,51 s (warm) / **0,72 s** với `--nvof` | NVOF là blur xấp xỉ, PSNR 47 dB so với `sub=8` |
 | `motion-reel` 15 s, 1920×1080@60, có `<video>` | không render được (trang không có `window.seek`); seek `<video>` thường ≈ 100 ms/frame ⇒ ~90 s | 1,455 s ở QP 14 · **1,344–1,350 s** ở QP 11 (~668 fps, warm, `--preset fast --segment-seconds auto`) | QP 11 là mặc định từ vòng 15 |
-| `dom-motion` 24 s không blur (1.440 frame), 2 worker | — | 2,09 s ở QP 14 · **1,68 s** ở QP 11 (858 fps, warm) | Vòng 15 |
+| `dom-motion` 24 s không blur (1.440 frame), 2 worker | — | 2,09 s ở QP 14 · **1,68 s** ở QP 11 (858 fps, warm) | Vòng 15, `--preset fast` |
+| Như trên, **preset mặc định** `balanced` | — | 3,06 s (P4) · **1,81 s** (P2, 797 fps) | Vòng 16 |
+| `motion-reel` 15 s, **preset mặc định** `balanced` | — | 2,13 s (P4) · **1,37 s** (P2) | Vòng 16 |
 | `dom-motion` 6 s không blur (360 frame) | Playwright 1 trình duyệt PNG: 79,18 s · 6 trình duyệt JPEG: 7,84 s | **0,54 s** (664 fps, warm) | Nhanh hơn 14,5–146,6× |
 | `dom-motion` 6 s có blur | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps) | Nhanh hơn 84× và chất lượng cao hơn |
 | Live fMP4, `motion-reel` 15 s | không có | 1,49 s, **TTFB 68 ms** | `--stream --chunk-frames 8` |
@@ -46,7 +48,8 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 - `motion-reel` không blur: **NVENC 100%** trần (ở QP 14). Với QP 11 mặc định nhanh thêm 8,6%.
 - `dom-motion` không blur: **94,4%** trần NVENC ở QP 14; với QP 11 đạt 858 fps (+24,6%). Thêm worker không đổi wall time.
 - `dom-motion --nvof --preset fast`: **90–91%** trần NVENC, OFA 67–74% (ở QP 14). Với QP 11 nhanh thêm 9,5%; chưa đo lại OFA% ở QP 11.
-- `dom-motion --nvof` preset `balanced`: **OFA 93%**, tức OFA là nút thắt.
+- `dom-motion --nvof` preset `balanced`: sau vòng 16 (P2) **OFA 89%** là nút thắt. Trước đó, ở QP 11 + P4, khối chặn thật là NVENC (ENC 100%, OFA 79%).
+- `dom-motion --nvof` preset `fast`: ENC 78–86%, OFA 66–73%, SM 76–90%. Không khối nào bão hoà hẳn; SM (shader blur + Chromium raster) đang tiến gần trần.
 - Phần mềm còn lại: `VizCompositorThread` của Chromium đốt ~30% một nhân cho nhịp BeginFrame rỗng. Muốn bỏ phải vá Electron/Chromium.
 
 ### 1.3. Các commit
@@ -63,7 +66,8 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | `bd20270` | | Sửa lệch hash cold/warm, audio không cần FFmpeg, QSV/AMF |
 | `3342e55` | Core v4.3 | rAF theo nhu cầu, paint 720 Hz, bỏ `devMtx` trên đường nóng, đặt tên thread |
 | `fc7cbb8` | docs | Tài liệu này |
-| (sau `fc7cbb8`) | QP mặc định 11 | Vòng 15: QP mặc định của NVENC 14 → 11 |
+| `a81fd1d` | QP mặc định 11 | Vòng 15: QP mặc định của NVENC 14 → 11 |
+| (sau `a81fd1d`) | Balanced = P2 | Vòng 16: preset `balanced` dùng NVENC P2 + AQ thay cho P4 + AQ |
 
 ---
 
@@ -502,6 +506,38 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 - Render mặc định sau khi sửa trùng từng byte với `--qp 11`.
 - **Chưa biết:** vách QP này đo trên RTX 3060 Laptop (NVENC Ampere, driver 610.74). NVENC Ada/Blackwell có thể có vách ở QP khác; cần quét lại khi có máy khác.
 
+### Vòng 16 — Preset mặc định `balanced`: P4 → P2
+
+- **Khởi nguồn:** tiếp tục mẫu 13 ("trần đo ở cấu hình nào?"). Liệt kê các tham số của NVENC thì thấy preset mặc định là `balanced` = **NVENC P4 + spatial AQ + OFA medium**, trong khi mọi con số đẹp từ vòng 5 tới vòng 15 đều đo bằng `--preset fast` (P1). Chưa ai đo xem người dùng chạy mặc định trả giá bao nhiêu và đổi lại được gì.
+- **Đo:** `qp-sweep.mjs` với `preset` và `SEEK2MP4_NVENC_PRESET=p1..p4` để tách mức P khỏi AQ. QP 11, `dom-motion` 24 s, w=2, 3 lần lấy trung vị; PSNR so với bản QP 1 (P1).
+
+| Cấu hình | ms | File | PSNR |
+| --- | ---: | ---: | ---: |
+| P1 (`fast`) | **1.678** | 6,47 MB | 52,36 |
+| P2 | 1.728 | 6,30 MB | 52,37 |
+| P3 | 2.395 | 6,10 MB | 52,39 |
+| P4 | 3.013 | 6,05 MB | 52,40 |
+| P1 + AQ | 1.785 | 7,43 MB | 52,60 |
+| P2 + AQ | 1.762 | 7,24 MB | 52,61 |
+| **P4 + AQ (`balanced` cũ)** | **3.064** | 6,96 MB | 52,66 |
+
+- **Phát hiện:**
+  - Chi phí nằm ở **mức P**: P1 → P4 tốn gấp 1,8 lần thời gian, chỉ đổi được file nhỏ hơn 6,5% và PSNR +0,04 dB. Ở QP cố định, preset chủ yếu đổi hiệu quả nén chứ hầu như không đổi chất lượng.
+  - **AQ rẻ** (~6% thời gian) và tăng PSNR +0,25 dB, nên giữ AQ cho `balanced`.
+  - `motion-reel` cho cùng xu hướng: P4 + AQ 2.130 ms, P2 + AQ 1.406 ms, file +3,6%, PSNR 52,27 → 52,24 dB.
+- **Đính chính vòng 14:** `--nvof` balanced được ghi là "OFA-bound 93%" (đo ở QP 14). Đo lại ở QP 11 với `nvidia-smi dmon`: **ENC 100%, OFA 79%**, tức khối chặn thật là NVENC P4. Sau khi đổi sang P2: 3.037 → 2.632 ms (+15%), lúc này **OFA 89%** mới đúng là khối chặn.
+- **Probe OFA nửa độ phân giải** (cho bước tiếp theo): render `--nvof` balanced ở 540×960 (OFA chạy trên 704×960 sau khi pad). OFA chỉ bận ~40% dù đạt 669 fps, tức sức chứa OFA tăng ~2,8 lần so với 1080×1920 (79% ở 474 fps). Nếu tính flow trên ảnh thu nhỏ một nửa rồi nhân đôi vector, `--nvof` balanced có thể hết bị OFA chặn. Chưa làm vì cần thêm pass downscale và kiểm chứng PSNR so với `sub=8`.
+- **`--nvof` fast ở QP 11:** w=2/3/4 cho 2.029/1.979/2.042 ms (lệch ±7% giữa các lần). ENC 82–86%, OFA 69–73%, SM 82–90%. Không có khối đơn lẻ nào để gỡ; SM đang tiến gần trần.
+- **Quan sát phụ:** với `--segment-seconds auto`, output w=3/w=4 khác byte so với w=2. Đã kiểm tra: 720/1.440 frame khác nhau, đúng bằng các segment bắt đầu ở vị trí mới, PSNR giữa hai bản 58–62 dB. Tức chỉ khác vị trí keyframe/mức encode, không khác nội dung blur. Đã ghi chú vào JSDoc của `SegmentSecondsOption`.
+- **Sửa:** `resolve_nvenc_preset()` trả P2 cho `balanced` (vẫn giữ AQ); đường FFmpeg `h264_nvenc` cũng `-preset p2`. `fast` (P1) và `quality` (P6 + AQ) giữ nguyên.
+- **Kết quả, đường mặc định không dùng biến môi trường (warm, QP 11, 5 lần):**
+
+| Workload | `balanced` cũ (P4 + AQ) | `balanced` mới (P2 + AQ) | Nhanh hơn | File | PSNR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `dom-motion` 24 s | 3.064 ms | **1.806 ms** | **1,70×** | +4% | −0,05 dB |
+| `motion-reel` 15 s | 2.130 ms | **1.370 ms** | **1,55×** | +3,6% | −0,03 dB |
+| `dom-motion` 24 s `--nvof` | 3.037 ms | **2.632 ms** | 1,15× | +3% | — |
+
 ---
 
 ## 5. Các giả thuyết đã bị bác bỏ
@@ -529,6 +565,8 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | NVENC bị đói 15% | Trần cũ sai hệ quy chiếu; thêm worker không đổi wall | 14 |
 | Trần NVENC là hằng số của phần cứng; QP chỉ ảnh hưởng chất lượng và dung lượng | Ở QP 11 NVENC (99% bận) tốn 1,165 ms/frame so với 1,452 ms ở QP 14 | 15 |
 | QP thấp hơn (nhiều bit hơn) thì NVENC chậm hơn | QP 1–12 đều nhanh hơn QP 14 | 15 |
+| Preset NVENC chậm hơn (P4) cho chất lượng tốt hơn đáng kể ở QP cố định | P4 chậm 1,8× so với P1, PSNR chỉ +0,04 dB, file nhỏ hơn 6,5% | 16 |
+| `--nvof` balanced bị OFA chặn | Ở QP 11 + P4: ENC 100%, OFA 79%. Chỉ sau khi đổi sang P2 mới bị OFA chặn (89%) | 16 |
 | Còn 129 ms tranh chấp khoá chưa giải thích | Nhầm tổng cộng dồn với trung vị; sau v4.3 `calls=0` | 14 |
 | `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
 
@@ -565,7 +603,8 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | `motion-reel` không blur | NVENC | 100% trần D3D11 ở QP 14 (670–677 / 669–674 fps active); QP 11: ~668 fps wall | GPU nhiều NVENC (và nhiều NVDEC) |
 | `dom-motion` không blur | NVENC | 94,4% ở QP 14 (705 / 746 fps); QP 11: 858 fps | GPU nhiều NVENC |
 | `dom-motion --nvof`, preset `fast` | NVENC (OFA 67–74%) | 90–91% (676–685 / 749 fps) | 2 NVENC + 1 OFA chỉ tới ~950–1.000 fps rồi chạm OFA |
-| `dom-motion --nvof`, preset `balanced` | OFA (93%) | — | Nhiều NVENC không giúp; cần OFA nhanh hơn hoặc preset `fast` |
+| `dom-motion --nvof`, preset `balanced` (P2) | OFA (89%) | 547 fps | Tính flow trên ảnh nửa độ phân giải (probe: sức chứa OFA ×2,8), hoặc preset `fast` |
+| `dom-motion --nvof`, preset `fast` | Chưa khối nào bão hoà (ENC 82–86%, OFA 69–73%, SM 82–90%) | ~710 fps | SM đang gần trần |
 | `dom-motion` `sub=8` thật + atlas | Chromium GPU raster | ~2.526 subframe/s | Giảm số subframe (NVOF) |
 
 ### 7.2. Phần mềm (Electron/Chromium OSR)
@@ -588,6 +627,7 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Việc | Lý do | Lợi ích dự kiến |
 | --- | --- | --- |
+| OFA trên ảnh nửa độ phân giải cho `--nvof` | `--nvof` balanced bị OFA chặn (89%); probe cho thấy sức chứa OFA ×2,8 ở 704×960 | `--nvof` balanced có thể nhanh thêm tới ~1,5×; cần kiểm PSNR so với `sub=8` |
 | Quét vách QP trên NVENC Ada/Blackwell và trên QSV/AMF | QP 11 chỉ được chứng minh trên RTX 3060 Laptop | Có thể cần QP mặc định theo từng đời GPU |
 | Đo lại OFA% và trần NVOF fast ở QP 11 | Sau vòng 15, NVOF fast có thể đã chuyển sang bị OFA chặn | Biết bước tiếp cho `--nvof` |
 | H.265/HEVC output | File nhỏ hơn ở cùng chất lượng; cần muxer `hvcC` và đo tốc độ NVENC HEVC | Dung lượng |
