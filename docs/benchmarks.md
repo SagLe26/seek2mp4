@@ -150,7 +150,7 @@ The same project rendered by each framework's CLI and by seek2mp4, stock pages, 
 | HyperFrames 0.10.46 scaffold + tweens + a 4–8 s clip, 1920x1080 @ 30 fps, 10 s | `hyperframes render`: 12.35 s | `--qp 8`: **2.27 s** (5.4x faster; 1.18 s render) | clip boundaries on the same frames; 32.5 dB |
 
 - The PSNR is limited by text rasterisation, not timing: each framework renders in its own headless Chrome, whose fonts and hinting differ from Electron's by about 1 px. Remotion also writes full-range YUV, so compare in RGB ([pages](pages.md#remotion)).
-- With the framework's Chrome already running, most of seek2mp4's time is Electron startup; a warm renderer or `--daemon` removes it.
+- About half of seek2mp4's wall time here is npx, Node and Electron startup; a warm renderer or `--daemon` removes it.
 
 ## Measuring fairly
 
