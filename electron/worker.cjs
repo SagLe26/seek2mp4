@@ -54,10 +54,16 @@ const MAX_IN_FLIGHT_CAP = 8;
 const DEFAULT_MAX_IN_FLIGHT = 3;
 const SEEK_GRACE_MS = 3000;
 const DEFAULT_PAINT_RATE = 960;
+const ADAPTIVE_SHARED_PAINT_RATE = 480;
 
-const resolvePaintRate = () => {
+// In atlas mode (cells >= 2) or when multiple slots share one Chromium GPU process,
+// 960 Hz fires ~16x empty DidNotProduceFrame ticks per real paint and pegs the GPU process CPU.
+// 480 Hz keeps full throughput while cutting DidNotProduceFrame IPC traffic in half (+10-11% wall gain).
+const resolvePaintRate = (isAtlas = false, sharedSlots = 1) => {
   const n = Number(process.env.SEEK2MP4_PAINT_RATE);
-  return Number.isInteger(n) && n >= 1 && n <= 1920 ? n : DEFAULT_PAINT_RATE;
+  if (Number.isInteger(n) && n >= 1 && n <= 1920) return n;
+  if (isAtlas || sharedSlots >= 2) return ADAPTIVE_SHARED_PAINT_RATE;
+  return DEFAULT_PAINT_RATE;
 };
 
 const resolveEnvMaxInFlight = (fallback) => {
@@ -287,7 +293,30 @@ async function runWorkerSlot(slotId) {
   });
   src.setContentSize(winW, winH);
   const wc = src.webContents;
-  wc.setFrameRate(resolvePaintRate());
+  const hostSlotCount = Array.isArray(cfg.workerIds) && cfg.workerIds.length > 0 ? cfg.workerIds.length : 1;
+  const activePaintRate = resolvePaintRate(Boolean(atlas), hostSlotCount);
+  let curPaintRate = activePaintRate;
+  let idleThrottleTimer = null;
+  const setPaintRateFast = (rate) => {
+    if (idleThrottleTimer) { clearTimeout(idleThrottleTimer); idleThrottleTimer = null; }
+    if (curPaintRate !== rate && !wc.isDestroyed()) {
+      wc.setFrameRate(rate);
+      curPaintRate = rate;
+    }
+  };
+  const scheduleIdleThrottle = () => {
+    if (idleThrottleTimer) clearTimeout(idleThrottleTimer);
+    // Only drop to 30 fps after 2 s of true daemon/pool idle so back-to-back warm renders
+    // never pay a 1-second Chromium BeginFrame timer wakeup stall.
+    idleThrottleTimer = setTimeout(() => {
+      idleThrottleTimer = null;
+      if (!slotClosing && !globalClosing && !capturing && cmdQueue.length === 0 && !wc.isDestroyed() && curPaintRate !== 30) {
+        wc.setFrameRate(30);
+        curPaintRate = 30;
+      }
+    }, 2000);
+  };
+  wc.setFrameRate(activePaintRate);
 
   let fatalReject = null;
   const fatalPromise = new Promise((_, reject) => { fatalReject = reject; });
@@ -863,9 +892,11 @@ async function runWorkerSlot(slotId) {
   while (!slotClosing && !globalClosing) {
     if (cmdQueue.length === 0) {
       if (ipcEnded) break;
+      scheduleIdleThrottle();
       await new Promise((resolve) => { wakeReader = resolve; });
       continue;
     }
+    setPaintRateFast(activePaintRate);
     const rawLine = cmdQueue.shift();
     let cmd;
     try { cmd = JSON.parse(rawLine); } catch { continue; }
@@ -1029,6 +1060,7 @@ async function runWorkerSlot(slotId) {
     }
   }
   slotClosing = true;
+  if (idleThrottleTimer) { clearTimeout(idleThrottleTimer); idleThrottleTimer = null; }
   ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
   ipcMain.removeListener('acc-drain-done', onAccDrainDone);

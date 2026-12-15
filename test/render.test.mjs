@@ -760,4 +760,125 @@ describe('seek2mp4 render integration', () => {
       else process.env.SEEK2MP4_DAEMON_FILE = prevDaemonFile;
     }
   });
+
+  it('keeps Hardware NVOF warm session reuse byte-identical across runs and worker counts (both atlas and non-atlas)', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable || !caps.nvofAvailable) {
+      t.skip('Direct NVENC or Hardware NVOF unavailable on this machine');
+      return;
+    }
+    // Canvas2D fast-moving scene (exercises real optical flow vectors without CSS fractional subpixel text-layer caching)
+    const nvofHtml = path.join(tmpDir, 'nvof-motion.html');
+    fs.writeFileSync(nvofHtml, `<!doctype html><html><body style="margin:0;overflow:hidden;background:#0d1117">
+<canvas id="c" width="720" height="480"></canvas>
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+window.seek = (t) => {
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, 720, 480);
+  const x = 360 + Math.sin(t * 3.1) * 220, y = 240 + Math.cos(t * 4.2) * 120;
+  ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(x, y, 56, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f97316'; ctx.fillRect((t * 240) % 620, 60, 96, 96);
+};
+window.seek(0);
+</script></body></html>`);
+    const nw = 720, nh = 480, nfps = 30;
+
+    // 1. Temporal Frame Atlas + NVOF: cold w=1 vs warm w=2 run 1/2/3
+    const coldAtlas = path.join(tmpDir, 'nvof-warm-atlas-w1.mp4');
+    const warmAtlas1 = path.join(tmpDir, 'nvof-warm-atlas-r1.mp4');
+    const warmAtlas2 = path.join(tmpDir, 'nvof-warm-atlas-r2.mp4');
+    const warmAtlas3 = path.join(tmpDir, 'nvof-warm-atlas-r3.mp4');
+    await render({ entry: nvofHtml, output: coldAtlas, width: nw, height: nh, fps: nfps, duration: 2, segmentSeconds: 1, workers: 1, blurMode: 'optical-flow', atlas: true, encoder: 'nvenc', preset: 'fast' });
+    const rAtlas = await createRenderer({ entry: nvofHtml, width: nw, height: nh, fps: nfps, workers: 2, blurMode: 'optical-flow', atlas: true, encoder: 'nvenc', preset: 'fast' });
+    try {
+      await rAtlas.render({ output: warmAtlas1, duration: 2, segmentSeconds: 1 });
+      await rAtlas.render({ output: warmAtlas2, duration: 2, segmentSeconds: 1 });
+      await rAtlas.render({ output: warmAtlas3, duration: 2, segmentSeconds: 1 });
+    } finally {
+      await rAtlas.close();
+    }
+    const hAtlasRef = sha256File(coldAtlas);
+    assert.equal(sha256File(warmAtlas1), hAtlasRef, 'NVOF atlas warm run 1 (w=2) must match cold w=1 byte-for-byte');
+    assert.equal(sha256File(warmAtlas2), hAtlasRef, 'NVOF atlas warm run 2 (reused session) must match cold w=1 byte-for-byte');
+    assert.equal(sha256File(warmAtlas3), hAtlasRef, 'NVOF atlas warm run 3 (reused session) must match cold w=1 byte-for-byte');
+
+    // 2. Non-atlas NVOF: cold w=1 vs warm w=2 run 1/2/3
+    const coldNa = path.join(tmpDir, 'nvof-warm-na-w1.mp4');
+    const warmNa1 = path.join(tmpDir, 'nvof-warm-na-r1.mp4');
+    const warmNa2 = path.join(tmpDir, 'nvof-warm-na-r2.mp4');
+    const warmNa3 = path.join(tmpDir, 'nvof-warm-na-r3.mp4');
+    await render({ entry: nvofHtml, output: coldNa, width: nw, height: nh, fps: nfps, duration: 2, segmentSeconds: 1, workers: 1, blurMode: 'optical-flow', atlas: false, encoder: 'nvenc', preset: 'fast' });
+    const rNa = await createRenderer({ entry: nvofHtml, width: nw, height: nh, fps: nfps, workers: 2, blurMode: 'optical-flow', atlas: false, encoder: 'nvenc', preset: 'fast' });
+    try {
+      await rNa.render({ output: warmNa1, duration: 2, segmentSeconds: 1 });
+      await rNa.render({ output: warmNa2, duration: 2, segmentSeconds: 1 });
+      await rNa.render({ output: warmNa3, duration: 2, segmentSeconds: 1 });
+    } finally {
+      await rNa.close();
+    }
+    const hNaRef = sha256File(coldNa);
+    assert.equal(sha256File(warmNa1), hNaRef, 'NVOF non-atlas warm run 1 (w=2) must match cold w=1 byte-for-byte');
+    assert.equal(sha256File(warmNa2), hNaRef, 'NVOF non-atlas warm run 2 (reused session) must match cold w=1 byte-for-byte');
+    assert.equal(sha256File(warmNa3), hNaRef, 'NVOF non-atlas warm run 3 (reused session) must match cold w=1 byte-for-byte');
+  });
+
+  it('preserves exact frame-by-frame video alignment with zero duplicate/skip frames on motion-reel across segment boundaries', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
+    }
+    const reelDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel');
+    const reelHtml = path.join(reelDir, 'index.html');
+    const reelSrcMp4 = path.join(reelDir, 'reel.mp4');
+    const outMp4 = path.join(tmpDir, 'reel-frame-accuracy.mp4');
+
+    // Render 4 s @ 60 fps = 240 frames across 2 segments on 2 workers (crosses segment boundary at frame 120)
+    const res = await render({
+      entry: reelHtml, output: outMp4,
+      width: 1920, height: 1080, fps: 60, duration: 4, segmentSeconds: 2,
+      workers: 2, encoder: 'nvenc', preset: 'fast'
+    });
+    assert.equal(res.frames, 240);
+
+    // Decode inner video region (inset 16px from 1200x675 <video> box at x=352, y=100) to 160x90 gray for exact frame matching
+    const frames = 240;
+    const rw = 160, rh = 90, fsz = rw * rh;
+    const decodeCrop = (file, cropVf) => execFileSync(ffmpegBin, [
+      '-hide_banner', '-loglevel', 'error', '-i', file,
+      '-vf', `${cropVf},scale=${rw}:${rh},format=gray`,
+      '-frames:v', String(frames), '-f', 'rawvideo', 'pipe:1'
+    ], { maxBuffer: 32 * 1024 * 1024 });
+
+    const srcBuf = decodeCrop(reelSrcMp4, 'crop=1868:1028:26:26');
+    const outBuf = decodeCrop(outMp4, 'crop=1168:644:368:116');
+    assert.equal(srcBuf.length, frames * fsz);
+    assert.equal(outBuf.length, frames * fsz);
+
+    const frameMad = (a, ia, b, ib) => {
+      let sum = 0;
+      const oa = ia * fsz, ob = ib * fsz;
+      for (let p = 0; p < fsz; p++) sum += Math.abs(a[oa + p] - b[ob + p]);
+      return sum / fsz;
+    };
+
+    let totalMad = 0, maxMad = 0, realShifts = 0;
+    for (let i = 0; i < frames; i++) {
+      const exact = frameMad(outBuf, i, srcBuf, i);
+      totalMad += exact;
+      if (exact > maxMad) maxMad = exact;
+      let best = exact, bestIdx = i;
+      const lo = Math.max(0, i - 4), hi = Math.min(frames - 1, i + 4);
+      for (let j = lo; j <= hi; j++) {
+        if (j === i) continue;
+        const m = frameMad(outBuf, i, srcBuf, j);
+        if (m < best) { best = m; bestIdx = j; }
+      }
+      if (bestIdx !== i && (exact - best) > 1.5) realShifts++;
+    }
+    const avgMad = totalMad / frames;
+    assert.equal(realShifts, 0, `expected 0 shifted/duplicated/skipped video frames across 240 frames, got ${realShifts}`);
+    assert.ok(avgMad < 3.0, `expected avg video luma MAD < 3.0, got ${avgMad.toFixed(3)}`);
+    assert.ok(maxMad < 5.0, `expected max video luma MAD < 5.0, got ${maxMad.toFixed(3)}`);
+  });
 });

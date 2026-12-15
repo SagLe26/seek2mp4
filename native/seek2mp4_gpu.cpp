@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <stdint.h>
@@ -764,7 +765,7 @@ struct VideoCompParams {
 struct AccumParams { uint32_t W, H, first, pad; };
 struct PackParams { int32_t W, H, sub; uint32_t seed; int32_t yuvBytes, totalWords, pad0, pad1; };
 struct NvofParams { int32_t W, H, flowW, flowH; float shutter; uint32_t seed; int32_t yuvBytes, totalWords; };
-struct NvTask { int kind; int slot; int frameIdx; double queuedAt; }; // 0=ENCODE, 1=EOS, 2=STOP
+struct NvTask { int kind; int slot; int frameIdx; double queuedAt; uint64_t fenceVal = 0; }; // 0=ENCODE, 1=EOS, 2=STOP
 struct StagingSlot { ID3D11Buffer* buf = nullptr; ID3D11Query* query = nullptr; bool busy = false; double queuedAt = 0.0; };
 struct PendingNvenc { int slot; NV_ENC_INPUT_PTR mapped; double queuedAt; };
 
@@ -1071,15 +1072,16 @@ static int decode_marker_px(const uint8_t* px, bool isBgra, int& disagreements) 
   return (int)((uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16));
 }
 
-static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID3D11Texture2D* tex,
-                              int W, int H, int cols, int cells, bool isBgra, int& disagreements) {
+static void copy_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID3D11Texture2D* tex,
+                               int W, int H, int cols, int cells) {
   for (int k = 0; k < cells; k++) {
     UINT x = (UINT)((k % cols) * W), y = (UINT)((k / cols) * (H + 1) + H);
     D3D11_BOX box = { x, y, 0, x + (UINT)MK, y + 1, 1 };
     ctx->CopySubresourceRegion(stg, 0, 0, (UINT)k, 0, tex, 0, &box);
   }
-  D3D11_MAPPED_SUBRESOURCE mapped;
-  if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+}
+
+static int decode_mapped_atlas_markers(const D3D11_MAPPED_SUBRESOURCE& mapped, int cells, bool isBgra, int& disagreements) {
   int raw = -1;
   for (int k = 0; k < cells; k++) {
     int v = decode_marker_px((const uint8_t*)mapped.pData + (size_t)k * mapped.RowPitch, isBgra, disagreements);
@@ -1087,6 +1089,15 @@ static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID
     if (k > 0 && v != raw) { disagreements++; raw = -1; break; }
     raw = v;
   }
+  return raw;
+}
+
+static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID3D11Texture2D* tex,
+                              int W, int H, int cols, int cells, bool isBgra, int& disagreements) {
+  copy_atlas_markers(ctx, stg, tex, W, H, cols, cells);
+  D3D11_MAPPED_SUBRESOURCE mapped;
+  if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+  int raw = decode_mapped_atlas_markers(mapped, cells, isBgra, disagreements);
   ctx->Unmap(stg, 0);
   return raw;
 }
@@ -1198,7 +1209,16 @@ struct GpuTask {
   uint32_t segGen = 0;
 };
 
-struct PendingTexQuery { int queryIdx = 0; uint32_t tokenId = 0; };
+struct PendingTexQuery { int queryIdx = 0; uint64_t fenceVal = 0; uint32_t tokenId = 0; };
+struct PendingMarker {
+  ID3D11Texture2D* srcTex = nullptr;
+  bool isBgra = true;
+  uint32_t segGen = 0;
+  uint32_t tokenId = 0;
+  int ringSlot = 0;
+  uint64_t fenceVal = 0;
+};
+static constexpr int MARKER_RING = 8;
 
 static constexpr int MAX_GPU_QUEUE = 4;
 static constexpr int NVENC_INFLIGHT_DEPTH = 4;
@@ -1211,8 +1231,32 @@ struct Engine {
   // Per-Engine isolated D3D11 device + shaders (zero global mutex contention across multi-NVENC workers!)
   ID3D11Device* dev = nullptr;
   ID3D11Device1* dev1 = nullptr;
+  ID3D11Device5* dev5 = nullptr;
   ID3D11DeviceContext* ctx = nullptr;
+  ID3D11DeviceContext4* ctx4 = nullptr;
   std::mutex devMtx; // Protects only THIS engine's dev between gpuThread and nvThread
+
+  // Zero-spin D3D11.4 event-backed GPU fences (replaces SwitchToThread spin-waits & serial Map stalls)
+  ID3D11Fence* nvFence = nullptr;
+  HANDLE nvFenceEvent = nullptr;
+  uint64_t nvFenceVal = 0;
+  ID3D11Fence* texFence = nullptr;
+  HANDLE texFenceEvent = nullptr;
+  uint64_t texFenceVal = 0;
+  ID3D11Fence* mkFence = nullptr;
+  HANDLE mkFenceEvent = nullptr;
+  uint64_t mkFenceVal = 0;
+  ID3D11Fence* ofFence = nullptr;
+  HANDLE ofFenceEvent = nullptr;
+  uint64_t ofFenceVal = 0;
+  HANDLE gpuWakeEvent = nullptr;
+  ID3D11Texture2D* mkRingStg[2][MARKER_RING] = {};
+  ID3D11Texture2D* atlasRingStg[2][MARKER_RING] = {};
+  std::deque<PendingMarker> pendingMarkers;
+  int mkRingHead = 0;
+  int nvofSyncMode = 0; // 0=gpu-only barrier (no Map), 1=none, 2=legacy Map
+  int nvencSyncMode = 0; // 0=WDDM GPU-to-GPU Flush only, 1=nvFence, 2=legacy Query spin
+  int nvofInSyncMode = 0; // 0=WDDM GPU-to-GPU Flush only, 1=ofFence wait
 
   ID3D11Device* mkDev = nullptr;
   ID3D11Device1* mkDev1 = nullptr;
@@ -1355,8 +1399,9 @@ struct Engine {
   size_t nvBytesWritten = 0;
   double nvEncodeMs = 0.0;
 
-  // Hardware NVOF state & resources (4-slot frame ring + 2-slot double-buffered flow for OFA || Compute overlap!)
-  static constexpr int OF_FRAME_RING = 4;
+  // Hardware NVOF state & resources (dynamic 4..16-slot frame ring for batched Temporal Atlas + zero-spin D3D11.4 fences)
+  static constexpr int OF_FRAME_RING = 16;
+  int ofFrameRingCount = 4;
   bool nvofActive = false;
   float shutter = 0.5f;
   int flowW = 0, flowH = 0;
@@ -1365,6 +1410,7 @@ struct Engine {
   ID3D11ShaderResourceView* ofFrameSrv[OF_FRAME_RING] = {};
   NvOFGPUBufferHandle ofFrameBuf[OF_FRAME_RING] = {};
   ID3D11Query* ofSlotDoneQuery[OF_FRAME_RING] = {};
+  uint64_t ofSlotFenceVal[OF_FRAME_RING] = {};
   bool ofSlotBusy[OF_FRAME_RING] = {};
   ID3D11Texture2D* ofFlowTex[2] = {};
   ID3D11ShaderResourceView* ofFlowSrv[2] = {};
@@ -1550,6 +1596,30 @@ struct Engine {
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt)) && mt) {
       mt->SetMultithreadProtected(TRUE); mt->Release();
     }
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device5), (void**)&dev5)) && dev5 &&
+        SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void**)&ctx4)) && ctx4) {
+      if (SUCCEEDED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void**)&nvFence)))
+        nvFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (SUCCEEDED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void**)&texFence)))
+        texFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (SUCCEEDED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void**)&mkFence)))
+        mkFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (SUCCEEDED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void**)&ofFence)))
+        ofFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    gpuWakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    {
+      char sEnv[8] = {};
+      DWORD sN = GetEnvironmentVariableA("SEEK2MP4_NVOF_SYNC", sEnv, sizeof(sEnv));
+      if (sN > 0 && sEnv[0] >= '0' && sEnv[0] <= '2') nvofSyncMode = sEnv[0] - '0';
+      else nvofSyncMode = 0;
+      DWORD eN = GetEnvironmentVariableA("SEEK2MP4_NVENC_SYNC", sEnv, sizeof(sEnv));
+      if (eN > 0 && sEnv[0] >= '0' && sEnv[0] <= '2') nvencSyncMode = sEnv[0] - '0';
+      else nvencSyncMode = 0;
+      DWORD iN = GetEnvironmentVariableA("SEEK2MP4_NVOF_IN_SYNC", sEnv, sizeof(sEnv));
+      if (iN > 0 && sEnv[0] >= '0' && sEnv[0] <= '1') nvofInSyncMode = sEnv[0] - '0';
+      else nvofInSyncMode = 0;
+    }
 
     IDXGIAdapter* adapter = nullptr;
     IDXGIDevice* dxgiDev = nullptr;
@@ -1581,6 +1651,10 @@ struct Engine {
     };
     fallbackStgBgra = makeMkStg(dev, DXGI_FORMAT_B8G8R8A8_UNORM);
     fallbackStgRgba = makeMkStg(dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    for (int i = 0; i < MARKER_RING; i++) {
+      mkRingStg[0][i] = makeMkStg(dev, DXGI_FORMAT_B8G8R8A8_UNORM);
+      mkRingStg[1][i] = makeMkStg(dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
     if (mkDev) {
       mkStgBgra = makeMkStg(mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
       mkStgRgba = makeMkStg(mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -2039,7 +2113,14 @@ struct Engine {
         nvFreeCv.notify_one();
         continue;
       }
-      if (nvReadyQuery[task.slot]) {
+      if (nvencSyncMode == 1 && nvFence && nvFenceEvent && task.fenceVal > 0) {
+        if (nvFence->GetCompletedValue() < task.fenceVal) {
+          nvFence->SetEventOnCompletion(task.fenceVal, nvFenceEvent);
+          if (nvFence->GetCompletedValue() < task.fenceVal) {
+            WaitForSingleObject(nvFenceEvent, 5000);
+          }
+        }
+      } else if (nvencSyncMode == 2 && nvReadyQuery[task.slot]) {
         BOOL ready = FALSE;
         while (ctx->GetData(nvReadyQuery[task.slot], &ready, sizeof(ready), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
           SwitchToThread();
@@ -2095,8 +2176,31 @@ struct Engine {
     return s;
   }
 
-  void enqueueNvencSlot(int slot, int frameIdx, double tStart) {
-    { std::lock_guard<std::mutex> lk(nvMtx); nvTasks.push_back({ 0, slot, frameIdx, tStart }); }
+  uint64_t signalNvSlotReady(int slot) {
+    if (nvencSyncMode == 0) {
+      ctx->Flush();
+      return 0;
+    }
+    if (nvencSyncMode == 1 && ctx4 && nvFence) {
+      uint64_t fv = ++nvFenceVal;
+      ctx4->Signal(nvFence, fv);
+      ctx->Flush();
+      return fv;
+    }
+    if (nvReadyQuery[slot]) ctx->End(nvReadyQuery[slot]);
+    ctx->Flush();
+    return 0;
+  }
+
+  void waitFenceZeroSpin(ID3D11Fence* f, HANDLE ev, uint64_t val) {
+    if (!f || !ev || val == 0) return;
+    if (f->GetCompletedValue() >= val) return;
+    f->SetEventOnCompletion(val, ev);
+    if (f->GetCompletedValue() < val) WaitForSingleObject(ev, 5000);
+  }
+
+  void enqueueNvencSlot(int slot, int frameIdx, double tStart, uint64_t fenceVal = 0) {
+    { std::lock_guard<std::mutex> lk(nvMtx); nvTasks.push_back({ 0, slot, frameIdx, tStart, fenceVal }); }
     nvCv.notify_one();
   }
 
@@ -2235,11 +2339,19 @@ struct Engine {
       ofPendingFlow = false;
     }
     if (ctx) {
-      for (int i = 0; i < OF_FRAME_RING; i++) {
-        if (ofSlotBusy[i] && ofSlotDoneQuery[i]) {
-          BOOL done = FALSE; ctx->Flush();
-          while (ctx->GetData(ofSlotDoneQuery[i], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-          ofSlotBusy[i] = false;
+      if (ctx4 && ofFence && ofFenceEvent) {
+        uint64_t maxFv = 0;
+        for (int i = 0; i < ofFrameRingCount; i++) {
+          if (ofSlotBusy[i]) { if (ofSlotFenceVal[i] > maxFv) maxFv = ofSlotFenceVal[i]; ofSlotBusy[i] = false; ofSlotFenceVal[i] = 0; }
+        }
+        if (maxFv > 0) { ctx->Flush(); waitFenceZeroSpin(ofFence, ofFenceEvent, maxFv); }
+      } else {
+        for (int i = 0; i < ofFrameRingCount; i++) {
+          if (ofSlotBusy[i] && ofSlotDoneQuery[i]) {
+            BOOL done = FALSE; ctx->Flush();
+            while (ctx->GetData(ofSlotDoneQuery[i], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+            ofSlotBusy[i] = false;
+          }
         }
       }
     }
@@ -2311,8 +2423,9 @@ struct Engine {
       initZero.SysMemPitch = (UINT)(ofW * 4);
       pInitZero = &initZero;
     }
+    ofFrameRingCount = (cells > 1) ? std::min(OF_FRAME_RING, cells + 2) : 4;
     D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
-    for (int i = 0; i < OF_FRAME_RING; i++) {
+    for (int i = 0; i < ofFrameRingCount; i++) {
       if (FAILED(dev->CreateTexture2D(&fd, pInitZero, &ofFrameTex[i])) ||
           FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
           FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i])) ||
@@ -2320,6 +2433,7 @@ struct Engine {
         errOut = "NVOF input texture registration failed"; destroyNvof(); return false;
       }
       ofSlotBusy[i] = false;
+      ofSlotFenceVal[i] = 0;
     }
     D3D11_TEXTURE2D_DESC rfd = {};
     rfd.Width = (UINT)flowW; rfd.Height = (UINT)flowH; rfd.MipLevels = 1; rfd.ArraySize = 1;
@@ -2375,6 +2489,18 @@ struct Engine {
         if (outReleasedTokens && pq.tokenId) outReleasedTokens->push_back(pq.tokenId);
       } else if (blocking) {
         ctx->Flush();
+        if (ctx4 && texFence && texFenceEvent) {
+          uint64_t fv = ++texFenceVal;
+          ctx4->Signal(texFence, fv);
+          ctx->Flush();
+          waitFenceZeroSpin(texFence, texFenceEvent, fv);
+          while (!pendingTexQueries.empty()) {
+            PendingTexQuery p2 = pendingTexQueries.front();
+            pendingTexQueries.pop_front(); relCnt++;
+            if (outReleasedTokens && p2.tokenId) outReleasedTokens->push_back(p2.tokenId);
+          }
+          break;
+        }
         while (true) {
           hr = ctx->GetData(texQueries[pq.queryIdx], &signaled, sizeof(signaled), 0);
           if (hr != S_FALSE) break;
@@ -2434,9 +2560,16 @@ struct Engine {
     ctx->CSSetShaderResources(0, 4, nullSrvs);
     ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
     ctx->CSSetSamplers(0, 1, &nullSamp);
-    ctx->End(ofSlotDoneQuery[prevSlot]); ofSlotBusy[prevSlot] = true;
-    ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
-    enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
+    if (nvofInSyncMode == 1 && ctx4 && ofFence) {
+      ofSlotFenceVal[prevSlot] = ++ofFenceVal;
+      ctx4->Signal(ofFence, ofSlotFenceVal[prevSlot]);
+    } else {
+      ofSlotFenceVal[prevSlot] = 0;
+      ctx->End(ofSlotDoneQuery[prevSlot]);
+    }
+    ofSlotBusy[prevSlot] = true;
+    uint64_t nvFv = signalNvSlotReady(nvSlot);
+    enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
     framesEncoded++;
     return true;
   }
@@ -2459,10 +2592,13 @@ struct Engine {
   }
 
   void syncNvofFlowOutput(int flowIdx) {
+    if (nvofSyncMode == 1) return;
     D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
     ctx->CopySubresourceRegion(ofFlowSyncStg[flowIdx], 0, 0, 0, 0, ofFlowTex[flowIdx], 0, &b1);
-    D3D11_MAPPED_SUBRESOURCE sm;
-    if (SUCCEEDED(ctx->Map(ofFlowSyncStg[flowIdx], 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg[flowIdx], 0);
+    if (nvofSyncMode == 2) {
+      D3D11_MAPPED_SUBRESOURCE sm;
+      if (SUCCEEDED(ctx->Map(ofFlowSyncStg[flowIdx], 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg[flowIdx], 0);
+    }
   }
 
   bool processNvencTextureOnDevice(ID3D11Texture2D* srcTex, bool isBgra, std::string& errOut, uint32_t tokenId = 0, int paintIdx = -1) {
@@ -2477,7 +2613,7 @@ struct Engine {
       int tq = texQueryNext;
       texQueryNext = (texQueryNext + 1) % TEX_QUERY_SLOTS;
       ctx->End(texQueries[tq]);
-      pendingTexQueries.push_back({ tq, tokenId });
+      pendingTexQueries.push_back({ tq, 0, tokenId });
     };
 
     if (nvofActive) {
@@ -2501,27 +2637,57 @@ struct Engine {
           ofSrcTex = vidCompTex;
         }
       }
-      for (int k = 0; k < cells && framesEncoded < totalFrames; k++) {
+      const int maxNeed = (nvofHasPrev ? 0 : 1) + std::max(0, totalFrames - framesEncoded);
+      const int kCount = std::min(cells, maxNeed);
+      int cellSlots[OF_FRAME_RING];
+      int simPrev = nvofPrevSlot;
+      bool simHasPrev = nvofHasPrev;
+      uint64_t waitBusyFv = 0;
+      for (int k = 0; k < kCount; k++) {
+        int s = simHasPrev ? ((simPrev + 1) % ofFrameRingCount) : 0;
+        cellSlots[k] = s;
+        if (ofSlotBusy[s]) {
+          if (ofSlotFenceVal[s] > 0 && ctx4 && ofFence && ofFenceEvent) {
+            if (ofSlotFenceVal[s] > waitBusyFv) waitBusyFv = ofSlotFenceVal[s];
+            ofSlotBusy[s] = false; ofSlotFenceVal[s] = 0;
+          } else if (ofSlotDoneQuery[s]) {
+            BOOL done = FALSE;
+            if (ctx->GetData(ofSlotDoneQuery[s], &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+              ctx->Flush();
+              while (ctx->GetData(ofSlotDoneQuery[s], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+            }
+            ofSlotBusy[s] = false;
+          }
+        }
+        simHasPrev = true;
+        simPrev = s;
+      }
+      if (waitBusyFv > 0) { ctx->Flush(); waitFenceZeroSpin(ofFence, ofFenceEvent, waitBusyFv); }
+      for (int k = 0; k < kCount; k++) {
         UINT ox = (UINT)((k % cols) * W), oy = (UINT)((k / cols) * (H + 1));
         D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)W, oy + (UINT)H, 1 };
-        if (!nvofHasPrev) {
-          ctx->CopySubresourceRegion(ofFrameTex[0], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
+        ctx->CopySubresourceRegion(ofFrameTex[cellSlots[k]], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
+      }
+      if (kCount > 0) {
+        if (nvofInSyncMode == 0) {
+          ctx->Flush();
+        } else if (ctx4 && ofFence && ofFenceEvent) {
+          uint64_t copyFv = ++ofFenceVal;
+          ctx4->Signal(ofFence, copyFv);
+          ctx->Flush();
+          waitFenceZeroSpin(ofFence, ofFenceEvent, copyFv);
+        } else {
           ctx->End(ofDoneQuery); ctx->Flush();
-          { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
-          nvofHasPrev = true; nvofPrevSlot = 0; ofPendingFlow = false;
+          BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+        }
+      }
+      for (int k = 0; k < kCount && framesEncoded < totalFrames; k++) {
+        int curSlot = cellSlots[k];
+        if (!nvofHasPrev) {
+          nvofHasPrev = true; nvofPrevSlot = curSlot; ofPendingFlow = false;
           continue;
         }
         int prevSlot = nvofPrevSlot;
-        int curSlot = (prevSlot + 1) & (OF_FRAME_RING - 1);
-        if (ofSlotBusy[curSlot]) {
-          BOOL done = FALSE; ctx->Flush();
-          while (ctx->GetData(ofSlotDoneQuery[curSlot], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-          ofSlotBusy[curSlot] = false;
-        }
-        ctx->CopySubresourceRegion(ofFrameTex[curSlot], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
-        ctx->End(ofDoneQuery); ctx->Flush();
-        { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
-
         if (!kickNvofExecute(prevSlot, curSlot, 0, errOut)) return false;
         syncNvofFlowOutput(0);
         if (!dispatchNvofComputeBlur(prevSlot, curSlot, 0, errOut)) return false;
@@ -2574,8 +2740,8 @@ struct Engine {
           ctx->CSSetShaderResources(0, 1, nullSrvs);
           ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
         }
-        ctx->End(nvReadyQuery[slot]); ctx->Flush();
-        enqueueNvencSlot(slot, nvFrameIdx++, t0);
+        uint64_t nvFv = signalNvSlotReady(slot);
+        enqueueNvencSlot(slot, nvFrameIdx++, t0, nvFv);
         framesEncoded++;
       }
       recordTexQuery(); ctx->Flush();
@@ -2632,8 +2798,8 @@ struct Engine {
       ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
       ctx->CSSetShaderResources(0, 1, nullSrvs);
       ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-      ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
-      enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
+      uint64_t nvFv = signalNvSlotReady(nvSlot);
+      enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
       subInFrame = 0; accumMask = 0; framesEncoded++;
     } else {
       ctx->Flush();
@@ -2651,7 +2817,178 @@ struct Engine {
     }
   }
 
-  void processAsyncPaintTask(const GpuTask& task) {
+  void discardPendingMarkers() {
+    while (!pendingMarkers.empty()) {
+      PendingMarker pm = pendingMarkers.front();
+      pendingMarkers.pop_front();
+      if (pm.srcTex) pm.srcTex->Release();
+      PaintEvent* ev = new PaintEvent();
+      ev->kind = 1; ev->segGen = pm.segGen; ev->tokenId = pm.tokenId;
+      emitPaintEvent(ev);
+    }
+  }
+
+  void handleValidatedPaint(ID3D11Texture2D* srcTex, bool isBgra, uint32_t taskSegGen, uint32_t tokenId, int raw) {
+    if (taskSegGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
+      srcTex->Release();
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = taskSegGen; ev->tokenId = tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    if (raw < 0) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = taskSegGen; ev->tokenId = tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    int ep = (raw >> 20) & 0xf, id = raw & 0xfffff;
+    if (id == 0 || ep != epoch || id < nextExpected) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = taskSegGen; ev->tokenId = tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    if (id > nextExpected) {
+      srcTex->Release();
+      discardPendingMarkers();
+      drainPendingNvofSync();
+      rewinds++;
+      if (rewinds > maxRewinds) {
+        { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = "seek2mp4 rewind limit exceeded"; }
+        gpuFatal.store(true, std::memory_order_release);
+        PaintEvent* ev = new PaintEvent(); ev->kind = 3; ev->segGen = taskSegGen; ev->tokenId = tokenId; ev->error = "seek2mp4 rewind limit exceeded";
+        emitPaintEvent(ev);
+        return;
+      }
+      epoch = (epoch + 1) & 0xf;
+      if (!(sub == 1 && cells > 1)) {
+        nextExpected = framesEncoded * steps + 1;
+        subInFrame = 0; acceptedSubInFrame = 0; accumMask = 0;
+        nvofHasPrev = false; acceptedNvofHasPrev = false; nvofPrevSlot = 0; ofPendingFlow = false;
+        framesAccepted = framesEncoded;
+      }
+      PaintEvent* ev = new PaintEvent(); ev->kind = 2; ev->segGen = taskSegGen; ev->tokenId = tokenId; ev->rewindId = nextExpected; ev->epoch = epoch;
+      emitPaintEvent(ev);
+      return;
+    }
+    int nextAcc = framesAccepted;
+    bool willEmit = false;
+    if (nvofActive) {
+      int avail = cells;
+      if (!acceptedNvofHasPrev) { acceptedNvofHasPrev = true; avail = std::max(0, cells - 1); }
+      int em = std::min(avail, totalFrames - nextAcc);
+      nextAcc += em; willEmit = em > 0;
+    } else if (sub == 1) {
+      int em = std::min(cells, totalFrames - nextAcc);
+      nextAcc += em; willEmit = em > 0;
+    } else {
+      acceptedSubInFrame++;
+      if (acceptedSubInFrame == steps) { acceptedSubInFrame = 0; nextAcc++; willEmit = true; }
+    }
+    framesAccepted = nextAcc;
+    nextExpected++;
+    const bool isDone = (framesAccepted >= totalFrames);
+    if (!isDone) {
+      PaintEvent* early = new PaintEvent();
+      early->kind = 0; early->segGen = taskSegGen; early->id = id; early->epoch = epoch;
+      early->emitted = willEmit; early->done = false; early->frames = framesAccepted;
+      pollTexQueriesInternal(false, &early->releasedTokens);
+      emitPaintEvent(early);
+    }
+
+    std::string err;
+    bool ok = processNvencTextureOnDevice(srcTex, isBgra, err, tokenId, id - 1);
+    srcTex->Release();
+    if (!ok) {
+      discardPendingMarkers();
+      { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = err; }
+      gpuFatal.store(true, std::memory_order_release);
+      PaintEvent* fev = new PaintEvent(); fev->kind = 3; fev->segGen = taskSegGen; fev->tokenId = tokenId; fev->error = err;
+      emitPaintEvent(fev);
+      return;
+    }
+    if (isDone) {
+      discardPendingMarkers();
+      PaintEvent* ev = new PaintEvent();
+      ev->kind = 0; ev->segGen = taskSegGen; ev->id = id; ev->epoch = epoch;
+      ev->emitted = willEmit; ev->done = true; ev->frames = framesEncoded;
+      pollTexQueriesInternal(false, &ev->releasedTokens);
+      emitPaintEvent(ev);
+    }
+  }
+
+  bool submitPendingMarker(const GpuTask& task) {
+    auto closeDup = [&](HANDLE h) { if (h) CloseHandle(h); };
+    if (task.segGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
+      closeDup(task.dupHandle);
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return false;
+    }
+    ID3D11Texture2D* srcTex = nullptr;
+    HRESULT hr = dev1->OpenSharedResource1(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    if (FAILED(hr) || !srcTex) hr = dev->OpenSharedResource(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    closeDup(task.dupHandle);
+    if (FAILED(hr) || !srcTex) {
+      rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return false;
+    }
+    const bool atlas = cells > 1;
+    const int texW = W * cols, texH = (H + 1) * rows;
+    D3D11_TEXTURE2D_DESC desc; srcTex->GetDesc(&desc);
+    if ((int)desc.Width != texW || (int)desc.Height != texH) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return false;
+    }
+    const bool isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    const int slot = mkRingHead & (MARKER_RING - 1);
+    mkRingHead++;
+    ID3D11Texture2D* stg = atlas ? atlasRingStg[isBgra ? 0 : 1][slot] : mkRingStg[isBgra ? 0 : 1][slot];
+    if (!stg) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return false;
+    }
+    if (atlas) {
+      copy_atlas_markers(ctx, stg, srcTex, W, H, cols, cells);
+    } else {
+      D3D11_BOX box = { 0, (UINT)H, 0, (UINT)MK, (UINT)(H + 1), 1 };
+      ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
+    }
+    uint64_t fv = ++mkFenceVal;
+    ctx4->Signal(mkFence, fv);
+    pendingMarkers.push_back({ srcTex, isBgra, task.segGen, task.tokenId, slot, fv });
+    return true;
+  }
+
+  void resolvePendingMarkerFront() {
+    if (pendingMarkers.empty()) return;
+    PendingMarker pm = pendingMarkers.front();
+    pendingMarkers.pop_front();
+    if (pm.segGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
+      pm.srcTex->Release();
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = pm.segGen; ev->tokenId = pm.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    const bool atlas = cells > 1;
+    ID3D11Texture2D* stg = atlas ? atlasRingStg[pm.isBgra ? 0 : 1][pm.ringSlot] : mkRingStg[pm.isBgra ? 0 : 1][pm.ringSlot];
+    int raw = -1;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (stg && SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+      raw = atlas ? decode_mapped_atlas_markers(mapped, cells, pm.isBgra, markerDisagreements)
+                  : decode_marker_px((const uint8_t*)mapped.pData, pm.isBgra, markerDisagreements);
+      ctx->Unmap(stg, 0);
+    }
+    handleValidatedPaint(pm.srcTex, pm.isBgra, pm.segGen, pm.tokenId, raw);
+  }
+
+  void processAsyncPaintTaskSyncFallback(const GpuTask& task) {
     auto closeDup = [&](HANDLE h) { if (h) CloseHandle(h); };
     if (task.segGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
       closeDup(task.dupHandle);
@@ -2693,120 +3030,119 @@ struct Engine {
         ctx->Unmap(stg, 0);
       }
     }
-    if (raw < 0) {
-      srcTex->Release(); rejectedStale++;
-      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
-      emitPaintEvent(ev);
-      return;
-    }
-    int ep = (raw >> 20) & 0xf, id = raw & 0xfffff;
-    if (id == 0 || ep != epoch || id < nextExpected) {
-      srcTex->Release(); rejectedStale++;
-      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
-      emitPaintEvent(ev);
-      return;
-    }
-    if (id > nextExpected) {
-      srcTex->Release();
-      drainPendingNvofSync();
-      rewinds++;
-      if (rewinds > maxRewinds) {
-        { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = "seek2mp4 rewind limit exceeded"; }
-        gpuFatal.store(true, std::memory_order_release);
-        PaintEvent* ev = new PaintEvent(); ev->kind = 3; ev->segGen = task.segGen; ev->tokenId = task.tokenId; ev->error = "seek2mp4 rewind limit exceeded";
-        emitPaintEvent(ev);
-        return;
-      }
-      epoch = (epoch + 1) & 0xf;
-      if (!(sub == 1 && cells > 1)) {
-        nextExpected = framesEncoded * steps + 1;
-        subInFrame = 0; acceptedSubInFrame = 0; accumMask = 0;
-        nvofHasPrev = false; acceptedNvofHasPrev = false; nvofPrevSlot = 0; ofPendingFlow = false;
-        framesAccepted = framesEncoded;
-      }
-      PaintEvent* ev = new PaintEvent(); ev->kind = 2; ev->segGen = task.segGen; ev->tokenId = task.tokenId; ev->rewindId = nextExpected; ev->epoch = epoch;
-      emitPaintEvent(ev);
-      return;
-    }
-    // Compute accepted frame count right after marker check so non-final ack unblocks Chromium IMMEDIATELY
-    int nextAcc = framesAccepted;
-    bool willEmit = false;
-    if (nvofActive) {
-      int avail = cells;
-      if (!acceptedNvofHasPrev) { acceptedNvofHasPrev = true; avail = std::max(0, cells - 1); }
-      int em = std::min(avail, totalFrames - nextAcc);
-      nextAcc += em; willEmit = em > 0;
-    } else if (sub == 1) {
-      int em = std::min(cells, totalFrames - nextAcc);
-      nextAcc += em; willEmit = em > 0;
-    } else {
-      acceptedSubInFrame++;
-      if (acceptedSubInFrame == steps) { acceptedSubInFrame = 0; nextAcc++; willEmit = true; }
-    }
-    framesAccepted = nextAcc;
-    nextExpected++;
-    const bool isDone = (framesAccepted >= totalFrames);
-    if (!isDone) {
-      PaintEvent* early = new PaintEvent();
-      early->kind = 0; early->segGen = task.segGen; early->id = id; early->epoch = epoch;
-      early->emitted = willEmit; early->done = false; early->frames = framesAccepted;
-      pollTexQueriesInternal(false, &early->releasedTokens);
-      emitPaintEvent(early);
-    }
-
-    std::string err;
-    bool ok = processNvencTextureOnDevice(srcTex, isBgra, err, task.tokenId, id - 1);
-    srcTex->Release();
-    if (!ok) {
-      { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = err; }
-      gpuFatal.store(true, std::memory_order_release);
-      PaintEvent* fev = new PaintEvent(); fev->kind = 3; fev->segGen = task.segGen; fev->tokenId = task.tokenId; fev->error = err;
-      emitPaintEvent(fev);
-      return;
-    }
-    if (isDone) {
-      PaintEvent* ev = new PaintEvent();
-      ev->kind = 0; ev->segGen = task.segGen; ev->id = id; ev->epoch = epoch;
-      ev->emitted = willEmit; ev->done = true; ev->frames = framesEncoded;
-      pollTexQueriesInternal(false, &ev->releasedTokens);
-      emitPaintEvent(ev);
-    }
+    handleValidatedPaint(srcTex, isBgra, task.segGen, task.tokenId, raw);
   }
 
   void gpuWorkerLoop() {
+    char pmEnv[8] = {};
+    DWORD pmN = GetEnvironmentVariableA("SEEK2MP4_PIPELINED_MARKERS", pmEnv, sizeof(pmEnv));
+    const bool forcePipelined = (pmN > 0 && pmEnv[0] == '1');
+    const bool canPipelineMarkers = forcePipelined && (ctx4 && mkFence && mkFenceEvent && gpuWakeEvent);
     while (true) {
+      if (canPipelineMarkers) {
+        bool wantBatch = true;
+        if (wantBatch) {
+          int submitted = 0;
+          while (pendingMarkers.size() < (size_t)MARKER_RING) {
+            GpuTask pt = {};
+            bool gotPaint = false;
+            {
+              std::lock_guard<std::mutex> lk(gpuMtx);
+              if (!gpuTasks.empty() && gpuTasks.front().kind == 3) {
+                pt = gpuTasks.front();
+                gpuTasks.pop_front();
+                gotPaint = true;
+              }
+            }
+            if (!gotPaint) break;
+            if (submitPendingMarker(pt)) submitted++;
+          }
+          if (submitted > 0) ctx->Flush();
+
+          if (!pendingMarkers.empty()) {
+            uint64_t doneVal = mkFence->GetCompletedValue();
+            while (!pendingMarkers.empty() && doneVal >= pendingMarkers.front().fenceVal) {
+              resolvePendingMarkerFront();
+              if (!pendingMarkers.empty()) doneVal = mkFence->GetCompletedValue();
+            }
+          }
+        }
+      }
+
       GpuTask task = {};
+      bool hasTask = false;
       {
         std::unique_lock<std::mutex> lk(gpuMtx);
-        if (gpuTasks.empty()) {
+        if (!gpuTasks.empty()) {
+          if (canPipelineMarkers && !pendingMarkers.empty() && gpuTasks.front().kind == 3) {
+            lk.unlock();
+            waitFenceZeroSpin(mkFence, mkFenceEvent, pendingMarkers.front().fenceVal);
+            resolvePendingMarkerFront();
+            continue;
+          }
+          task = gpuTasks.front();
+          gpuTasks.pop_front();
+          hasTask = true;
+        } else if (canPipelineMarkers) {
+          ResetEvent(gpuWakeEvent);
+        } else {
           if (!pendingTexQueries.empty()) {
             gpuCv.wait_for(lk, std::chrono::microseconds(500), [&]() { return !gpuTasks.empty(); });
           } else {
             gpuCv.wait(lk, [&]() { return !gpuTasks.empty(); });
           }
-        }
-        if (gpuTasks.empty()) {
-          lk.unlock();
-          if (paintTsfn) {
-            std::vector<uint32_t> rel;
-            pollTexQueriesInternal(false, &rel);
-            if (!rel.empty()) {
-              PaintEvent* ev = new PaintEvent(); ev->kind = 4; ev->segGen = segGen.load(std::memory_order_acquire); ev->releasedTokens = std::move(rel);
-              emitPaintEvent(ev);
-            }
-          } else {
-            pollTexQueriesInternal(false);
+          if (!gpuTasks.empty()) {
+            task = gpuTasks.front();
+            gpuTasks.pop_front();
+            hasTask = true;
           }
-          continue;
         }
-        task = gpuTasks.front();
-        gpuTasks.pop_front();
       }
+
+      if (!hasTask) {
+        if (paintTsfn && !pendingTexQueries.empty()) {
+          std::vector<uint32_t> rel;
+          pollTexQueriesInternal(false, &rel);
+          if (!rel.empty()) {
+            PaintEvent* ev = new PaintEvent(); ev->kind = 4; ev->segGen = segGen.load(std::memory_order_acquire); ev->releasedTokens = std::move(rel);
+            emitPaintEvent(ev);
+          }
+        } else if (!paintTsfn) {
+          pollTexQueriesInternal(false);
+        }
+        if (canPipelineMarkers) {
+          if (!pendingMarkers.empty()) {
+            uint64_t fv = pendingMarkers.front().fenceVal;
+            if (mkFence->GetCompletedValue() < fv) {
+              mkFence->SetEventOnCompletion(fv, mkFenceEvent);
+              if (mkFence->GetCompletedValue() < fv) {
+                HANDLE hs[2] = { gpuWakeEvent, mkFenceEvent };
+                WaitForMultipleObjects(2, hs, FALSE, 50);
+              }
+            }
+          } else if (!pendingTexQueries.empty()) {
+            WaitForSingleObject(gpuWakeEvent, 1);
+          } else {
+            WaitForSingleObject(gpuWakeEvent, 100);
+          }
+        }
+        continue;
+      }
+
       if (task.kind == 2) {
+        discardPendingMarkers();
         pollTexQueriesInternal(true);
         break;
       }
       if (task.kind == 1) {
+        while (!pendingMarkers.empty()) {
+          if (pendingMarkers.front().segGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
+            discardPendingMarkers();
+            break;
+          }
+          waitFenceZeroSpin(mkFence, mkFenceEvent, pendingMarkers.front().fenceVal);
+          resolvePendingMarkerFront();
+        }
         if (paintTsfn) {
           std::vector<uint32_t> rel;
           pollTexQueriesInternal(true, &rel);
@@ -2822,7 +3158,7 @@ struct Engine {
         continue;
       }
       if (task.kind == 3) {
-        processAsyncPaintTask(task);
+        processAsyncPaintTaskSyncFallback(task);
         continue;
       }
       if (!gpuFatal.load(std::memory_order_acquire) && task.srcTex) {
@@ -2854,6 +3190,7 @@ struct Engine {
       std::lock_guard<std::mutex> lk(gpuMtx);
       gpuDrained = false;
       gpuTasks.push_back({ 1, nullptr, true, nullptr, 0, 0 });
+      if (gpuWakeEvent) SetEvent(gpuWakeEvent);
     }
     gpuCv.notify_one();
     std::unique_lock<std::mutex> lk(gpuMtx);
@@ -2862,7 +3199,11 @@ struct Engine {
 
   void stopGpuThread() {
     if (!gpuThreadStarted) return;
-    { std::lock_guard<std::mutex> lk(gpuMtx); gpuTasks.push_back({ 2, nullptr, true, nullptr, 0, 0 }); }
+    {
+      std::lock_guard<std::mutex> lk(gpuMtx);
+      gpuTasks.push_back({ 2, nullptr, true, nullptr, 0, 0 });
+      if (gpuWakeEvent) SetEvent(gpuWakeEvent);
+    }
     gpuCv.notify_one();
     if (gpuThread.joinable()) gpuThread.join();
     gpuThreadStarted = false;
@@ -2885,14 +3226,20 @@ struct Engine {
     for (int i = 0; i < TEX_QUERY_SLOTS; i++) rel(texQueries[i]);
     pendingStaging.clear(); pendingTexQueries.clear();
     rel(yuvGpuUav); rel(yuvGpuBuf); rel(sumUav); rel(sumSrv); rel(sumTex); rel(cbPack); rel(cbAccum);
-    for (int i = 0; i < 2; i++) { rel(atlasMkStg[i]); rel(atlasFbStg[i]); }
+    for (int i = 0; i < 2; i++) {
+      rel(atlasMkStg[i]); rel(atlasFbStg[i]);
+      for (int j = 0; j < MARKER_RING; j++) { rel(mkRingStg[i][j]); rel(atlasRingStg[i][j]); }
+    }
+    auto closeEv = [](HANDLE& h) { if (h) { CloseHandle(h); h = nullptr; } };
+    closeEv(nvFenceEvent); closeEv(texFenceEvent); closeEv(mkFenceEvent); closeEv(ofFenceEvent); closeEv(gpuWakeEvent);
+    rel(nvFence); rel(texFence); rel(mkFence); rel(ofFence);
     rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
     rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
     rel(csCompositeVideoNv12); rel(csCompositeVideoBgra);
     rel(linSamp);
     rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
     rel(mkCtx); rel(mkDev1); rel(mkDev);
-    rel(ctx); rel(dev1); rel(dev);
+    rel(ctx4); rel(ctx); rel(dev5); rel(dev1); rel(dev);
   }
   ~Engine() { releaseAll(); }
 };
@@ -3035,7 +3382,7 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
     e->initNvencSession();
   }
 
-  if (e->nvencActive && wantAsyncGpu && e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba) {
+  if (e->nvencActive && wantAsyncGpu && ((e->ctx4 && e->mkFence && e->mkFenceEvent && e->gpuWakeEvent) || (e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba))) {
     e->asyncGpu = true;
     e->startGpuThread();
   }
@@ -3073,6 +3420,10 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
     };
     e->atlasFbStg[0] = makeAtlasStg(e->dev, DXGI_FORMAT_B8G8R8A8_UNORM);
     e->atlasFbStg[1] = makeAtlasStg(e->dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    for (int i = 0; i < MARKER_RING; i++) {
+      e->atlasRingStg[0][i] = makeAtlasStg(e->dev, DXGI_FORMAT_B8G8R8A8_UNORM);
+      e->atlasRingStg[1][i] = makeAtlasStg(e->dev, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
     if (e->mkDev) {
       e->atlasMkStg[0] = makeAtlasStg(e->mkDev, DXGI_FORMAT_B8G8R8A8_UNORM);
       e->atlasMkStg[1] = makeAtlasStg(e->mkDev, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -3324,6 +3675,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       }
       e->gpuTasks.push_back({ 0, srcTex, isBgra, nullptr, 0, 0 });
       e->gpuInFlight++;
+      if (e->gpuWakeEvent) SetEvent(e->gpuWakeEvent);
     }
     e->gpuCv.notify_one();
 
@@ -3845,6 +4197,7 @@ static napi_value js_submitTextureAsync(napi_env env, napi_callback_info info) {
   {
     std::lock_guard<std::mutex> lk(e->gpuMtx);
     e->gpuTasks.push_back({ 3, nullptr, true, dupHandle, tokenId, gen });
+    if (e->gpuWakeEvent) SetEvent(e->gpuWakeEvent);
   }
   e->gpuCv.notify_one();
   p_get_boolean(env, true, &out);
