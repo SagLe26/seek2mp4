@@ -98,6 +98,15 @@ function assertReelVideoAlignment(outMp4, frames) {
   assert.equal(realShifts, 0, `expected 0 shifted/duplicated/skipped video frames across ${frames} frames, got ${realShifts}`);
   assert.ok(avgMad < 3.0, `expected avg video luma MAD < 3.0, got ${avgMad.toFixed(3)}`);
   assert.ok(maxMad < 5.0, `expected max video luma MAD < 5.0, got ${maxMad.toFixed(3)}`);
+
+  // The 160x90 crops above cannot see sub-pixel geometry: a native video box one pixel too tall
+  // (object-fit shifting the picture by half a pixel) passed them at 40 dB. Compare at full size.
+  const psnrLog = spawnSync(ffmpegBin, [
+    '-hide_banner', '-i', outMp4, '-i', reelSrcMp4, '-frames:v', String(frames),
+    '-lavfi', '[0:v][1:v]psnr=shortest=1', '-f', 'null', '-'
+  ], { encoding: 'utf8', windowsHide: true }).stderr;
+  const psnrAvg = Number((/average:([\d.]+)/.exec(psnrLog) || [])[1]);
+  assert.ok(psnrAvg >= 46, `expected full-resolution PSNR against reel.mp4 >= 46 dB, got ${psnrAvg}`);
 }
 
 before(() => {
