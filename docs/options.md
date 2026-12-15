@@ -61,7 +61,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | --- | --- |
 | `SEEK2MP4_FFMPEG=<path>` | ffmpeg binary |
 | `SEEK2MP4_CACHE_DIR=<dir>\|off` | Chromium cache location, or disable it ([pages](pages.md#fonts-and-caching-between-renders)) |
-| `SEEK2MP4_SETUP_STATE=<path>` | Where `setup` stores its result (default `.seek2mp4-setup.json` in the install folder) |
+| `SEEK2MP4_SETUP_STATE=<path>` | Where `setup` stores its result (default `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one per install folder) |
 | `SEEK2MP4_SKIP_SETUP_CHECK=1` | Let `render` start without a passed setup |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |

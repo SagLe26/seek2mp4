@@ -506,7 +506,7 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | `dom-motion` 24 s `--nvof` balanced | 3.042 ms | 3.048 ms | 0% (OFA chặn, đúng như vòng 14 dự đoán) | +32% |
 
 - Render mặc định sau khi sửa trùng từng byte với `--qp 11`.
-- **Chưa biết:** vách QP này đo trên RTX 3060 Laptop (NVENC Ampere, driver 610.74). NVENC Ada/Blackwell có thể có vách ở QP khác; cần quét lại khi có máy khác.
+- **Đã kiểm trên GPU thứ hai (RTX 5060 desktop, NVENC Blackwell, driver 617.42):** vách vẫn nằm ở QP 14. `dom-motion` 24 s `--preset fast` (median 3 lần): QP 8 = 1,46 s, **QP 11 = 1,42 s**, QP 12 = 1,47 s, QP 13 = 1,48 s, **QP 14 = 1,67 s (+18%)**, QP 18 = 1,94 s, QP 22 = 1,81 s. QP 11 là điểm nhanh nhất trên cả hai đời NVENC.
 
 ### Vòng 16 — Preset mặc định `balanced`: P4 → P2
 
@@ -539,6 +539,8 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | `dom-motion` 24 s | 3.064 ms | **1.806 ms** | **1,70×** | +4% | −0,05 dB |
 | `motion-reel` 15 s | 2.130 ms | **1.370 ms** | **1,55×** | +3,6% | −0,03 dB |
 | `dom-motion` 24 s `--nvof` | 3.037 ms | **2.632 ms** | 1,15× | +3% | — |
+
+- **Đã kiểm trên RTX 5060 desktop (Blackwell):** `motion-reel` 15 s `--warm 3`, P4 = 1,57 s, P2 mặc định = 1,06 s, tức **1,48×**. Vậy P2 đúng trên cả Ampere lẫn Blackwell.
 
 ### Vòng 17 — Tầng sâu: nút NVENC và DVFS của GPU
 

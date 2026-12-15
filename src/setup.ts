@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -160,15 +161,22 @@ interface SetupState {
   checkedAt: string;
 }
 
-const STATE_FILE = '.seek2mp4-setup.json';
+// The state lives outside the install folder: `npx github:` reinstalls the package in place and
+// wiped a state file kept inside it. One file per install folder, because the GPU preference and
+// the Electron runtime belong to that install's electron.exe.
+function defaultStateDir(): string {
+  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'seek2mp4');
+}
 const GPU_PREF_KEY = 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences';
 
 /** Setup state file: `<install>/.seek2mp4-setup.json`, or SEEK2MP4_SETUP_STATE (e.g. for read-only installs). */
 export function setupStatePath(): string {
-  return process.env.SEEK2MP4_SETUP_STATE || path.join(packageRoot(), STATE_FILE);
+  if (process.env.SEEK2MP4_SETUP_STATE) return process.env.SEEK2MP4_SETUP_STATE;
+  const key = createHash('sha256').update(path.resolve(packageRoot()).toLowerCase()).digest('hex').slice(0, 12);
+  return path.join(defaultStateDir(), `setup-${key}.json`);
 }
 
-function packageVersion(): string {
+export function packageVersion(): string {
   try {
     return String(JSON.parse(fs.readFileSync(path.join(packageRoot(), 'package.json'), 'utf8')).version || '0.0.0');
   } catch {
@@ -373,7 +381,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       ffmpeg: ffmpegBin,
       checkedAt: new Date().toISOString()
     };
-    try { fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n'); } catch {}
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
+    } catch {}
   } else {
     try { fs.rmSync(statePath, { force: true }); } catch {}
   }

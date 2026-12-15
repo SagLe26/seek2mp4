@@ -4,6 +4,7 @@
 
 - [Benchmark your machine](#benchmark-your-machine)
 - [Current numbers (RTX 3060 Laptop)](#current-numbers-rtx-3060-laptop)
+- [Current numbers (RTX 5060 desktop)](#current-numbers-rtx-5060-desktop)
 - [History by version](#history-by-version)
 - [Reference GPU (RTX 5060, older version)](#reference-gpu-rtx-5060-older-version)
 - [Tuning workers for long renders](#tuning-workers-for-long-renders)
@@ -38,6 +39,27 @@ Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` 
 | `dom-motion` 24 s, `--nvof`, defaults | Warm renderer | 2.63 s | 9x |
 
 The `seek` average is about 0.5–0.7 ms per frame and there are no rewinds. Output is byte-identical across `--workers 1` to `4`.
+
+## Current numbers (RTX 5060 desktop)
+
+Measured on a fresh machine installed by an AI agent (December 2026, v0.1.0): NVIDIA GeForce RTX 5060 (driver 617.42, 1 NVENC engine), Intel Core i5-12400F, High performance power plan. `motion-reel` 15 s 1920x1080 @ 60 fps, 2 workers, warm runs are the median of 3.
+
+| Run | Wall time | Realtime |
+| --- | --- | --- |
+| `seek2mp4 bench` (cold, defaults) | **2.31 s** | 6.5x |
+| `--warm 3` (defaults: `balanced` = P2) | **1.06 s** | 14.2x |
+| `--warm 3` with `SEEK2MP4_NVENC_PRESET=p4` (the old `balanced`) | 1.57 s | 9.6x |
+| `--preset fast --warm 3 --segment-seconds auto` | 1.11 s | 13.5x |
+| `--nvof --warm 3` | 1.10 s | 13.6x |
+
+QP on this GPU (`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 4 workers, median of 3; bytes identical across the 3 runs):
+
+| QP | 8 | **11** (default) | 12 | 13 | 14 | 18 | 22 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Wall time | 1.46 s | **1.42 s** | 1.47 s | 1.48 s | 1.67 s | 1.94 s | 1.81 s |
+| File size | 23.4 MiB | 11.4 MiB | 9.4 MiB | 8.1 MiB | 6.5 MiB | 2.4 MiB | 1.6 MiB |
+
+Both defaults chosen on the RTX 3060 Laptop hold on this Blackwell GPU: P2 is 1.48x faster than P4, and encoding is fastest at QP ≤ 13, with the same slowdown from QP 14.
 
 ## History by version
 

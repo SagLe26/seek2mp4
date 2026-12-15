@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { render, renderStream, type AudioOption, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
-import { applyGpuPreference, checkSetup, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
+import { applyGpuPreference, checkSetup, packageVersion, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
 import { packageRoot } from './env.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
@@ -23,6 +23,7 @@ function printUsage(): void {
   seek2mp4 bench [options]        (seek2mp4 bench --help)
   seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> --fps <fps> --duration <sec> [options]
   seek2mp4 daemon <start|status|stop> [--idle-ms <ms>]
+  seek2mp4 --version
 
 Commands:
   setup                       Download the Electron runtime (about 160 MB, once), check Node.js,
@@ -74,6 +75,10 @@ function parseArgs(argv: string[]) {
     process.exit(0);
   }
   const cmd = argv[0];
+  if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+    console.log(packageVersion());
+    process.exit(0);
+  }
   if (cmd === 'skill') return { cmd: 'skill', args: argv.slice(1) } as const;
   if (cmd === 'bench') return { cmd: 'bench', args: argv.slice(1) } as const;
   if (cmd !== 'render' && cmd !== 'setup' && cmd !== 'daemon') {

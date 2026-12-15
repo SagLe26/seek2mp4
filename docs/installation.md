@@ -78,7 +78,7 @@ Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` before setup. I
 1. Downloads the pinned Electron runtime (about 160 MB, once). `npm install` does not download it, because Electron 45 has no install script.
 2. Checks Node.js, the GPU Chromium renders on (and that it is the NVIDIA GPU when there is one), Direct NVENC, NVIDIA Optical Flow and ffmpeg. Without NVENC, ffmpeg is required. With NVENC, a missing ffmpeg is only a warning.
 3. Renders a 1 s self-test end to end.
-4. Writes the result to `.seek2mp4-setup.json` in the install folder (override with `SEEK2MP4_SETUP_STATE=<path>`).
+4. Writes the result to `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one file per install folder, so reinstalling the same version in place keeps it (override with `SEEK2MP4_SETUP_STATE=<path>`).
 
 `seek2mp4 setup --json` prints the same checks as JSON for AI agents; progress goes to stderr. Each check has a `status` (`ok`, `warn` or `fail`) and, when something can be fixed, a `fix`.
 
