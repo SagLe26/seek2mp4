@@ -681,6 +681,19 @@ async function createNativeD3D11VideoDriver(videoEl, srcUrl, totalVideos) {
     }
   } catch {}
 
+  // The video opens with the rect measured before the worker injects html{height:H} (the window is
+  // H + 1 tall for the marker row). The worker calls this after that CSS lands; without it a
+  // height:100% video keeps an H + 1 box and object-fit shifts it down by half a pixel.
+  const syncRect = async () => {
+    const nr = videoEl.getBoundingClientRect();
+    const ncs = getComputedStyle(videoEl);
+    await window.__seek2mp4NativeVideo.rect({
+      dstX: nr.left, dstY: nr.top, dstW: nr.width, dstH: nr.height,
+      radius: parseFloat(ncs.borderTopLeftRadius) || 0, fit: ncs.objectFit || 'contain', alphaOverlay: 0
+    });
+  };
+  window.__seek2mp4SyncNativeVideoRect = syncRect;
+
   const seekTo = (tSec) => {
     virtualTime = Math.max(0, Number(tSec) || 0);
     videoEl.dispatchEvent(new Event('timeupdate'));
