@@ -638,6 +638,14 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 
 ---
 
+### Vòng 20 — `motion-reel` hoá ra là trang video: benchmark mặc định đo sai thứ
+
+- **Phát hiện:** từ commit đầu, `examples/motion-reel/index.html` chỉ là trang phát `reel.mp4`. Mọi chuyển động của reel được một canvas renderer vẽ sẵn ở nơi khác rồi nén vào mp4. Vì vậy mọi số `motion-reel` từ vòng 1 tới vòng 19 đo **đường video** (giải mã NVDEC → ghép → NVENC), không đo Chromium vẽ HTML. Các số đó vẫn đúng cho trang có `<video>`; phần render HTML đã được đo riêng bằng `dom-motion`.
+- **Sửa (0.1.4):** `motion-reel/index.html` giờ là chính canvas renderer gốc (canvas 2D, font nhúng, 9.000 hạt, mesh 320 mặt), bỏ thanh player và gắn `window.seek(t)` vẽ đúng một thời điểm. Trang video cũ thành `motion-reel/video.html` (`seek2mp4 bench --video`).
+- **Số đầu tiên** (RTX 3060 Laptop, ấm): reel canvas 9,7 s cho 15 s (93 fps), so với 1,65 s của trang video. `seek` chỉ mất ~0,6 ms, sau đó mỗi worker chờ Chromium raster ~38 ms/frame; 4 worker không nhanh hơn 2. `--nvof` gần như không tốn thêm, `--subframes 8` mất 44 s.
+- **Ý nghĩa:** với trang canvas nặng, nút thắt là **phía Chromium** (GPU process raster canvas 2D), không còn là NVENC. Đây là mặt trận tối ưu tiếp theo, và chưa vòng nào đo nó.
+- **Bài học:** biết benchmark mặc định thật sự đo cái gì trước khi tối ưu theo nó (quy tắc 13 nói về chất lượng; đây là cùng gốc rễ: phải nhìn vào nội dung thật của workload).
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.

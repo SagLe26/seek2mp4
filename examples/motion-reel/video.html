@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Motion reel</title>
+<!--
+  Default benchmark page: reel.mp4 (1920x1080, 60 fps, 15 s, H.264) shown alone, so the output is
+  the video itself with no player UI or other page content.
+
+  - No window.seek: seek2mp4 drives the <video> itself (native NVDEC on NVIDIA, WebCodecs otherwise).
+  - The video fills <html> (position:relative + inset:0), not the viewport or 100vh: seek2mp4's
+    offscreen window is one pixel taller than the output (marker row) and it constrains <html> to
+    the output size, so only boxes sized from <html> match the output exactly (docs/pages.md).
+  - object-fit: contain keeps the aspect ratio at any output size (black bars when it differs).
+    At 1920x1080 the source maps 1:1 to the output, so a render can be compared against reel.mp4.
+  - The <video> stays unobstructed and untransformed, which the native NVDEC path requires.
+  - muted only keeps a browser from trying to play sound; --audio still copies reel.mp4's audio track.
+-->
+<style>
+html { position: relative; height: 100%; overflow: hidden; background: #000; }
+body { margin: 0; }
+video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+</style>
+</head>
+<body>
+<video src="reel.mp4" preload="auto" playsinline muted></video>
+</body>
+</html>

@@ -17,9 +17,12 @@
 seek2mp4 bench
 ```
 
-It renders `examples/motion-reel/index.html`: 15 s of 1920x1080 at 60 fps (900 frames). The page is a single H.264 `<video>` (`reel.mp4`) filling the frame, with no other DOM content or web fonts, so it measures the native D3D11/NVDEC video path and NVENC on dense, high-detail content. Pass render options to try other settings:
+It renders `examples/motion-reel/index.html`: 15 s of 1920x1080 at 60 fps (900 frames), drawn by the page itself. A hand-written canvas 2D renderer computes every frame from `t`: kinetic type with embedded fonts, 9,000 particles, a 320-face 3D mesh, isometric grids, charts and a HUD. So the default benchmark measures HTML rendering, which is what most pages cost.
+
+`seek2mp4 bench --video` renders `examples/motion-reel/video.html` instead: the same reel, pre-rendered with motion blur into `reel.mp4` and played full-frame by one `<video>`. It measures the video path (hardware decode, composite, NVENC), which is much faster than drawing the reel. Pass render options to try other settings:
 
 ```powershell
+seek2mp4 bench --video --warm 3
 seek2mp4 bench --workers 4 --subframes 4 -o motion-reel-out.mp4
 seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 ```
@@ -30,7 +33,19 @@ seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 
 Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` = P2 + AQ, QP 11, 2 workers.
 
-> The `motion-reel` rows in this file were measured on the earlier version of `examples/motion-reel/index.html`, which framed the video at 1200x675 inside a header, scene timeline and Google Fonts text. The current page shows the reel full-frame, which gives NVENC more detail to encode: on the same machine and session, `--preset fast --warm 3 --segment-seconds auto` took 1.61 s (about 560 fps) instead of 1.43 s for the earlier page.
+> **Until 0.1.3, `motion-reel` was a video page.** Every `motion-reel` row below and in the history measured `reel.mp4` played by a `<video>` (the video path), first framed at 1200x675 inside a header, scene timeline and Google Fonts text, then full-frame. That page is now `motion-reel/video.html` (`seek2mp4 bench --video`). The default page now draws the reel on canvas; its numbers are in the next table.
+
+| Canvas reel (`seek2mp4 bench`, 15 s 1080p60, defaults) | Mode | Wall time | Realtime |
+| --- | --- | --- | --- |
+| `seek2mp4 bench` (`w=2`) | Cold | **10.5 s** | 1.4x |
+| `--warm 3` | Warm renderer | **9.7 s** | 1.55x |
+| `--nvof --warm 2` | Warm renderer | 9.7 s | 1.55x |
+| `--subframes 8 --workers 4 --warm 2` | Warm renderer | 44.3 s | 0.34x |
+| `--video --warm 3` (the video page, defaults) | Warm renderer | 1.65 s | 9.1x |
+
+The canvas reel is limited by Chromium drawing the canvas, not by seek2mp4: `window.seek` returns in about 0.6 ms, then each worker waits about 38 ms per frame for Chromium's raster, and 4 workers are no faster than 2. `--nvof` motion blur adds almost nothing on top. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
+
+The rows below were measured on the video page:
 
 | Workload | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |

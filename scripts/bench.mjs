@@ -8,9 +8,14 @@ import { createRenderer, getGpuCapabilities, render, renderStream } from '../dis
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
+const videoEntry = path.join(root, 'examples', 'motion-reel', 'video.html');
 
 function printHelp() {
   console.log(`seek2mp4 default self-benchmark (examples/motion-reel/index.html)
+
+The default page draws the 15 s 1080p60 reel itself on canvas 2D (particles, 3D mesh, type), so it
+measures HTML rendering. --video renders reel.mp4 played by a single <video> instead, which
+measures the video path (hardware decode -> composite -> encode).
 
 Usage:
   seek2mp4 bench [options]        (from a source checkout: npm run bench [-- [options]])
@@ -18,6 +23,7 @@ Usage:
 
 Options:
   --entry <path>             HTML entry (default: examples/motion-reel/index.html)
+  --video                    Benchmark the video path: examples/motion-reel/video.html
   --width <px>               Frame width (default: 1920)
   --height <px>              Frame height (default: 1080)
   --fps <n>                  Frames per second (default: 60)
@@ -71,6 +77,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '-h' || a === '--help') { printHelp(); process.exit(0); }
     else if (a === '--entry') entry = path.resolve(take(i++, a));
+    else if (a === '--video') entry = videoEntry;
     else if (a === '--width') width = Number(take(i++, a));
     else if (a === '--height') height = Number(take(i++, a));
     else if (a === '--fps') fps = Number(take(i++, a));

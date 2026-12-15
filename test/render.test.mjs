@@ -923,7 +923,7 @@ describe('seek2mp4 render integration', () => {
       return;
     }
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'video.html');
     const RW = 960, RH = 540;
     // ~15-25 KB per 540p frame -> 8-frame chunks land at SHM offsets well past 64 KB and not granularity-aligned,
     // exercising readShmBuffer(name, bytes, offset) view alignment to dwAllocationGranularity.
@@ -1100,7 +1100,7 @@ window.seek(0);
       t.skip('Direct NVENC unavailable on this machine');
       return;
     }
-    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'index.html');
+    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'video.html');
     const outMp4 = path.join(tmpDir, 'reel-frame-accuracy.mp4');
 
     // Render 4 s @ 60 fps = 240 frames across 2 segments on 2 workers (crosses segment boundary at frame 120)
@@ -1119,7 +1119,7 @@ window.seek(0);
       t.skip('Direct NVENC unavailable on this machine');
       return;
     }
-    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'index.html');
+    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'video.html');
     // reel.mp4 keyframes: 0, 2.1, 3.0, 3.5, 4.0, 4.95 s. With 1.5 s segments on 3 workers, segment 1 starts cold at
     // 1.5 s (rewinds to the 0 s IDR -> 89 decoded-but-never-composited frames) and segment 3 at 4.5 s rewinds to the
     // 4.0 s IDR when picked up by the segment-0 worker; workers=1 walks the video continuously with no rewind.
@@ -1233,7 +1233,7 @@ window.seek(0);
       return;
     }
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'video.html');
     const coldW1 = path.join(tmpDir, 'warmdet-reel-c1.mp4');
     const coldW2 = path.join(tmpDir, 'warmdet-reel-c2.mp4');
     const warm1 = path.join(tmpDir, 'warmdet-reel-w1.mp4');
@@ -1292,7 +1292,7 @@ window.seek(0);
   it('muxes AAC audio natively without FFmpeg (--audio auto and explicit path) deterministically across workers', async (t) => {
     const caps = getGpuCapabilities();
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'video.html');
     const reelMp4 = path.join(repoRoot, 'examples', 'motion-reel', 'reel.mp4');
     const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
     const ffprobeBin = ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
