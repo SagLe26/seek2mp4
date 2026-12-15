@@ -657,8 +657,8 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
 });
 
 describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => {
-  it('extracts and trims AAC audio directly from examples/motion-reel/reel.mp4 without FFmpeg', () => {
-    const reelMp4 = path.join(root, 'examples', 'motion-reel', 'reel.mp4');
+  it('extracts and trims AAC audio directly from test/fixtures/reel.mp4 without FFmpeg', () => {
+    const reelMp4 = path.join(root, 'test', 'fixtures', 'reel.mp4');
     const track = extractMp4AudioTrack(reelMp4, 4);
     assert.ok(track, 'must extract audio track from reel.mp4');
     assert.equal(track.codec, 'mp4a');
@@ -681,7 +681,7 @@ describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => 
   });
 
   it('writes +faststart MP4 with both vide and soun tracks via writeFaststartMp4()', () => {
-    const reelMp4 = path.join(root, 'examples', 'motion-reel', 'reel.mp4');
+    const reelMp4 = path.join(root, 'test', 'fixtures', 'reel.mp4');
     const audioTrack = extractMp4AudioTrack(reelMp4, 1);
     assert.ok(audioTrack);
     const sps = Buffer.from([0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50]);

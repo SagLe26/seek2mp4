@@ -30,7 +30,7 @@ RTX 3060 Laptop, 8 subframes, 60 fps, 3 alternating runs each:
 Trade-offs:
 
 - **Output differs slightly.** Raster tiles start at other offsets inside the grid, so gradients can come out one level apart (about 54 dB PSNR against normal mode). Pages without gradients are byte-identical, and atlas output is repeatable and independent of `--workers`.
-- **Pages that decode video get slower.** Every copy decodes its own video: `motion-reel` with 8 subframes took 6.4 s instead of 3.8 s.
+- **Pages that decode video get slower.** Every copy decodes its own video: a full-frame 15 s 1080p60 `<video>` page with 8 subframes took 6.4 s instead of 3.8 s.
 - Each copy loads and runs the page's scripts separately, which adds about 0.15 s of startup.
 - With 2 or more workers the GPU becomes the limit (98–99% busy, where normal mode saturates the CPU), so adding workers stops helping sooner.
 

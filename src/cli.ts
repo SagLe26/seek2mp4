@@ -34,7 +34,7 @@ Commands:
   skill                       Install the seek2mp4 agent skill with the skills CLI (npx skills add):
                               it asks which agents (Claude Code, Codex, Cursor, ...) and whether to
                               install for this project or globally. --path prints the skill folder.
-  bench                       Benchmark this machine on the bundled 15 s 1080p60 motion reel (--video: video path).
+  bench                       Benchmark this machine on the bundled 15 s 1080p60 canvas motion reel.
   render                      Render an HTML page that defines window.seek(t) to MP4.
 
 Render options:

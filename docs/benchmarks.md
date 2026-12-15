@@ -19,10 +19,10 @@ seek2mp4 bench
 
 It renders `examples/motion-reel/index.html`: 15 s of 1920x1080 at 60 fps (900 frames), drawn by the page itself. A hand-written canvas 2D renderer computes every frame from `t`: kinetic type with embedded fonts, 9,000 particles, a 320-face 3D mesh, isometric grids, charts and a HUD. So the default benchmark measures HTML rendering, which is what most pages cost.
 
-`seek2mp4 bench --video` renders `examples/motion-reel/video.html` instead: the same reel, pre-rendered with motion blur into `reel.mp4` and played full-frame by one `<video>`. It measures the video path (hardware decode, composite, NVENC), which is much faster than drawing the reel. Pass render options to try other settings:
+Pass render options to try other settings:
 
 ```powershell
-seek2mp4 bench --video --warm 3
+seek2mp4 bench --warm 3
 seek2mp4 bench --workers 4 --subframes 4 -o motion-reel-out.mp4
 seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 ```
@@ -33,7 +33,7 @@ seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 
 Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` = P2 + AQ, QP 11, 2 workers.
 
-> **Until 0.1.3, `motion-reel` was a video page.** Every `motion-reel` row below and in the history measured `reel.mp4` played by a `<video>` (the video path), first framed at 1200x675 inside a header, scene timeline and Google Fonts text, then full-frame. That page is now `motion-reel/video.html` (`seek2mp4 bench --video`). The default page now draws the reel on canvas; its numbers are in the next table.
+> **Until 0.1.3, `motion-reel` was a page that only played a pre-rendered `reel.mp4`.** Numbers measured on it are left out here; they measured video decode and encode, not page rendering. The research log keeps them.
 
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60, defaults) | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
@@ -43,33 +43,21 @@ Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` 
 | `--nvof --warm 3` | Warm renderer | **5.7 s** | 2.6x |
 | `--graphite --warm 3` (experimental) | Warm renderer | **2.2 s** | 6.8x |
 | `--subframes 8 --workers 4 --warm 2` | Warm renderer | 44.3 s | 0.34x |
-| `--video --warm 3` (the video page, defaults) | Warm renderer | 1.63 s | 9.2x |
 
-The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `--video` or `dom-motion`. `--nvof` motion blur adds almost nothing on top. `--graphite` switches Chromium to the Skia Graphite rasterizer, which draws S5 about 2.5x faster; it is opt-in because heavy canvas output is then not byte-repeatable and S5 shows a few stray lines. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
+The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `<video>` or DOM pages. `--nvof` motion blur adds almost nothing on top. `--graphite` switches Chromium to the Skia Graphite rasterizer, which draws S5 about 2.5x faster; it is opt-in because heavy canvas output is then not byte-repeatable and S5 shows a few stray lines. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
 
-The rows below were measured on the video page:
+DOM motion page (`examples/dom-motion.html`):
 
 | Workload | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
-| `seek2mp4 bench` (`motion-reel` 15 s, `w=2`, defaults) | Cold, including Electron startup | **2.5–2.6 s** | 5.8x |
-| `motion-reel` 15 s, `--preset fast --segment-seconds auto` | Warm renderer | **1.35 s** | 11x |
-| `motion-reel` 15 s, `--preset fast`, with `--audio` | Warm renderer | 1.36 s | 11x |
 | `dom-motion` 24 s 1080x1920, defaults | Warm renderer | 1.81 s | 13x |
 | `dom-motion` 24 s, `--nvof`, defaults | Warm renderer | 2.63 s | 9x |
 
-The `seek` average is about 0.5–0.7 ms per frame and there are no rewinds. Output is byte-identical across `--workers 1` to `4`.
+Output is byte-identical across `--workers 1` to `4`.
 
 ## Current numbers (RTX 5060 desktop)
 
-Measured on a fresh machine installed by an AI agent (December 2026, v0.1.0): NVIDIA GeForce RTX 5060 (driver 617.42, 1 NVENC engine), Intel Core i5-12400F, High performance power plan. `motion-reel` 15 s 1920x1080 @ 60 fps, 2 workers, warm runs are the median of 3.
-
-| Run | Wall time | Realtime |
-| --- | --- | --- |
-| `seek2mp4 bench` (cold, defaults) | **2.31 s** | 6.5x |
-| `--warm 3` (defaults: `balanced` = P2) | **1.06 s** | 14.2x |
-| `--warm 3` with `SEEK2MP4_NVENC_PRESET=p4` (the old `balanced`) | 1.57 s | 9.6x |
-| `--preset fast --warm 3 --segment-seconds auto` | 1.11 s | 13.5x |
-| `--nvof --warm 3` | 1.10 s | 13.6x |
+Measured on a fresh machine installed by an AI agent (December 2026, v0.1.0): NVIDIA GeForce RTX 5060 (driver 617.42, 1 NVENC engine), Intel Core i5-12400F, High performance power plan.
 
 QP on this GPU (`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 4 workers, median of 3; bytes identical across the 3 runs):
 
@@ -78,7 +66,7 @@ QP on this GPU (`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 
 | Wall time | 1.46 s | **1.42 s** | 1.47 s | 1.48 s | 1.67 s | 1.94 s | 1.81 s |
 | File size | 23.4 MiB | 11.4 MiB | 9.4 MiB | 8.1 MiB | 6.5 MiB | 2.4 MiB | 1.6 MiB |
 
-Both defaults chosen on the RTX 3060 Laptop hold on this Blackwell GPU: P2 is 1.48x faster than P4, and encoding is fastest at QP ≤ 13, with the same slowdown from QP 14.
+The QP default chosen on the RTX 3060 Laptop holds on this Blackwell GPU: encoding is fastest at QP ≤ 13, with the same slowdown from QP 14.
 
 ## History by version
 
@@ -86,16 +74,6 @@ These rows were measured on the same RTX 3060 Laptop under Core v3 to v4.2, at t
 
 | Workload | Mode | Wall time | FPS | Realtime | Mux / TTFB |
 | --- | --- | --- | --- | --- | --- |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `balanced` (`SEEK2MP4_MUX=ffmpeg`) | 3.17 s | 284 | 4.7x | 201–286 ms (ffmpeg) |
-| `motion-reel` 15 s | Cold, `w=2`, `--preset fast` (`direct-stream` + NVDEC) | 2.76 s | 326 | 5.4x | 12 ms |
-| `motion-reel` 15 s | CLI `--daemon`, `w=2`, `--preset fast` | 1.46 s | 616 | 10.3x | 11 ms |
-| `motion-reel` 15 s | Warm, `w=2`, `--preset fast` | 1.48–1.49 s | 605–609 | 10.1x | 10–11 ms |
-| `motion-reel` 15 s | Warm `renderStream()`, `w=2`, `--chunk-frames 15` | 1.50 s | 601 | 10.0x | TTFB 86 ms |
-| `motion-reel` 15 s | Warm `renderStream()`, `w=2`, `--chunk-frames 8` | 1.49 s | 604 | 10.1x | TTFB 65 ms |
-| `motion-reel` 15 s | Warm, `w=2`, `--segment-seconds auto --preset fast` (v4.1) | 1.47 s | 612 | 10.2x | 10–11 ms |
-| `motion-reel` 15 s | Warm, `w=2`, `--nvof --preset fast` (v4.2; v4.1: 1.61 s; v4: 1.83 s) | 1.58 s | 570 | 9.5x | 12 ms |
-| `motion-reel` 15 s | Warm, `w=2`, `--nvof --segment-seconds auto --preset fast` (v4.2) | 1.51 s | 596 | 9.9x | 12 ms |
-| `motion-reel` 15 s | Warm `renderStream()`, `--chunk-frames 8 --preset fast` (v4.2; v4.1 mux 49 ms) | 1.50 s | 600 | 10.0x | TTFB 68 ms, mux 38 ms |
 | `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `sub=8` | 2.28 s | 53 | 0.9x | 5 ms |
 | `dom-motion` 2 s | Warm, `w=1`, `sub=8 --preset fast` | 1.42–1.45 s | 83–85 | 1.4x | 1 ms |
 | `dom-motion` 8 s (480f) | Cold, `w=4`, `sub=8` | 4.29 s | 112 | 1.9x | 4 ms |
@@ -132,7 +110,7 @@ With the defaults the same render took 25.1 s.
 
 - Past the GPU's limit, renders slow down or stall: 12 workers on the RTX 3060 Laptop took 72–129 s. Raise `--workers` step by step.
 - Output bytes do not depend on `--workers`, but they do depend on `--segment-seconds`.
-- `--segment-seconds auto` gives every worker one segment, which skips per-segment resets: `motion-reel --nvof w=2` went from 1.57 to 1.50 s. Its output depends on the worker count.
+- `--segment-seconds auto` gives every worker one segment, which skips per-segment resets. Its output depends on the worker count.
 
 ## Compared with Playwright screenshots + ffmpeg
 

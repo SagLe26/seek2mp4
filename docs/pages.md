@@ -82,6 +82,5 @@ Google Fonts can make renders differ. For the same CSS URL, Google sometimes ret
 `examples/` ships with seek2mp4:
 
 - `motion-reel/index.html`: a 15 s 1080p60 motion reel drawn on canvas 2D by `window.seek(t)` (kinetic type, 9,000 particles, a 3D mesh, charts), with embedded fonts. `--audio` takes its soundtrack from `soundtrack.m4a`. It is the default `seek2mp4 bench` workload. Add `--subframes 8` or `--nvof` for motion blur.
-- `motion-reel/video.html`: the same reel pre-rendered into `reel.mp4`, played full-frame by a single `<video>`. It has no `window.seek`; seek2mp4 drives the video through the native D3D11/NVDEC path. `seek2mp4 bench --video` renders it.
 - `dom-motion.html`: synthetic DOM/CSS motion, good for testing motion blur.
 - `canvas.html`: synthetic Canvas 2D drawing.

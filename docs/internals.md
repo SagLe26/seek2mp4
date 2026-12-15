@@ -44,7 +44,7 @@ The source MP4's `moov` is parsed with positioned reads, without reading the who
 On eligible local `<video>` pages, `IMFSourceReader` (DXVA/NVDEC) decodes H.264/HEVC straight into VRAM NV12 on the engine's own device. One fused compute pass (`csCompositeVideoNv12`) composites rounded corners and the DOM layer and writes straight into NVENC's input.
 
 - This skips WebCodecs, Canvas2D and Chromium's video compositing.
-- Average seek time on `motion-reel` drops from 0.66 ms to 0.20 ms.
+- Average seek time on a full-frame 1080p60 `<video>` page drops from 0.66 ms to 0.20 ms.
 - Quality: 51.76 dB PSNR against WebCodecs.
 - After a keyframe rewind, only the final decoded frame is copied.
 - `SEEK2MP4_NATIVE_VIDEO=0` disables native decoding.
