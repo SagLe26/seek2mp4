@@ -20,8 +20,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `subframes` | `--subframes` | `1` | Motion-blur subframes per frame (`1..16`) |
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
 | `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (NVIDIA hardware optical flow) |
-| `atlas` | `--atlas` | off | Paint several subframes or frames per Chromium paint (local files only) |
-| `graphite` | `--graphite` | off | Experimental: rasterize with Chromium's Skia Graphite. Much faster heavy canvas 2D; canvas output is not byte-repeatable |
+| `atlas` | `--atlas` | off | Paint several subframes or frames per Chromium paint (local files only; use only on very light pages — 2–2.8x slower on heavy DOM/CSS pages) |
+| `graphite` | `--graphite` | off | Experimental: rasterize with Chromium's Skia Graphite. Faster on heavy canvas 2D and CSS effects, 8–16% slower on heavy DOM/SVG; output is not byte-repeatable on heavy pages |
 | `workers` | `--workers` | auto | Parallel workers. The default scales with CPU cores (`cores / 2`, at most 4) and with the number of NVENC engines |
 | `segmentSeconds` | `--segment-seconds` | `2` | Segment length in seconds, or `'auto'`: split MP4 file renders evenly across workers (frame counts differ by at most 1); live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'` or `'hyperframes'` ([pages](pages.md#pages-without-windowseek)) |
@@ -43,8 +43,9 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | Fastest encode | `--preset fast` | About 5% faster than `balanced`; about −0.25 dB PSNR in flat areas (no AQ) |
 | Smaller files | `--qp 18` … `--qp 22` | QP 22 is about 40% of the size of QP 11 (≈ 52 → 48.6 dB PSNR) |
 | Motion blur, fast | `--nvof` | One capture per frame; blur from optical flow, about 47 dB against real 8-subframe blur |
-| Motion blur, exact | `--subframes 8` (+ `--atlas`) | About 8x the paint work; `--atlas` wins back 1.5–2x on pages without `<video>` |
-| Heavy canvas 2D | `--graphite` | Canvas reel 5.6 → 2.2 s (2.5x). DOM and `<video>` pages: same speed, DOM within 60 dB of default and still byte-identical across workers. Canvas output changes run to run (worst frame 47 dB apart, not visible) and Graphite can mis-draw paths: in the reel's 9,000-particle scene a few stray lines appear |
+| Motion blur, exact | `--subframes 8` (+ `--atlas`) | About 8x the paint work; `--atlas` wins back 1.5–2x on very light pages without `<video>`, but is 2–2.8x slower on heavy DOM/CSS pages |
+| Heavy canvas 2D / CSS effects | `--graphite` | Canvas reel 5.8 → 2.3 s (2.5x), CSS effects 9–21% faster; **8–16% slower on heavy DOM/SVG** (`motion-dom`). Light DOM and WebGL stay byte-identical within Graphite, but heavy pages change run to run (worst frame 47 dB apart on canvas, not visible) and Graphite can mis-draw paths: in the reel's 9,000-particle scene a few stray lines appear |
+| Heavy DOM/SVG page | `--workers 6` (about the number of physical CPU cores) | Measured on a 6-core Ryzen 5600H: `motion-dom` 14.1 → 8.9 s (−37%) going from the default 4 workers to 6, 8 workers slower again. Not a free win everywhere: CSS-effects pages were 11% slower at 6, light and `<video>` pages are flat. More workers also means more RAM and a slower cold start, and heavy pages can differ by ~1 grey level between worker counts |
 | Faster single render | `--segment-seconds auto` | Output then depends on `--workers`. Can be slower on `<video>` pages when the split lands mid-GOP |
 | Many renders in a row | `--daemon` / `createRenderer()` | Skips about 0.7 s of Electron startup per render; holds RAM/VRAM until idle |
 

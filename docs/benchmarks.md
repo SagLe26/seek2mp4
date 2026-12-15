@@ -38,6 +38,18 @@ Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` 
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60, defaults) | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
 | `seek2mp4 bench` (`w=2`) | Cold | **7.1 s** | 2.1x |
+
+### Five-page benchmark corpus (RTX 3060 Laptop, Ryzen 5600H, commit `5c9b24f`)
+
+1920×1080 @ 60 fps, 15 s (900 frames), warm median of 3 runs, `balanced` (P2 + AQ, QP 11), `segmentSeconds=2`. Run locally with `seek2mp4 bench --page <name> --warm 3`.
+
+| Page | Ganesh w=1 / w=2 / w=4 | Graphite w=1 / w=2 / w=4 | Primary bottleneck | Byte-identical (`w=1 == w=2`)? |
+| --- | --- | --- | --- | --- |
+| `motion-dom` (748 DOM/SVG nodes) | 29.16 / 22.33 / 15.57 s | 33.96 / 24.09 / 17.07 s (−8 to −16%) | Chromium `CrGpuMain` OOP-Raster | No (min 50.95 dB, invisible) |
+| `effects` (1080p blur/backdrop/mask/blend) | 13.63 / 8.57 / 5.23 s | 10.81 / 7.33 / 4.74 s (+9 to +21%) | OOP-Raster + Viz 29 RenderPass | No (min 50.83 dB, invisible) |
+| `webgl` (WebGL2 FBM + 6,400 tris) | 2.16 / 1.68 / 1.64 s | 1.78 / 1.60 / 1.61 s (+18% at w=1) | NVENC + OSR sync | **Yes (100% SHA-256)** |
+| `canvas-reel` (`examples/motion-reel`) | 10.67 / 6.29 / 5.96 s | 3.92 / 2.34 / 2.12 s (2.7–2.8x, stray lines at S5) | `CrGpuMain` `internalDrawPath` + S5 straggler | No (min 53.55 dB, invisible) |
+| `dom-motion` (light DOM reference) | 1.47 / 1.12 / 1.08 s | 1.44 / 1.15 / 1.09 s (flat) | NVENC | **Yes (100% SHA-256)** |
 | `--warm 3` (`w=2`) | Warm renderer | **5.7–6.1 s** | 2.5–2.6x |
 | `--workers 4 --warm 3` | Warm renderer | **5.7 s** | 2.6x |
 | `--nvof --warm 3` | Warm renderer | **5.7 s** | 2.6x |

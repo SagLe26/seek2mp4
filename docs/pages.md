@@ -54,12 +54,13 @@ Checked against `hyperframes render` (0.10.46) on its scaffold with tweens and a
 
 ## Determinism
 
-Output is split into fixed-length segments starting from frame 0, independent of `--workers`. Fixed Chromium raster flags, seeded dithering and fixed encoder threading give **byte-identical MP4s across runs and across worker counts**.
+Output is split into fixed-length segments starting from frame 0, independent of `--workers`. Fixed Chromium raster flags, seeded dithering and fixed encoder threading give **byte-identical MP4s across runs and across worker counts** for light DOM, WebGL and `<video>` pages.
 
-Limits:
+Limits (measured on Electron 45 / Chromium 156):
 
 - This holds on one machine with the same GPU, driver, Electron and ffmpeg build. A different driver or encoder build can produce different bytes.
-- **Heavy canvas 2D on the GPU** can break the guarantee slightly. Chromium's GPU rasterizer (Skia Ganesh) caches paths and glyphs, and what it drew earlier in the same process can change a few pixels by 1–3 levels. On the bundled canvas reel, `--workers 1` and `--workers 2` differ from 2.2 s on; repeated runs with the same worker count match. DOM pages, `<video>` pages and light canvas drawing are not affected. Canvas on the CPU (`SEEK2MP4_CHROMIUM_ARGS=--disable-accelerated-2d-canvas`) is byte-identical across worker counts but about 3x slower on that page. With `--graphite`, heavy canvas output also changes from run to run (by at most about 47 dB PSNR, not visible); DOM and `<video>` pages stay byte-identical across worker counts.
+- **Heavy DOM/SVG, CSS-filter and GPU-canvas pages** can differ by about 1 grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB, visually indistinguishable) because Chromium's GPU rasterizer (Skia Ganesh) caches paths, tiles and glyphs per process. On the 5-page benchmark corpus, `dom-motion` and `webgl` are 100% byte-identical across runs and worker counts; `motion-dom` (min 50.95 dB), `effects` (min 50.83 dB) and `canvas-reel` (min 53.55 dB) stay above 50 dB. Canvas on the CPU (`SEEK2MP4_CHROMIUM_ARGS=--disable-accelerated-2d-canvas`) is byte-identical across worker counts but about 3x slower on the canvas reel.
+- **With `--graphite`**, output is not byte-repeatable across runs on heavy DOM/SVG, CSS-filter or canvas pages (run-to-run PSNR ≥ 47 dB on canvas, ≥ 50 dB on heavy DOM); `webgl` and light `dom-motion` remain byte-identical within Graphite.
 - `--segment-seconds auto` derives the segment length from the worker count. Its output is repeatable for a given `--workers`, but not identical across worker counts.
 - The page breaks determinism if it uses `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations, or assets that load after `window.ready`.
 

@@ -714,6 +714,29 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 - **Chưa từng đo:** trang nhiều chữ, SVG, CSS `filter`/`backdrop-filter`/`box-shadow`, ảnh lớn, WebGL, project Remotion/HyperFrames nặng.
 - **Bài học:** quy tắc 14 ở [mục 2.4](#24-quy-tắc-rút-ra).
 
+### Vòng 24 — Đo 5 trang thật (DOM/SVG, CSS effects, WebGL, Canvas, mốc nhẹ) & đo lại kết luận cũ
+
+- **Khởi nguồn:** thực thi danh sách "còn phải đo lại trên trang nặng" của vòng 23 trên bộ 5 trang 1920×1080 @ 60 fps, 15 s (900 frame), warm trung vị 3 lần (`RTX 3060 Laptop`, `Ryzen 5600H`, commit `5c9b24f`): `motion-dom` (748 node DOM/SVG), `effects` (ảnh 1080p + blur/backdrop/mask/blend), `webgl` (WebGL2 FBM + 6.400 tam giác), `canvas-reel` (`examples/motion-reel`), `dom-motion`.
+- **Phát hiện chính:**
+  - **Nửa chặn:** `motion-dom` (29,16 / 22,33 / 15,57 s ở w=1/2/4) và `effects` (13,63 / 8,57 / 5,23 s) bị chặn bởi `CrGpuMain` OOP-Raster (và 29 RenderPass của Viz trên `effects`); `webgl` (2,16 / 1,68 / 1,64 s) và `dom-motion` (1,47 / 1,12 / 1,08 s) bị chặn bởi NVENC; `CopyOutput` OSR chỉ tốn 0,16–0,19 ms/frame (~1–2% trên trang nặng).
+  - **Graphite:** nhanh hơn 2,7–2,8× trên `canvas-reel` (nhưng vẫn lỗi vẽ hạt S5, min 13,2 dB tại f460) và nhanh hơn 9–21% trên `effects`, nhưng **chậm hơn 8–16%** trên `motion-dom` (33,96 / 24,09 / 17,07 s).
+  - **Tất định:** `dom-motion` và `webgl` trùng byte 100% giữa mọi số worker; `motion-dom` (min 50,95 dB), `effects` (min 50,83 dB) và `canvas-reel` (min 53,55 dB) lệch ~1 mức xám ở mép khử răng cưa (không nhìn thấy bằng mắt).
+  - **Đo lại tham số cũ:** multi-process mặc định `w>=2` được xác nhận cực mạnh (`shared_host` chậm +63% trên `effects`, +110% trên `motion-dom`); `SEEK2MP4_PAINT_RATE=720` và `DEFAULT_MAX_IN_FLIGHT=3` giữ nguyên (`mif=6` chậm +10,1% trên `motion-dom` w=4); `--atlas` **chậm thảm +112% đến +176%** trên `effects`/`motion-dom` (chỉ dùng cho trang rất nhẹ); `segmentSeconds=2` giữ nguyên; bỏ reset/warmup làm `motion-dom` w=4 chậm +9,5%.
+
+### Vòng 25 — Quét `--num-raster-threads`, đo bão hoà GPU/CPU cảnh hạt, Graphite D3D12/Vulkan, và trần số worker
+
+- **Quét `--num-raster-threads` (default / 2 / 4 / 6 / 8 × w=1/2/4 trên cả 5 trang):** kết quả phẳng trong nhiễu trên mọi trang (`motion-dom` w=4: default 14,35 s → rt=4 14,18 s (−1,2%), rt=6 14,10 s (−1,8%); `effects` w=4: 5,00 → 4,89 s (−2,3%); `canvas-reel`, `dom-motion`, `webgl` phẳng ±1–2%; `dom-motion` và `webgl` trùng SHA-256 100%). Không đạt ngưỡng >5% nên **không bật mặc định** (với OOP-Raster, raster chạy trên `CrGpuMain` thay vì CPU raster worker pool).
+- **Cảnh hạt `canvas-reel` (6–10 s) bão hoà gì?**
+  - Đo `nvidia-smi` + CPU %: `canvas-reel` w=1/2/4 tốn 10,25 / 5,93 / 5,58 s với GPU util chỉ **20,9 / 21,8 / 22,3%**, công suất 24,9 / 30,3 / 36,4 W, **0% throttle nhiệt/điện** (chỉ `0x1 GpuIdle`), CPU tổng 30,7 / 44,5 / 50,9%.
+  - Trace CDP `disabled-by-default-skia.gpu` (20 frame tại `t=7,0 s`): **`skgpu::ganesh::Device::drawPath` → `SurfaceDrawContext::internalDrawPath` chiếm 975,3 ms / 1.042,2 ms (93,6% thời gian luồng GPU!)**, trong khi `GrDrawingManager::flush` chỉ 37,3 ms (3,6%).
+  - **Kết luận:** GPU 3D và CPU tổng đều không bão hoà; `canvas-reel` chững ở w=2 → w=4 do **lệch tải segment (straggler)**: cảnh hạt 6–10 s nằm gọn trong 2 segment (`seg 3, 4` ở `segmentSeconds=2`), mỗi segment bị nghẽn đơn luồng `CrGpuMain::internalDrawPath`, nên worker 3–4 ngồi chờ.
+- **Graphite D3D12 & Vulkan:** cờ `--skia-graphite-backend=dawn-d3d12` không tồn tại trong Electron 45 (Chromium 156); cờ thật là `--skia-graphite-dawn-backend=d3d12|d3d11|vulkan` (xác nhận qua `app.getGPUInfo('complete')` trả `GraphiteDawnD3D12` / `GraphiteDawnVulkan`). Kết quả: `d3d12` lỗi trên `canvas-reel` (`Cannot read properties of undefined (reading '0')`) và ngang Ganesh trên `motion-dom`; `vulkan` chậm ngang Ganesh trên `canvas-reel` (10,29 s w=1, 6,02 s w=2) và lỗi hình nặng (PSNR avg 30,03 dB, min 6,99 dB tại f299). **Giữ nguyên `--graphite` mặc định (`GraphiteDawnD3D11`).**
+- **Quét số worker w=4 / 6 / 8:** `motion-dom` tiếp tục tăng tốc mạnh từ w=4 (**13,93 s**) lên w=6 (**8,72 s, −37,4%**, khớp 6 nhân vật lý Ryzen 5600H) rồi chậm lại ở w=8 (10,03 s); `effects` đạt đỉnh ở w=4 (4,85 vs 5,41 / 4,99 s); `canvas-reel` (5,58 / 5,38 / 5,65 s) và `dom-motion` (1,70 / 1,71 / 1,72 s) phẳng. Giữ mặc định số worker hiện tại; đề xuất người dùng dùng `--workers <số nhân vật lý>` cho trang DOM/SVG nặng.
+- **Orchestrator kiểm lại (Claude):**
+  - Con số `--num-raster-threads=4` −12,3% của vòng 24 **không tái lập** khi quét kỹ ở vòng 25 (−1,2%). Lý do khả dĩ: vòng 24 so một lần đo `base` lệch nhiễu. Bài học: mỏ vàng >10% từ một cặp A/B đơn lẻ phải quét lại trước khi ship (quy tắc 4 áp dụng cả cho kết quả tốt).
+  - `motion-dom` w=4 vs w=6 đo xen kẽ 2 lượt × `--warm 3`: 14,06 / 14,24 s vs **8,86 / 8,93 s (−37%)**, khớp số của agy.
+  - Kết luận "cảnh hạt chững do lệch tải segment" mâu thuẫn với vòng 21 (cắt segment 0,5 s để 4 worker cùng ăn cảnh hạt chỉ nhanh ~13%). GPU util 21% và CPU tổng ≤ 51% cho thấy không bão hoà tổng, nhưng mỗi tiến trình bị chặn ở một luồng `CrGpuMain` (`internalDrawPath`, 93,6%). Câu hỏi còn mở: vì sao 4 luồng `CrGpuMain` song song không cho 4× — nghi SMT/xung nhân khi 8 luồng nặng chạy trên 6 nhân, chưa đo.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -768,7 +791,10 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Cờ zero-copy + tắt vsync | 15,52 s | Chậm thảm | Không dùng |
 | `ID3D11Fence::Signal` cho từng subframe | `accumMs` 5 → 108 ms | ~112 µs kernel escape mỗi lần | Chỉ dùng ở điểm drain |
 | Hai `ofFlowTex` chạy song song | Chậm hơn | WDDM nghẽn giữa OFA và compute/NVENC | Bỏ |
-| Atlas cho trang có `<video>` | Chậm hơn | Mỗi iframe nhân bản một decoder video | Không dùng cho trang video |
+| Atlas cho trang có `<video>` hoặc DOM/CSS nặng | Chậm hơn (+112% `effects`, +176% `motion-dom`, vòng 24) | Mỗi iframe nhân bản decoder video hoặc tăng diện tích raster OOP-Raster | Chỉ dùng cho trang rất nhẹ / `subframes` cao |
+| `--num-raster-threads=2..8` (vòng 25) | `motion-dom` w=4 −1,2% đến −1,8% (trong nhiễu) | Với OOP-Raster (`--enable-gpu-rasterization`), raster chạy trên `CrGpuMain`, không bị CPU raster worker pool chặn | Không bật mặc định |
+| `DEFAULT_MAX_IN_FLIGHT=6` cho `sub=1` (vòng 24) | `motion-dom` w=4 chậm +10,1% (16,40 vs 14,90 s) | Tăng áp lực hàng đợi raster/compositor trên trang DOM nặng | Giữ `DEFAULT_MAX_IN_FLIGHT = 3` |
+| `--skia-graphite-dawn-backend=d3d12` / `vulkan` (vòng 25) | `d3d12` lỗi OSR trên `canvas-reel`; `vulkan` chậm ngang Ganesh và PSNR min 6,99 dB | Shared texture OSR / backend Dawn chưa ổn định ngoài D3D11 | Giữ mặc định `GraphiteDawnD3D11` |
 | `--segment-seconds 7.5` để chia đều reel | 1.493 vs 1.455 ms | Seek vào giữa GOP phải decode bỏ cả đoạn | Không dùng |
 | `--segment-seconds auto` chia đều theo frame (vòng 18) | `reel` 1.343 → 1.375 ms; `dom` 3 s 237 → 218 ms | Trang có video: điểm cắt giữa GOP; trang DOM: nhanh hơn | Giữ (tuỳ chọn) |
 | Bỏ `Flush()` thứ hai mỗi frame (vòng 18) | Wall trong nhiễu | `gpuThread` không nằm trên đường găng ở w=2 trên 5600H; chỉ tiết kiệm 60–85 ms CPU driver | Giữ |

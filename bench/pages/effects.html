@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>effects</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: #070911; color: #f8fafc; font-family: "Segoe UI", system-ui, sans-serif; }
+  #stage { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+  .photo-layer { position: absolute; inset: -120px; width: 2160px; height: 1320px; object-fit: cover; transform-origin: center center; }
+  #photoBlur { filter: blur(16px) saturate(1.25); opacity: 0.45; }
+  #photoMaskWrap {
+    position: absolute; inset: 0;
+    -webkit-mask-image: radial-gradient(circle 420px at 50% 50%, #000 0%, #000 58%, transparent 100%);
+    mask-image: radial-gradient(circle 420px at 50% 50%, #000 0%, #000 58%, transparent 100%);
+  }
+  .blend-wash { position: absolute; inset: 0; pointer-events: none; }
+  #wash1 { background: linear-gradient(125deg, rgba(56,189,248,0.55), rgba(168,85,247,0.45) 55%, rgba(244,114,182,0.5)); mix-blend-mode: screen; }
+  #wash2 { background: radial-gradient(900px 600px at 75% 30%, rgba(251,191,36,0.42), rgba(15,23,42,0.55)); mix-blend-mode: overlay; }
+  #wash3 { background: linear-gradient(200deg, rgba(16,185,129,0.28), rgba(30,41,59,0.55)); mix-blend-mode: multiply; }
+  .glass-card {
+    position: absolute; border-radius: 28px; padding: 34px 38px;
+    background: linear-gradient(145deg, rgba(255,255,255,0.16), rgba(255,255,255,0.05));
+    border: 1px solid rgba(255,255,255,0.26);
+    backdrop-filter: blur(22px) saturate(1.5); -webkit-backdrop-filter: blur(22px) saturate(1.5);
+    box-shadow: 0 35px 90px rgba(0,0,0,0.6), 0 12px 32px rgba(56,189,248,0.22), inset 0 1px 0 rgba(255,255,255,0.35);
+  }
+  .glass-title { font-size: 46px; font-weight: 800; letter-spacing: -0.02em; filter: drop-shadow(0 8px 18px rgba(0,0,0,0.55)); }
+  .glass-sub { font-size: 20px; color: rgba(241,245,249,0.88); margin-top: 12px; line-height: 1.5; }
+  .bokeh { position: absolute; border-radius: 50%; filter: blur(18px); mix-blend-mode: screen; }
+  .floating-badge {
+    position: absolute; border-radius: 20px; padding: 18px 24px;
+    background: rgba(15,23,42,0.72); border: 1px solid rgba(255,255,255,0.22);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.55); filter: drop-shadow(0 10px 20px rgba(56,189,248,0.3));
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="photoA" class="photo-layer" alt="" />
+  <img id="photoBlur" class="photo-layer" alt="" />
+  <div id="photoMaskWrap"><img id="photoB" class="photo-layer" alt="" /></div>
+  <div id="wash1" class="blend-wash"></div>
+  <div id="wash2" class="blend-wash"></div>
+  <div id="wash3" class="blend-wash"></div>
+  <div id="bokehWrap"></div>
+
+  <div id="glassMain" class="glass-card" style="left:110px;top:150px;width:780px;height:410px;">
+    <div class="glass-title">OPTICAL LAYERS</div>
+    <div class="glass-sub">Large 1080p raster assets with Ken Burns motion, CSS backdrop-filter frosted panels, radial mask reveal, mix-blend-mode washes, blur &amp; multi-layer drop shadows.</div>
+    <svg width="680" height="120" viewBox="0 0 680 120" style="margin-top:28px;filter:drop-shadow(0 6px 14px rgba(56,189,248,0.45));">
+      <path d="M0 60 Q 85 10, 170 60 T 340 60 T 510 60 T 680 60" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/>
+      <path d="M0 72 Q 85 110, 170 72 T 340 72 T 510 72 T 680 72" fill="none" stroke="#f472b6" stroke-width="4" stroke-linecap="round"/>
+    </svg>
+  </div>
+
+  <div id="glassSide" class="glass-card" style="left:1080px;top:490px;width:720px;height:430px;">
+    <div class="glass-title" style="font-size:38px;">COMPOSITING STRESS</div>
+    <div class="glass-sub" id="timeReadout">t = 0.00s * 1920x1080 * 60fps</div>
+    <div style="display:flex;gap:18px;margin-top:26px;">
+      <div style="flex:1;padding:18px;border-radius:16px;background:rgba(15,23,42,0.55);box-shadow:0 16px 36px rgba(0,0,0,0.45);">
+        <div style="font-size:14px;color:#94a3b8;">FILTER</div>
+        <div style="font-size:28px;font-weight:700;color:#38bdf8;margin-top:4px;">blur + drop</div>
+      </div>
+      <div style="flex:1;padding:18px;border-radius:16px;background:rgba(15,23,42,0.55);box-shadow:0 16px 36px rgba(0,0,0,0.45);">
+        <div style="font-size:14px;color:#94a3b8;">BLEND</div>
+        <div style="font-size:28px;font-weight:700;color:#f472b6;margin-top:4px;">screen/over</div>
+      </div>
+    </div>
+  </div>
+  <div id="badges"></div>
+</div>
+<script>
+(() => {
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function makeProceduralImageBlob(seed, theme) {
+    const c = document.createElement('canvas'); c.width = 1920; c.height = 1080;
+    const ctx = c.getContext('2d'); const rng = mulberry32(seed);
+    const g = ctx.createLinearGradient(0, 0, 1920, 1080);
+    if (theme === 0) { g.addColorStop(0,'#0f172a'); g.addColorStop(0.45,'#1e3a8a'); g.addColorStop(1,'#4c1d95'); }
+    else { g.addColorStop(0,'#1f102e'); g.addColorStop(0.5,'#7c2d12'); g.addColorStop(1,'#0f766e'); }
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 1920, 1080);
+    for (let layer = 0; layer < 8; layer++) {
+      ctx.beginPath(); const baseY = 260 + layer*110; ctx.moveTo(0, 1080);
+      for (let x = 0; x <= 1920; x += 60) {
+        ctx.lineTo(x, baseY + Math.sin(x*0.004 + layer*1.2 + seed)*(70+layer*12) + Math.cos(x*0.011+layer)*28);
+      }
+      ctx.lineTo(1920, 1080); ctx.closePath();
+      const hue = theme === 0 ? (200 + layer*16) : (18 + layer*24);
+      ctx.fillStyle = `hsla(${hue}, 65%, ${18+layer*5}%, 0.72)`; ctx.fill();
+    }
+    for (let i = 0; i < 420; i++) {
+      ctx.beginPath(); ctx.arc(rng()*1920, rng()*1080, 4+rng()*55, 0, Math.PI*2);
+      ctx.fillStyle = `hsla(${Math.floor(rng()*360)}, 80%, 70%, ${(0.06+rng()*0.18).toFixed(3)})`; ctx.fill();
+    }
+    return new Promise((resolve) => c.toBlob((blob) => resolve(URL.createObjectURL(blob)), 'image/png'));
+  }
+
+  const photoA = document.getElementById('photoA'), photoBlur = document.getElementById('photoBlur');
+  const photoB = document.getElementById('photoB'), photoMaskWrap = document.getElementById('photoMaskWrap');
+  const glassMain = document.getElementById('glassMain'), glassSide = document.getElementById('glassSide');
+  const timeReadout = document.getElementById('timeReadout'), wash1 = document.getElementById('wash1'), wash2 = document.getElementById('wash2');
+
+  const rng = mulberry32(991122);
+  const bokehWrap = document.getElementById('bokehWrap'), bokehs = [];
+  const bCols = ['#38bdf8','#f472b6','#fbbf24','#34d399','#a78bfa'];
+  for (let i = 0; i < 14; i++) {
+    const d = document.createElement('div'); d.className = 'bokeh';
+    const sz = 90 + rng()*190; d.style.width = sz+'px'; d.style.height = sz+'px';
+    d.style.background = bCols[i%bCols.length]; d.style.opacity = (0.22+rng()*0.25).toFixed(2);
+    bokehWrap.appendChild(d);
+    bokehs.push({ el: d, x: rng()*1920, y: rng()*1080, ax: 60+rng()*120, ay: 40+rng()*90, f: 0.35+rng()*0.6, ph: rng()*6.28 });
+  }
+  const badgesWrap = document.getElementById('badges'), badges = [];
+  const bLabels = ['Backdrop Blur 22px','Mask Spotlight','Mix-Blend Screen','Ken Burns 1080p','Drop Shadow','Multi Box-Shadow'];
+  for (let i = 0; i < 6; i++) {
+    const b = document.createElement('div'); b.className = 'floating-badge';
+    b.style.left = (140 + i*285)+'px'; b.style.top = (i%2===0 ? 640 : 120)+'px';
+    b.innerHTML = `<div style="font-size:13px;color:#94a3b8;font-family:Consolas,monospace;">FX-0${i+1}</div><div style="font-size:19px;font-weight:700;margin-top:4px;">${bLabels[i]}</div>`;
+    badgesWrap.appendChild(b); badges.push({ el: b, i });
+  }
+
+  window.ready = (async () => {
+    const [urlA, urlB] = await Promise.all([makeProceduralImageBlob(101, 0), makeProceduralImageBlob(202, 1)]);
+    photoA.src = urlA; photoBlur.src = urlA; photoB.src = urlB;
+    await Promise.all([photoA.decode(), photoBlur.decode(), photoB.decode()]);
+  })();
+
+  window.seek = function(t) {
+    const scA = 1.04 + 0.14*(t/15), txA = -40 + 80*Math.sin(t*0.28), tyA = -30 + 60*Math.cos(t*0.22);
+    photoA.style.transform = `translate3d(${txA.toFixed(2)}px, ${tyA.toFixed(2)}px, 0) scale(${scA.toFixed(4)})`;
+    photoBlur.style.transform = `translate3d(${(-txA*0.6).toFixed(2)}px, ${(-tyA*0.6).toFixed(2)}px, 0) scale(${(scA+0.04).toFixed(4)})`;
+    const scB = 1.18 - 0.12*(t/15), txB = 55*Math.cos(t*0.31), tyB = 45*Math.sin(t*0.25);
+    photoB.style.transform = `translate3d(${txB.toFixed(2)}px, ${tyB.toFixed(2)}px, 0) scale(${scB.toFixed(4)})`;
+    const mx = 50 + 26*Math.sin(t*0.55), my = 50 + 22*Math.cos(t*0.43), mr = 360 + 110*Math.sin(t*0.7);
+    const maskVal = `radial-gradient(circle ${mr.toFixed(0)}px at ${mx.toFixed(1)}% ${my.toFixed(1)}%, #000 0%, #000 55%, transparent 100%)`;
+    photoMaskWrap.style.webkitMaskImage = maskVal; photoMaskWrap.style.maskImage = maskVal;
+    wash1.style.opacity = (0.45 + 0.25*Math.sin(t*0.6)).toFixed(3);
+    wash2.style.opacity = (0.4 + 0.25*Math.cos(t*0.5)).toFixed(3);
+    glassMain.style.transform = `translate3d(${(Math.sin(t*0.7)*48).toFixed(2)}px, ${(Math.cos(t*0.55)*28).toFixed(2)}px, 0)`;
+    glassSide.style.transform = `translate3d(${(Math.cos(t*0.65)*52).toFixed(2)}px, ${(Math.sin(t*0.5)*32).toFixed(2)}px, 0)`;
+    timeReadout.textContent = `t = ${t.toFixed(2)}s * 1920x1080 * 60fps`;
+    for (const bk of bokehs) bk.el.style.transform = `translate3d(${(bk.x+Math.sin(t*bk.f+bk.ph)*bk.ax).toFixed(1)}px, ${(bk.y+Math.cos(t*bk.f*0.8+bk.ph)*bk.ay).toFixed(1)}px, 0)`;
+    for (const bd of badges) bd.el.style.transform = `translate3d(${(Math.sin(t*1.1+bd.i*0.9)*22).toFixed(1)}px, ${(Math.cos(t*0.9+bd.i*1.1)*18).toFixed(1)}px, 0)`;
+  };
+})();
+</script>
+</body>
+</html>

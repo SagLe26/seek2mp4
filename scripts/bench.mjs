@@ -8,6 +8,14 @@ import { createRenderer, getGpuCapabilities, render, renderStream } from '../dis
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
+const NAMED_PAGES = {
+  'canvas-reel': path.join(root, 'examples', 'motion-reel', 'index.html'),
+  'motion-reel': path.join(root, 'examples', 'motion-reel', 'index.html'),
+  'dom-motion': path.join(root, 'examples', 'dom-motion.html'),
+  'motion-dom': path.join(root, 'bench', 'pages', 'motion-dom.html'),
+  'effects': path.join(root, 'bench', 'pages', 'effects.html'),
+  'webgl': path.join(root, 'bench', 'pages', 'webgl.html')
+};
 
 function printHelp() {
   console.log(`seek2mp4 default self-benchmark (examples/motion-reel/index.html)
@@ -20,6 +28,7 @@ Usage:
   node scripts/bench.mjs [options]
 
 Options:
+  --page <name>              Named benchmark page: canvas-reel (default), motion-dom, effects, webgl, dom-motion
   --entry <path>             HTML entry (default: examples/motion-reel/index.html)
   --width <px>               Frame width (default: 1920)
   --height <px>              Frame height (default: 1080)
@@ -75,6 +84,13 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') { printHelp(); process.exit(0); }
+    else if (a === '--page') {
+      const name = take(i++, a).toLowerCase();
+      const target = NAMED_PAGES[name];
+      if (!target) throw new Error(`Unknown --page "${name}". Available: ${Object.keys(NAMED_PAGES).join(', ')}`);
+      if (!fs.existsSync(target)) throw new Error(`Benchmark page "${name}" not found at ${target} (bench/pages/ is only in source checkouts).`);
+      entry = target;
+    }
     else if (a === '--entry') entry = path.resolve(take(i++, a));
     else if (a === '--width') width = Number(take(i++, a));
     else if (a === '--height') height = Number(take(i++, a));
