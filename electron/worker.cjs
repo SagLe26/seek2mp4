@@ -53,16 +53,17 @@ const MAX_IN_FLIGHT_CAP = 8;
 // at preset P1 with 2 workers is ~3% slower (2.86 vs 2.76 s). Bytes do not depend on depth.
 const DEFAULT_MAX_IN_FLIGHT = 3;
 const SEEK_GRACE_MS = 3000;
-const DEFAULT_PAINT_RATE = 960;
-const ADAPTIVE_SHARED_PAINT_RATE = 480;
+// Core v4.3: with demand-driven requestAnimationFrame in preload.cjs (zero idle Blink BeginMainFrames),
+// 720 Hz (1.39 ms period) matches Chromium's ~1.35 ms 1080p OSR paint latency cleanly: avoids both the
+// 960 Hz (1.04 ms) Nyquist beat penalty (-8.6% wall & -22% CPU on dom-motion sub=8) and the 480 Hz
+// quantization floor on shared-host motion-reel/NVOF. Atlas paints 4-8x fewer times and stays at 480 Hz.
+const DEFAULT_PAINT_RATE = 720;
+const ADAPTIVE_ATLAS_PAINT_RATE = 480;
 
-// In atlas mode (cells >= 2) or when multiple slots share one Chromium GPU process,
-// 960 Hz fires ~16x empty DidNotProduceFrame ticks per real paint and pegs the GPU process CPU.
-// 480 Hz keeps full throughput while cutting DidNotProduceFrame IPC traffic in half (+10-11% wall gain).
-const resolvePaintRate = (isAtlas = false, sharedSlots = 1) => {
+const resolvePaintRate = (isAtlas = false, _sharedSlots = 1) => {
   const n = Number(process.env.SEEK2MP4_PAINT_RATE);
   if (Number.isInteger(n) && n >= 1 && n <= 1920) return n;
-  if (isAtlas || sharedSlots >= 2) return ADAPTIVE_SHARED_PAINT_RATE;
+  if (isAtlas) return ADAPTIVE_ATLAS_PAINT_RATE;
   return DEFAULT_PAINT_RATE;
 };
 

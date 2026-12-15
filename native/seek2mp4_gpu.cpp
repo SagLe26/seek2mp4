@@ -117,6 +117,20 @@ static fn_napi_create_threadsafe_function p_create_tsfn;
 static fn_napi_call_threadsafe_function p_call_tsfn;
 static fn_napi_release_threadsafe_function p_release_tsfn;
 
+static void set_thread_name(const wchar_t* name) {
+  typedef HRESULT (WINAPI *PFN_SetThreadDescription)(HANDLE, PCWSTR);
+  static PFN_SetThreadDescription fn = (PFN_SetThreadDescription)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
+  if (fn) fn(GetCurrentThread(), name);
+}
+static inline bool dev_hot_lock_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    char b[8] = {};
+    DWORD n = GetEnvironmentVariableA("SEEK2MP4_DEV_LOCK", b, sizeof(b));
+    cached = (n > 0 && b[0] == '1') ? 1 : 0;
+  }
+  return cached == 1;
+}
 static double now_ms() {
   static LARGE_INTEGER freq = {};
   if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
@@ -1497,6 +1511,7 @@ struct Engine {
   }
 
   void ioWorkerLoop() {
+    set_thread_name(L"seek2mp4-ioThread");
     while (true) {
       std::vector<uint8_t> slab;
       {
@@ -2002,6 +2017,7 @@ struct Engine {
   }
 
   void nvWorkerLoop() {
+    set_thread_name(L"seek2mp4-nvThread");
     std::deque<PendingNvenc> inFlight;
     auto flushCmafChunk = [&]() {
       if (nvOutMode != 3 || nvChunkSizes.empty() || !chunkTsfn || !p_call_tsfn) return;
@@ -2164,7 +2180,7 @@ struct Engine {
         std::lock_guard<std::mutex> lk(nvMtx);
         if (nvThreadErr.empty()) nvThreadErr = "nvEncLockBitstream failed";
       }
-      { std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvFn.nvEncUnmapInputResource(nvEnc, p.mapped); }
+      { std::unique_lock<std::mutex> dlk(devMtx, std::defer_lock); if (dev_hot_lock_enabled()) dlk.lock(); gGpu.nvFn.nvEncUnmapInputResource(nvEnc, p.mapped); }
       double dt = now_ms() - p.queuedAt;
       {
         std::lock_guard<std::mutex> lk(nvMtx);
@@ -2227,13 +2243,13 @@ struct Engine {
           SwitchToThread();
         }
       }
-      std::unique_lock<std::mutex> devLk(devMtx);
+      std::unique_lock<std::mutex> devLk(devMtx, std::defer_lock); if (dev_hot_lock_enabled()) devLk.lock();
       NV_ENC_MAP_INPUT_RESOURCE mr = {};
       mr.version = NVENCAPI_STRUCT_VERSION(4);
       mr.registeredResource = nvReg[task.slot];
       NVENCSTATUS st = gGpu.nvFn.nvEncMapInputResource(nvEnc, &mr);
       if (st != NV_ENC_SUCCESS) {
-        devLk.unlock();
+        if (devLk.owns_lock()) devLk.unlock();
         {
           std::lock_guard<std::mutex> lk(nvMtx);
           if (nvThreadErr.empty()) nvThreadErr = "nvEncMapInputResource failed";
@@ -2252,7 +2268,7 @@ struct Engine {
       st = gGpu.nvFn.nvEncEncodePicture(nvEnc, &pp);
       if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
         gGpu.nvFn.nvEncUnmapInputResource(nvEnc, mr.mappedResource);
-        devLk.unlock();
+        if (devLk.owns_lock()) devLk.unlock();
         const char* msg = gGpu.nvFn.nvEncGetLastErrorString ? gGpu.nvFn.nvEncGetLastErrorString(nvEnc) : "";
         {
           std::lock_guard<std::mutex> lk(nvMtx);
@@ -2262,7 +2278,7 @@ struct Engine {
         nvFreeCv.notify_all();
         continue;
       }
-      devLk.unlock();
+      if (devLk.owns_lock()) devLk.unlock();
       inFlight.push_back({ task.slot, mr.mappedResource, task.queuedAt });
       if (inFlight.size() >= NVENC_INFLIGHT_DEPTH) drainFront(true);
     }
@@ -2707,7 +2723,7 @@ struct Engine {
     NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
     exOut.outputBuffer = ofFlowBuf[flowIdx];
     NV_OF_STATUS ofSt;
-    { std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofExecute(nvOf, &exIn, &exOut); }
+    { std::unique_lock<std::mutex> dlk(devMtx, std::defer_lock); if (dev_hot_lock_enabled()) dlk.lock(); ofSt = gGpu.nvofExecute(nvOf, &exIn, &exOut); }
     if (ofSt != NV_OF_SUCCESS) {
       char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
       if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
@@ -3127,6 +3143,38 @@ struct Engine {
       emitPaintEvent(ev);
       return;
     }
+    const bool atlas = cells > 1;
+    const int texW = W * cols, texH = (H + 1) * rows;
+    int raw = -1;
+    bool isBgra = true;
+    bool mkReadOk = false;
+    if (mkDev1 && mkCtx && mkStgBgra && mkStgRgba && (!atlas || (atlasMkStg[0] && atlasMkStg[1]))) {
+      ID3D11Texture2D* mkTex = nullptr;
+      if (SUCCEEDED(mkDev1->OpenSharedResource1(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&mkTex)) && mkTex) {
+        D3D11_TEXTURE2D_DESC mdesc; mkTex->GetDesc(&mdesc);
+        if ((int)mdesc.Width != texW || (int)mdesc.Height != texH) {
+          mkTex->Release(); closeDup(task.dupHandle); rejectedStale++;
+          PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+          emitPaintEvent(ev);
+          return;
+        }
+        isBgra = (mdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || mdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        if (atlas) {
+          raw = read_atlas_markers(mkCtx, atlasMkStg[isBgra ? 0 : 1], mkTex, W, H, cols, cells, isBgra, markerDisagreements);
+        } else {
+          ID3D11Texture2D* stg = isBgra ? mkStgBgra : mkStgRgba;
+          D3D11_BOX box = { 0, (UINT)H, 0, (UINT)MK, (UINT)(H + 1), 1 };
+          mkCtx->CopySubresourceRegion(stg, 0, 0, 0, 0, mkTex, 0, &box);
+          D3D11_MAPPED_SUBRESOURCE mapped;
+          if (SUCCEEDED(mkCtx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+            raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, markerDisagreements);
+            mkCtx->Unmap(stg, 0);
+          }
+        }
+        mkTex->Release();
+        mkReadOk = true;
+      }
+    }
     ID3D11Texture2D* srcTex = nullptr;
     HRESULT hr = dev1->OpenSharedResource1(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
     if (FAILED(hr) || !srcTex) hr = dev->OpenSharedResource(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
@@ -3137,34 +3185,34 @@ struct Engine {
       emitPaintEvent(ev);
       return;
     }
-    const bool atlas = cells > 1;
-    const int texW = W * cols, texH = (H + 1) * rows;
-    D3D11_TEXTURE2D_DESC desc; srcTex->GetDesc(&desc);
-    if ((int)desc.Width != texW || (int)desc.Height != texH) {
-      srcTex->Release(); rejectedStale++;
-      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
-      emitPaintEvent(ev);
-      return;
-    }
-    bool isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-    int raw = -1;
-    if (atlas) {
-      ID3D11Texture2D* stg = atlasFbStg[isBgra ? 0 : 1];
-      if (stg) raw = read_atlas_markers(ctx, stg, srcTex, W, H, cols, cells, isBgra, markerDisagreements);
-    } else {
-      ID3D11Texture2D* stg = isBgra ? fallbackStgBgra : fallbackStgRgba;
-      D3D11_BOX box = { 0, (UINT)H, 0, (UINT)MK, (UINT)(H + 1), 1 };
-      ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
-      D3D11_MAPPED_SUBRESOURCE mapped;
-      if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
-        raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, markerDisagreements);
-        ctx->Unmap(stg, 0);
+    if (!mkReadOk) {
+      D3D11_TEXTURE2D_DESC desc; srcTex->GetDesc(&desc);
+      if ((int)desc.Width != texW || (int)desc.Height != texH) {
+        srcTex->Release(); rejectedStale++;
+        PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+        emitPaintEvent(ev);
+        return;
+      }
+      isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+      if (atlas) {
+        ID3D11Texture2D* stg = atlasFbStg[isBgra ? 0 : 1];
+        if (stg) raw = read_atlas_markers(ctx, stg, srcTex, W, H, cols, cells, isBgra, markerDisagreements);
+      } else {
+        ID3D11Texture2D* stg = isBgra ? fallbackStgBgra : fallbackStgRgba;
+        D3D11_BOX box = { 0, (UINT)H, 0, (UINT)MK, (UINT)(H + 1), 1 };
+        ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+          raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, markerDisagreements);
+          ctx->Unmap(stg, 0);
+        }
       }
     }
     handleValidatedPaint(srcTex, isBgra, task.segGen, task.tokenId, raw);
   }
 
   void gpuWorkerLoop() {
+    set_thread_name(L"seek2mp4-gpuThread");
     char pmEnv[8] = {};
     DWORD pmN = GetEnvironmentVariableA("SEEK2MP4_PIPELINED_MARKERS", pmEnv, sizeof(pmEnv));
     const bool forcePipelined = (pmN > 0 && pmEnv[0] == '1');
@@ -3895,7 +3943,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
       NV_OF_EXECUTE_INPUT_PARAMS exIn = {}; exIn.inputFrame = e->ofFrameBuf[prevSlot]; exIn.referenceFrame = e->ofFrameBuf[curSlot]; exIn.disableTemporalHints = 1;
       NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf[0];
-      NV_OF_STATUS ofSt; { std::lock_guard<std::mutex> dlk(e->devMtx); ofSt = gGpu.nvofExecute(e->nvOf, &exIn, &exOut); }
+      NV_OF_STATUS ofSt; { std::unique_lock<std::mutex> dlk(e->devMtx, std::defer_lock); if (dev_hot_lock_enabled()) dlk.lock(); ofSt = gGpu.nvofExecute(e->nvOf, &exIn, &exOut); }
       if (ofSt != NV_OF_SUCCESS) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "nvOFExecute failed"); return res; }
       e->syncNvofFlowOutput(0);
       ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv[0] };

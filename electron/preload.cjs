@@ -176,12 +176,34 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let seekTotalMs = 0;
   let pokeToggle = false;
   let pumpScheduled = false;
+  let rafScheduled = false;
+  let watchdogTimer = null;
   const tStart = performance.now();
   let lastProgress = tStart;
   let lastAck = tStart;
 
+  // Demand-driven requestAnimationFrame: only register a rAF callback when the pipeline
+  // can actually produce a new frame (or needs one BeginMainFrame to flush an async seek).
+  // Eliminates idle 480-960 Hz BeginMainFrame -> DidNotProduceFrame IPC storms while waiting for ack.
+  const shouldRequestRaf = () => !finished && !busy && nextIdx < times.length
+    && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }));
+
+  const ensureRaf = () => {
+    if (rafScheduled || !shouldRequestRaf()) return;
+    rafScheduled = true;
+    requestAnimationFrame(() => {
+      rafScheduled = false;
+      step(false);
+    });
+  };
+
   const schedulePump = () => {
-    if (finished || pumpScheduled || ctrl.canPipelineRaf()) return;
+    if (finished) return;
+    if (ctrl.canPipelineRaf()) {
+      ensureRaf();
+      return;
+    }
+    if (pumpScheduled) return;
     pumpScheduled = true;
     queueMicrotask(() => {
       pumpScheduled = false;
@@ -243,6 +265,10 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const cleanup = () => {
+    if (watchdogTimer !== null) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
     ipcRenderer.removeListener('ctrl', onCtrl);
     if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
   };
@@ -299,7 +325,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   ipcRenderer.on('ctrl', onCtrl);
 
-  function step(fromImmediate) {
+  function checkStall() {
     if (finished) return;
     const now = performance.now();
     if (now - lastAck > 30000) {
@@ -313,6 +339,29 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         : 'seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
       return;
     }
+    if (!busy && ackedIdx < times.length && (now - lastProgress) > 1500) {
+      pokeToggle = !pokeToggle;
+      if (window.__mk2) {
+        window.__mk2.style.background = pokeToggle ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
+      }
+      pokeCount++;
+      // Nudge compositor without mutating DOM/canvas for the first 3 pokes.
+      if (pokeCount >= 4) {
+        nextIdx = ackedIdx;
+        ctrl.inFlight.length = 0;
+        pokeCount = 0;
+        skipNextRaf = false;
+        ctrl.clearAwaiting();
+      }
+      lastProgress = now;
+      ipcRenderer.send('seek2mp4-invalidate');
+      schedulePump();
+    }
+  }
+
+  function step(fromImmediate) {
+    if (finished) return;
+    const now = performance.now();
     const inRaf = fromImmediate !== true;
     if (skipNextRaf && inRaf) {
       skipNextRaf = false;
@@ -329,26 +378,11 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         reject(err instanceof Error ? err : new Error(String(err)));
         return;
       }
-    } else if (!busy && ackedIdx < times.length && (now - lastProgress) > 1500) {
-      pokeToggle = !pokeToggle;
-      if (window.__mk2) {
-        window.__mk2.style.background = pokeToggle ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
-      }
-      pokeCount++;
-      // Nudge compositor without mutating DOM/canvas for the first 3 pokes.
-      if (pokeCount >= 4) {
-        nextIdx = ackedIdx;
-        ctrl.inFlight.length = 0;
-        pokeCount = 0;
-        skipNextRaf = false;
-        ctrl.clearAwaiting();
-      }
-      lastProgress = now;
-      ipcRenderer.send('seek2mp4-invalidate');
     }
-    if (fromImmediate !== true) requestAnimationFrame(() => step(false));
+    if (fromImmediate !== true) ensureRaf();
   }
-  requestAnimationFrame(() => step(false));
+  watchdogTimer = setInterval(checkStall, 250);
+  schedulePump();
 });
 
 if (typeof window !== 'undefined') {
