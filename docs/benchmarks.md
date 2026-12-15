@@ -117,7 +117,7 @@ With the defaults the same render took 25.1 s.
 
 ## Compared with Playwright screenshots + ffmpeg
 
-This comparison is from an earlier version. The usual alternative drives headless Chromium with Playwright: for each frame it calls `window.seek(t)`, waits two animation frames, takes `page.screenshot()` and pipes it into ffmpeg.
+This comparison is from an earlier version; the baseline is reproducible with [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs). The usual alternative drives headless Chromium with Playwright: for each frame it calls `window.seek(t)`, waits two animation frames, takes `page.screenshot()` and pipes it into ffmpeg.
 
 Both sides were tuned to use the whole machine:
 - Playwright ran 6 browsers in parallel, each rendering its share of the frames into its own segment, and averaged 8 screenshots per frame with ffmpeg `tmix` for motion blur.
