@@ -45,6 +45,8 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 
 ### 1.2. Giới hạn hiện tại (chi tiết ở [mục 7](#7-ranh-giới-hiện-tại))
 
+> **Phạm vi (vòng 23):** các giới hạn dưới đây là giới hạn của **ống dẫn** (texture → shader → NVENC → MP4), đo trên trang mà Chromium gần như không phải vẽ: `motion-reel` cũ chỉ phát `reel.mp4`, `dom-motion` vẽ ~1,35 ms/frame. Chúng **không** phải trần của việc render HTML thật. Trên trang nặng, nửa Chromium (JS, style/layout, raster) mới là nút thắt, và nửa đó mới bắt đầu được đo từ vòng 21.
+
 - **Trần NVENC phụ thuộc QP** (vòng 15): ở QP ≤ 12, mỗi frame NVENC tốn ít thời gian hơn hẳn so với QP 13–14. Các con số "% trần" dưới đây và ở vòng 14 đều đo ở QP 14.
 - `motion-reel` không blur: **NVENC 100%** trần (ở QP 14). Với QP 11 mặc định nhanh thêm 8,6%.
 - `dom-motion` không blur: **94,4%** trần NVENC ở QP 14; với QP 11 đạt 858 fps (+24,6%). Thêm worker không đổi wall time.
@@ -149,6 +151,7 @@ Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được
 11. **Giao cho agent câu hỏi gốc, không giao giả thuyết hẹp.** Ở vòng 18, sáu giả thuyết cụ thể do orchestrator tự nghĩ bị người dùng gạt đi; ba câu hỏi gốc ("dữ liệu có bị copy qua lại không, có gì giữ CPU/GPU không, có gì thừa không") áp cho mọi tầng tìm ra 12 mục, trong đó có những chỗ không giả thuyết nào chạm tới (đọc lại audio, `Flush()` kép, progress IPC).
 12. **Micro-benchmark riêng lẻ có thể đánh giá thấp chi phí thật.** `extractMp4AudioTrack` đo riêng chỉ 3,5 ms, nhưng A/B trên render thật cho thấy nó tốn ~90 ms mỗi lần render ấm. Luôn kiểm bằng A/B đầu-cuối trước khi xếp hạng.
 13. **Kiểm chất lượng so với nguồn, ở độ phân giải đầy đủ.** SHA-256 chỉ chứng minh output không đổi, không chứng minh output đúng; so khớp thu nhỏ không thấy lỗi dưới pixel. Lỗi lệch nửa pixel của video native (vòng 19) tồn tại qua mọi vòng tối ưu vì mọi phép kiểm đều so engine với chính nó. Khi PSNR thấp, nhìn ảnh hiệu trước khi đoán nguyên nhân: lỗi chỉ ở cạnh ngang là dịch hình, không phải sai số giải mã.
+14. **Benchmark phải bắt cả hai nửa của frame làm việc.** Một frame đi qua nửa Chromium (JS, style/layout, raster) rồi nửa ống dẫn (texture → NVENC → MP4). Hai trang benchmark của vòng 0–20 gần như không bắt Chromium vẽ, nên mọi kết luận "hết mức" chỉ là trần của ống dẫn, và các giả thuyết về nửa Chromium bị bác bỏ trên trang nhẹ (Graphite, chung tiến trình) đều lật ngược khi đo trên canvas thật. Trước khi nói "hết mức", hỏi: trang benchmark có giống trang người ta thật sự render không? Một trang chỉ phát MP4 không phải trang HTML.
 
 ---
 
@@ -695,6 +698,22 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
   - Reel canvas chạy lại / đổi số worker: hash khác nhau, nhưng frame lệch tệ nhất vẫn 47 dB.
 - **Quyết định:** thêm `graphite` / `--graphite` (API, CLI, renderer ấm, daemon, `bench`), mặc định tắt. Ghi rõ cái giá trong `docs/options.md` và skill để agent giải thích cho user trước khi bật.
 
+### Vòng 23 — Rà soát: kết luận nào chỉ đúng cho trang nhẹ
+
+- **Khởi nguồn:** người dùng nhận ra `motion-reel` (benchmark mặc định từ vòng 2) chỉ là trang phát `reel.mp4`, và hỏi: flow có phải đo lại không, và có phải còn nhiều mỏ vàng?
+- **Cách làm:** đọc lại từng vòng, xếp mỗi kết luận theo trang đã dùng để đo nó. Một frame đi qua **nửa Chromium** (chạy `seek(t)`, style/layout, raster ra texture) rồi **nửa ống dẫn** (texture → shader → NVENC → MP4). Cả hai trang benchmark của vòng 0–20 gần như không bắt Chromium vẽ: `motion-reel` cũ thì video do native ghép, `dom-motion` vẽ ~1,35 ms/frame.
+
+| Nhóm | Vòng | Còn đúng không |
+| --- | --- | --- |
+| Ống dẫn: native D3D11, Direct NVENC, muxer ghi thẳng, bỏ copy/IPC, QP 11, P2, DVFS | 3, 5, 6, 7, 9, 10, 13, 15–18 | Đúng cho mọi trang (phần lớn đã kiểm trên `dom-motion`) |
+| Đường `<video>`: WebCodecs, NVDEC native, lệch nửa pixel | 2, 7D, 19 | Đúng, nhưng chỉ có lợi cho trang có chèn video |
+| "Hết mức", "NVENC 100% trần", "không còn x2–x10" | 4, 14, mục 1.2, 7.1 | **Sai phạm vi:** trần của chuyển mã video hoặc của trang vẽ rất nhẹ |
+| Giả thuyết về nửa Chromium bị bác bỏ trên trang nhẹ | 9, 13, 14 | **Phải đo lại.** Đã lật 2: Graphite (vòng 9: "chậm hơn" → vòng 22: nhanh hơn 2,5× trên canvas), chung tiến trình (vòng 14: "không phải GPU process" → vòng 21: tách tiến trình nhanh hơn 41%) |
+
+- **Còn phải đo lại trên trang nặng:** paint rate 720/480 Hz và `maxInFlight` (chỉnh cho paint ~1,35 ms), atlas, cờ raster của Chromium, số luồng raster, warm-up/reset mỗi segment.
+- **Chưa từng đo:** trang nhiều chữ, SVG, CSS `filter`/`backdrop-filter`/`box-shadow`, ảnh lớn, WebGL, project Remotion/HyperFrames nặng.
+- **Bài học:** quy tắc 14 ở [mục 2.4](#24-quy-tắc-rút-ra).
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -745,7 +764,7 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | 1 SHM cho cả segment ở live fMP4 | mux 49 → 38 ms | ~32 ms còn lại do 113 lần `readShmBuffer` copy, chủ yếu tốn vì page fault | Giữ |
 | `--segment-seconds auto` khi không NVOF | 1,48 → 1,47 s | NVENC đã 98–99% | Giữ (tuỳ chọn) |
 | `SEEK2MP4_MKDEV=1` (device riêng đọc marker) | `--nvof` chậm thêm 13%, sau đó +27–95 ms | Mở NT handle 2 lần; chờ Chromium raster vẫn còn | Opt-in |
-| `--enable-features=SkiaGraphite` | 2,32 vs 1,52 s | Chậm hơn ANGLE D3D11 | Không dùng |
+| `--enable-features=SkiaGraphite` | 2,32 vs 1,52 s | Chậm hơn ANGLE D3D11 **trên trang nhẹ**. Đo lại trên canvas nặng (vòng 22): nhanh hơn 2,5× | Opt-in `--graphite` (vòng 22) |
 | Cờ zero-copy + tắt vsync | 15,52 s | Chậm thảm | Không dùng |
 | `ID3D11Fence::Signal` cho từng subframe | `accumMs` 5 → 108 ms | ~112 µs kernel escape mỗi lần | Chỉ dùng ở điểm drain |
 | Hai `ofFlowTex` chạy song song | Chậm hơn | WDDM nghẽn giữa OFA và compute/NVENC | Bỏ |
@@ -763,7 +782,7 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Workload | Khối bị chặn | Mức đạt | Muốn nhanh hơn |
 | --- | --- | --- | --- |
-| `motion-reel` không blur | NVENC | 100% trần D3D11 ở QP 14 (670–677 / 669–674 fps active); QP 11: ~668 fps wall | GPU nhiều NVENC (và nhiều NVDEC) |
+| `motion-reel` cũ (chỉ phát video, vòng 23: đây là trần chuyển mã, không phải HTML) | NVENC | 100% trần D3D11 ở QP 14 (670–677 / 669–674 fps active); QP 11: ~668 fps wall | GPU nhiều NVENC (và nhiều NVDEC) |
 | `dom-motion` không blur | NVENC | 94,4% ở QP 14 (705 / 746 fps); QP 11: 858 fps | GPU nhiều NVENC |
 | `dom-motion --nvof`, preset `fast` | NVENC (OFA 67–74%) | 90–91% (676–685 / 749 fps) | 2 NVENC + 1 OFA chỉ tới ~950–1.000 fps rồi chạm OFA |
 | `dom-motion --nvof`, preset `balanced` (P2) | OFA (89%) | 547 fps | Tính flow trên ảnh nửa độ phân giải (probe: sức chứa OFA ×2,8), hoặc preset `fast` |
