@@ -148,6 +148,7 @@ Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được
 10. **Đề xuất từ bên ngoài (kể cả từ một AI khác) phải đo trước khi làm.** Đề xuất 72 Hz và "LDS dilate" đều sẽ gây hại hoặc vô ích nếu làm luôn.
 11. **Giao cho agent câu hỏi gốc, không giao giả thuyết hẹp.** Ở vòng 18, sáu giả thuyết cụ thể do orchestrator tự nghĩ bị người dùng gạt đi; ba câu hỏi gốc ("dữ liệu có bị copy qua lại không, có gì giữ CPU/GPU không, có gì thừa không") áp cho mọi tầng tìm ra 12 mục, trong đó có những chỗ không giả thuyết nào chạm tới (đọc lại audio, `Flush()` kép, progress IPC).
 12. **Micro-benchmark riêng lẻ có thể đánh giá thấp chi phí thật.** `extractMp4AudioTrack` đo riêng chỉ 3,5 ms, nhưng A/B trên render thật cho thấy nó tốn ~90 ms mỗi lần render ấm. Luôn kiểm bằng A/B đầu-cuối trước khi xếp hạng.
+13. **Kiểm chất lượng so với nguồn, ở độ phân giải đầy đủ.** SHA-256 chỉ chứng minh output không đổi, không chứng minh output đúng; so khớp thu nhỏ không thấy lỗi dưới pixel. Lỗi lệch nửa pixel của video native (vòng 19) tồn tại qua mọi vòng tối ưu vì mọi phép kiểm đều so engine với chính nó. Khi PSNR thấp, nhìn ảnh hiệu trước khi đoán nguyên nhân: lỗi chỉ ở cạnh ngang là dịch hình, không phải sai số giải mã.
 
 ---
 
@@ -244,6 +245,7 @@ fxc /T cs_5_0 /E main /O3 /Fc out.asm shader.hlsl   # đọc dcl_temps, số l�
 - **SHA-256 file output:** `w=1` với `w=N`, cold với warm run 1..3, đường mới với đường cũ (qua biến môi trường).
 - **Khớp từng frame với video gốc:** so luma vùng `<video>` của cả 900 frame với `reel.mp4` (MAD trung bình/tối đa). Phát hiện đường WebCodecs cũ lệch 24/900 frame; NVDEC native lệch 0/900.
 - **PSNR:** `ffmpeg -lavfi psnr` khi dùng thuật toán xấp xỉ (NVOF, atlas, NVDEC native so với WebCodecs).
+- **PSNR so với nguồn ở độ phân giải đầy đủ:** `ffmpeg -i out.mp4 -i reel.mp4 -lavfi "[0:v][1:v]psnr=shortest=1" -f null -`. Đường đúng đạt ~50 dB ở QP 11; thấp hơn ~46 dB là có lỗi. Lọt lỗi lệch nửa pixel cho tới vòng 19 vì chỉ so ở 160x90.
 - **Kiểm tra bằng mắt:** trích PNG ở vài mốc thời gian, xem timecode, font, viền, màu.
 - **Cố tình làm hỏng code để chắc test bắt được lỗi** (đã làm với test seek giữa GOP).
 
@@ -621,6 +623,18 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
   - `auto` chia đều **chậm hơn trên `motion-reel`**: điểm cắt 7,5 s rơi sau keyframe 7,17 s nên worker 2 phải decode bỏ ~0,33 s video; điểm cắt cũ 8 s nằm ngay sau keyframe 7,95 s. Đây chính là dòng "`--segment-seconds 7.5`" trong [mục 6](#6-các-thay-đổi-không-làm-nhanh-hơn). Với trang không có video, chia đều nhanh hơn 8%. `auto` là tuỳ chọn nên vẫn giữ; bước tiếp là cắt theo keyframe ([mục 8](#8-việc-còn-bỏ-ngỏ)).
 - **Thí nghiệm kích tải GPU (B2, thất bại):** một đợt copy D3D11 25 ms lúc bắt đầu `render()`, sau 5 s nghỉ: `dom` 3 s −14 ms, `reel` 3 s −20 ms, `reel` 10 s +23 ms (ngưỡng giữ lại là −100 ms). Log xung cho thấy xung video vẫn leo chậm dù SM đã lên. Đã gỡ toàn bộ code thí nghiệm.
 - **Commit:** vòng 18 (xem `git log`).
+
+### Vòng 19 — Video native lệch nửa pixel: lỗi chất lượng, không phải hiệu năng
+
+- **Bối cảnh:** chuẩn bị so `motion-reel` với Playwright, tao đo PSNR của cả hai output **so với video nguồn `reel.mp4`**, việc chưa vòng nào làm ở độ phân giải đầy đủ.
+- **Thấy gì:** đường mặc định (NVDEC native) chỉ đạt **40,7 dB**; WebCodecs 51,3 dB; x264 50,1 dB; Playwright ~46 dB. Đổi `--qp 1` hay `--preset fast` vẫn 40,7 dB, nên không phải encoder. ffmpeg giải mã `reel.mp4` bằng d3d11va/dxva2 trùng từng bit với giải mã phần mềm, nên không phải NVDEC.
+- **Giả thuyết sai đầu tiên:** "Media Foundation tích luỹ sai số qua các frame tham chiếu" (PSNR tụt dần sau mỗi keyframe, video có B-frame). Nghe hợp lý nhưng chưa đo.
+- **Đo thật:** ảnh hiệu (output − nguồn) khuếch đại cho thấy lỗi **chỉ nằm trên cạnh nằm ngang**, kể cả chữ đứng yên. Đó là dấu hiệu của dịch hình theo chiều dọc, không phải drift. Probe với trang `height:1080px` cố định: 51,3 dB, trang `height:100%`: 40,4 dB.
+- **Nguyên nhân:** cửa sổ offscreen cao `H+1` (hàng marker). Driver video native đo khung `<video>` lúc trang còn cao 1081 px, trước khi worker ép `html{height:H}`, và không bao giờ đo lại (nó không đăng ký `__seek2mp4SyncNativeVideoRect`). `object-fit: contain` trên khung 1081 px làm hình dịch nửa pixel.
+- **Sửa:** driver native đăng ký `syncRect` giống driver WebCodecs. 15 s `motion-reel`: native 49,66 dB, WebCodecs 49,67 dB. Thời gian không đổi.
+- **Vì sao test cũ không bắt được:** test khớp frame so luma ở 160x90. Thu nhỏ 12 lần thì lệch nửa pixel biến mất. Test giờ thêm PSNR đầy đủ ≥ 46 dB so với `reel.mp4`; đã kiểm hai chiều (gỡ bản sửa: 39–40 dB fail; có bản sửa: 50,5 dB pass). Một lỗi nhỏ trong chính phép đo: ffmpeg `psnr` mặc định so cả frame lặp cuối của input dài hơn (10 dB), cần `shortest=1`.
+- **Trang `motion-reel` mới** (chỉ còn video full khung) cho `<video>` lấp `<html>` bằng `position:absolute; inset:0` thay vì theo viewport, nên đúng kích thước kể cả với bản seek2mp4 chưa sửa.
+- **Commit:** `1d61816` (sửa, 0.1.2), `d2122be` (trang), `f97d39b` (test).
 
 ---
 
