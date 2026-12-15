@@ -212,6 +212,18 @@ async function runWorkerSlot(slotId) {
   let src = null;
   let slotClosing = false;
   let activeSegIndex = 0;
+  let activeReportProgress = false;
+  let activeSegFrames = 0;
+  let lastProgressEmitMs = 0;
+  // Round 18 (A2): skip progress IPC when caller has no onProgress, and throttle to ~50ms otherwise.
+  const emitProgress = (frame) => {
+    if (!activeReportProgress) return;
+    const now = performance.now();
+    if (frame >= activeSegFrames || now - lastProgressEmitMs >= 50) {
+      lastProgressEmitMs = now;
+      emit({ type: 'progress', segIndex: activeSegIndex, frame });
+    }
+  };
   let onNativeDrainDone = null;
   let onNativeFatal = null;
 
@@ -610,7 +622,7 @@ async function runWorkerSlot(slotId) {
           });
         }
       },
-      onProgress: (frame) => emit({ type: 'progress', segIndex: activeSegIndex, frame }),
+      onProgress: (frame) => emitProgress(frame),
       onDrainDone: (d) => { if (onNativeDrainDone) onNativeDrainDone(d); },
       onLiveChunk: (chunk) => { emit({ type: 'seg-chunk', segIndex: chunk.segIndex, chunk }); },
       onFatal: (err) => { if (onNativeFatal) onNativeFatal(err); },
@@ -669,7 +681,7 @@ async function runWorkerSlot(slotId) {
     });
     ipcMain.on('acc-progress', (ev, info) => {
       if (ev.sender !== accWc) return;
-      if (info && typeof info.frame === 'number') emit({ type: 'progress', segIndex: activeSegIndex, frame: info.frame });
+      if (info && typeof info.frame === 'number') emitProgress(info.frame);
     });
     ipcMain.on('acc-fatal', (ev, info) => {
       if (ev.sender !== accWc) return;
@@ -934,6 +946,9 @@ async function runWorkerSlot(slotId) {
 
     const segStarted = performance.now();
     activeSegIndex = cmd.segIndex;
+    activeReportProgress = Boolean(cmd.reportProgress);
+    activeSegFrames = Number(cmd.frames) || 0;
+    lastProgressEmitMs = 0;
     const segFrames = Number(cmd.frames) || 0;
     const segTimes = Array.isArray(cmd.times) ? cmd.times : [];
     const segMaxInFlight = resolveEnvMaxInFlight(cmd.maxInFlight ?? maxInFlight);

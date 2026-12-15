@@ -1,6 +1,6 @@
 # Nhật ký nghiên cứu hiệu năng seek2mp4: từ baseline tới Core v4.3
 
-Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) [vòng 16](#vòng-16--preset-mặc-định-balanced-p4--p2) (preset mặc định) và [vòng 17](#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu) (tầng sâu: nút NVENC, DVFS) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
+Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) [vòng 16](#vòng-16--preset-mặc-định-balanced-p4--p2) (preset mặc định) [vòng 17](#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu) (tầng sâu: nút NVENC, DVFS) và [vòng 18](#vòng-18--ba-câu-hỏi-gốc-áp-cho-toàn-bộ-engine) (ba câu hỏi gốc áp cho toàn bộ engine) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
 
 Cách làm việc trong đợt này là một vòng lặp giữa người và agent: người dùng đưa trực giác ("chưa phải đáy", "core chưa direct", "dữ liệu còn bị chuyển qua lại"), agent biến trực giác đó thành giả thuyết đo được, dựng công cụ đo, rồi sửa. Gần như mọi bước nhảy lớn đều bắt đầu từ một lần người dùng không chịu tin kết luận "đã chạm trần".
 
@@ -145,6 +145,8 @@ Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được
 8. **Một trần chỉ đúng cho đúng cấu hình đã đo nó.** Trần NVENC "746 fps" là trần ở QP 14; ở QP 11 engine đạt 858 fps. Khi khối X bị chặn, hãy liệt kê mọi tham số của X và quét từng cái.
 9. **Kiểm tra GPU sạch trước khi đo** (`nvidia-smi pmon -c 1`). Đã có lượt đo bị UnrealEditor (20% SM) hoặc Firefox (44% DEC) làm sai số.
 10. **Đề xuất từ bên ngoài (kể cả từ một AI khác) phải đo trước khi làm.** Đề xuất 72 Hz và "LDS dilate" đều sẽ gây hại hoặc vô ích nếu làm luôn.
+11. **Giao cho agent câu hỏi gốc, không giao giả thuyết hẹp.** Ở vòng 18, sáu giả thuyết cụ thể do orchestrator tự nghĩ bị người dùng gạt đi; ba câu hỏi gốc ("dữ liệu có bị copy qua lại không, có gì giữ CPU/GPU không, có gì thừa không") áp cho mọi tầng tìm ra 12 mục, trong đó có những chỗ không giả thuyết nào chạm tới (đọc lại audio, `Flush()` kép, progress IPC).
+12. **Micro-benchmark riêng lẻ có thể đánh giá thấp chi phí thật.** `extractMp4AudioTrack` đo riêng chỉ 3,5 ms, nhưng A/B trên render thật cho thấy nó tốn ~90 ms mỗi lần render ấm. Luôn kiểm bằng A/B đầu-cuối trước khi xếp hạng.
 
 ---
 
@@ -578,6 +580,45 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 - **Lưu ý đo lường:** `nvidia-smi` chỉ cập nhật giá trị khoảng mỗi 0,5 s dù hỏi mỗi 50 ms, nên thời điểm lên P0 chỉ chính xác tới ~0,5 s.
 - **Chưa sửa.** Mọi cách sửa đều đổi lấy điện năng hoặc thay đổi cài đặt hệ thống, xem [mục 8](#8-việc-còn-bỏ-ngỏ).
 
+### Vòng 18 — Ba câu hỏi gốc áp cho toàn bộ engine
+
+- **Khởi nguồn:** người dùng chê các vòng 15–17 là "vặn tham số" (đánh đổi chất lượng hoặc dung lượng), không phải gỡ lãng phí. Orchestrator giao agy một brief có sáu giả thuyết hẹp; người dùng gạt đi và yêu cầu dùng đúng ba câu hỏi gốc: **dữ liệu có bị copy vào chỗ này rồi đưa ra chỗ khác không? Có gì đang giữ CPU, giữ GPU không? Có gì thừa không?**
+- **Cách làm (discovery, agy):** đi theo một frame từ `window.seek(t)` tới byte cuối trong file, cho cả `<video>`, DOM và `--nvof`, cộng các đường ngoài frame (khởi động, chuyển segment, daemon, audio, mux). Bộ đếm `QueryPerformanceCounter` gắn tạm vào native trong một git worktree riêng; A/B xen kẽ, đối chiếu SHA-256.
+- **Kiểm kê (12 mục):**
+
+| Câu hỏi | Mục | Chi phí đo | Kết luận |
+| --- | --- | ---: | --- |
+| Copy | fMP4 ra file: `Buffer.concat` ghép lại 59 MB `mdat` | 14,2 ms (`reel` 15 s) | Lãng phí, đã gỡ |
+| Copy | fMP4: `readShmBuffer` mở/map/đóng cùng một SHM 113 lần | ~20 ms | Lãng phí, đã gỡ (giữ view theo segment) |
+| Copy | Đọc lại audio từ file nguồn mỗi lần render ấm | ~90 ms (A/B đầu-cuối) | Lãng phí, đã gỡ (cache) |
+| Copy | `appendShmToFile` chỉ chạy sau khi mọi worker xong | 2–14 ms | Lãng phí nhỏ, bỏ qua (phức tạp so với lợi ích) |
+| Copy | NVDEC `decTex → vidTex` 3,1 MB/frame | 19–79 µs/frame | Không trên đường găng |
+| Giữ | GPU hạ xung P8 sau > 1,5 s nghỉ | +204–486 ms | Thật; thử kích tải thất bại (xem dưới) |
+| Giữ | Segment 2 s mặc định tạo đuôi lẻ, một worker chạy một mình | 25–101 ms | Sửa `auto` (tuỳ chọn) |
+| Giữ | `Map()` đọc marker chờ Chromium raster | 31% wall ở `sub=8 w=1` | Giới hạn OSR, đã biết |
+| Thừa | Progress JSON qua stdout mỗi frame kể cả khi không ai nghe | trong nhiễu khi kiểm lại (agy đo −37 ms) | Đã gỡ (chỉ gửi khi có `onProgress`, gộp 50 ms) |
+| Thừa | `ctx->Flush()` lần 2 mỗi frame | 40–105 µs CPU/frame | Đã gỡ (chỉ tiết kiệm CPU driver) |
+| Thừa | Reset compositor + warm-up 2 lần ở segment đầu | −54 ms lạnh | **Không gỡ được:** lệch hash cold/warm ở NVOF |
+| Thừa | `CreateShaderResourceView` mỗi paint, `nvEncReconfigureEncoder` mỗi segment | 12–15 µs; 0,3 ms/seg | Đã ổn |
+
+- **Sửa (execution, agy; orchestrator kiểm lại):** A2 progress IPC, A3 fMP4 copy + SHM view, A4 bỏ `Flush()` kép, A5 cache audio theo `(path, mtime, size, duration)` trong `createRenderer()`, B1 `--segment-seconds auto` chia đều theo frame (lệch ≤ 1 frame). A1 (bỏ reset ở segment đầu) bị hoàn nguyên vì test `dom-motion NVOF warm run 2 must match cold w=1` lệch hash: khối reset đó (commit `bd20270`) đúng là cần cho tính xác định.
+- **Kiểm lại của orchestrator** (warm `createRenderer()`, `fast`, w=2, 3 tiến trình × 3 lần, xen kẽ HEAD `2d0b8c2` với bản mới, trung vị):
+
+| Workload | Trước | Sau | Δ | Hash |
+| --- | ---: | ---: | ---: | --- |
+| `motion-reel` 15 s `--audio` | 1.472 ms | **1.362 ms** | **−110 ms (−7,5%)** | trùng |
+| `motion-reel` 15 s không audio | 1.381 ms | 1.367 ms | −14 ms | trùng |
+| `motion-reel` 15 s `--format fmp4` | 1.433 ms | **1.402 ms** | **−31 ms (−2,2%)** | trùng |
+| `dom-motion` 24 s | 1.725 ms | 1.711 ms | −14 ms (nhiễu) | trùng |
+| `dom-motion` 3 s `auto` | 237 ms | **218 ms** | **−19 ms (−8%)** | đổi (chủ ý) |
+| `motion-reel` 15 s `auto` | 1.343 ms | 1.375 ms | **+32 ms (+2,4%)** | đổi (chủ ý) |
+
+- **Phát hiện khi kiểm lại:**
+  - Con số −110 ms của agy là thật, nhưng không đến từ chỗ agy nghĩ. So với bản không audio, bản cũ tốn thêm ~90 ms mỗi lần render ấm chỉ để đọc lại audio, trong khi micro-benchmark riêng lẻ báo 3,5 ms ([quy tắc 12](#24-quy-tắc-rút-ra)).
+  - `auto` chia đều **chậm hơn trên `motion-reel`**: điểm cắt 7,5 s rơi sau keyframe 7,17 s nên worker 2 phải decode bỏ ~0,33 s video; điểm cắt cũ 8 s nằm ngay sau keyframe 7,95 s. Đây chính là dòng "`--segment-seconds 7.5`" trong [mục 6](#6-các-thay-đổi-không-làm-nhanh-hơn). Với trang không có video, chia đều nhanh hơn 8%. `auto` là tuỳ chọn nên vẫn giữ; bước tiếp là cắt theo keyframe ([mục 8](#8-việc-còn-bỏ-ngỏ)).
+- **Thí nghiệm kích tải GPU (B2, thất bại):** một đợt copy D3D11 25 ms lúc bắt đầu `render()`, sau 5 s nghỉ: `dom` 3 s −14 ms, `reel` 3 s −20 ms, `reel` 10 s +23 ms (ngưỡng giữ lại là −100 ms). Log xung cho thấy xung video vẫn leo chậm dù SM đã lên. Đã gỡ toàn bộ code thí nghiệm.
+- **Commit:** vòng 18 (xem `git log`).
+
 ---
 
 ## 5. Các giả thuyết đã bị bác bỏ
@@ -608,6 +649,9 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | Preset NVENC chậm hơn (P4) cho chất lượng tốt hơn đáng kể ở QP cố định | P4 chậm 1,8× so với P1, PSNR chỉ +0,04 dB, file nhỏ hơn 6,5% | 16 |
 | `--nvof` balanced bị OFA chặn | Ở QP 11 + P4: ENC 100%, OFA 79%. Chỉ sau khi đổi sang P2 mới bị OFA chặn (89%) | 16 |
 | Còn nút NVENC tầng sâu chưa vặn (mvPrecision, CAVLC, 8×8, số tham chiếu, GOP, slice) | Tất cả trong nhiễu; nhiều slice chậm hơn | 17 |
+| Kích tải GPU ngắn lúc bắt đầu render kéo GPU ra khỏi P8 sớm | Copy D3D11 25 ms: −14 / −20 / +23 ms (ngưỡng −100 ms); xung video vẫn leo chậm | 18 |
+| Bỏ reset compositor ở segment đầu là an toàn vì trang vừa tải sạch | `dom-motion NVOF warm run 2` lệch hash với cold w=1 | 18 |
+| Đọc lại audio mỗi render chỉ tốn ~3,5 ms | A/B đầu-cuối: ~90 ms mỗi render ấm | 18 |
 | Warm renderer luôn nhanh như benchmark | Chỉ đúng khi render liền nhau; nghỉ > ~1,5 s thì phạt 190–330 ms do GPU hạ xung | 17 |
 | Còn 129 ms tranh chấp khoá chưa giải thích | Nhầm tổng cộng dồn với trung vị; sau v4.3 `calls=0` | 14 |
 | `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
@@ -633,6 +677,9 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Hai `ofFlowTex` chạy song song | Chậm hơn | WDDM nghẽn giữa OFA và compute/NVENC | Bỏ |
 | Atlas cho trang có `<video>` | Chậm hơn | Mỗi iframe nhân bản một decoder video | Không dùng cho trang video |
 | `--segment-seconds 7.5` để chia đều reel | 1.493 vs 1.455 ms | Seek vào giữa GOP phải decode bỏ cả đoạn | Không dùng |
+| `--segment-seconds auto` chia đều theo frame (vòng 18) | `reel` 1.343 → 1.375 ms; `dom` 3 s 237 → 218 ms | Trang có video: điểm cắt giữa GOP; trang DOM: nhanh hơn | Giữ (tuỳ chọn) |
+| Bỏ `Flush()` thứ hai mỗi frame (vòng 18) | Wall trong nhiễu | `gpuThread` không nằm trên đường găng ở w=2 trên 5600H; chỉ tiết kiệm 60–85 ms CPU driver | Giữ |
+| Progress IPC chỉ khi có `onProgress` (vòng 18) | `dom` 24 s −14 ms (nhiễu) | Agy đo −37 ms; kiểm lại không tái tạo rõ | Giữ (tiết kiệm CPU) |
 
 ---
 
@@ -669,7 +716,7 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Việc | Lý do | Lợi ích dự kiến |
 | --- | --- | --- |
-| Gỡ phạt DVFS sau khi nghỉ (vòng 17b) | Mỗi lần render sau > ~1,5 s nghỉ chậm thêm 190–330 ms | 15–25% với clip 15 s, gần 2× với clip ngắn; các hướng: giữ GPU ấm một lúc sau mỗi render, profile driver "Prefer maximum performance", hoặc thử kích tải mạnh để driver lên xung nhanh hơn |
+| Gỡ phạt DVFS sau khi nghỉ (vòng 17b) | Mỗi lần render sau > ~1,5 s nghỉ chậm thêm 204–486 ms | 15–25% với clip 15 s, gần 2× với clip ngắn. Kích tải ngắn bằng copy D3D11 đã thử và thất bại (vòng 18); còn lại: kích tải qua engine video (encode vài frame rỗng), giữ GPU ấm có timeout, profile driver |
 | OFA trên ảnh nửa độ phân giải cho `--nvof` | `--nvof` balanced bị OFA chặn (89%); probe cho thấy sức chứa OFA ×2,8 ở 704×960 | `--nvof` balanced có thể nhanh thêm tới ~1,5×; cần kiểm PSNR so với `sub=8` |
 | Quét vách QP trên NVENC Ada/Blackwell và trên QSV/AMF | QP 11 chỉ được chứng minh trên RTX 3060 Laptop | Có thể cần QP mặc định theo từng đời GPU |
 | Đo lại OFA% và trần NVOF fast ở QP 11 | Sau vòng 15, NVOF fast có thể đã chuyển sang bị OFA chặn | Biết bước tiếp cho `--nvof` |
@@ -677,9 +724,9 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Vá Electron/Chromium để mở `SendExternalBeginFrame` / `beginFrame` đồng bộ cho OSR `useSharedTexture` | Bỏ được nhịp BeginFrame rỗng và marker hack | ~30% một nhân CPU; bỏ jitter ở `sub=8` |
 | Benchmark trên GPU nhiều NVENC (4070 Ti/4080/4090/5070 Ti/5080/5090) | Engine đã tự chia tải nhiều NVENC nhưng chưa đo trên máy thật | Không blur: gần ×2–×3 |
 | Benchmark QSV/AMF | Đã có code, máy hiện tại không có phần cứng | — |
-| Đọc SHM không copy (external Buffer trỏ vào view) | 32 ms mux live còn lại do page fault khi copy | Live mux 38 → ~10–20 ms; phải xử lý vòng đời SHM theo GC |
+| Đọc SHM không copy (external Buffer trỏ vào view) | Vòng 18 đã bỏ việc mở/map lại SHM mỗi chunk; vẫn còn 1 copy mỗi chunk | Live mux còn ~20–30 ms; phải xử lý vòng đời SHM theo GC |
 | Nối SHM cuốn chiếu cho worker đuôi | Video dài (phút–giờ) vượt 512 MB phải spill ra đĩa (ghi 2 lần) | Video dài |
-| Chia segment theo vị trí keyframe của video nguồn | Lệch tải ~60 ms ở `motion-reel` | ~4% |
+| Chia segment theo vị trí keyframe của video nguồn | `auto` chia đều (vòng 18) làm `motion-reel` chậm 32 ms vì cắt giữa GOP; cần cắt gần điểm chia đều nhưng ngay sau keyframe | ~2–5% trên trang có video |
 | Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
 | Mở rộng adapter sang build Remotion/Hyperframes thật | Mới có hook cơ bản | Tương thích |
 

@@ -142,7 +142,7 @@ console.log(result);
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
 | `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (`--nvof`: NVIDIA Hardware Optical Flow motion blur) |
 | `workers` | `--workers` | auto (scales to all NVENC engines) | Parallel Electron workers (uses all detected hardware NVENC engines by default) |
-| `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds, or `'auto'`: one segment per worker (`max(1, ceil(duration / workers))` s) for MP4 files; live streams keep 2 s |
+| `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds, or `'auto'`: splits frames evenly across workers (differing by at most 1 frame) for MP4 files; live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, or `'hyperframes'` |
 | `atlas` | `--atlas` | off | Subframe Atlas (`subframes >= 2`) or Temporal Frame Atlas (`subframes = 1` / `--nvof`): paint 4–8 frames/subframes per Chromium paint (local files only) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'` (Intel QuickSync), `'amf'` (AMD AMF), or `'x264'` |

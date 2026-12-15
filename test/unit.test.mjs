@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFfmpegArgs, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFfmpegArgs, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -518,11 +518,20 @@ describe('resolveSegmentSeconds', () => {
     assert.equal(resolveSegmentSeconds(3, 8, 2), 3);
     assert.equal(resolveSegmentSeconds(0.5, 8, 4), 0.5);
   });
-  it('gives one segment per worker for "auto" MP4 renders', () => {
+  it('splits frames evenly across workers for "auto" MP4 renders', () => {
     for (const [duration, workers] of [[15, 2], [8, 2], [2, 4], [15, 4], [3, 2], [1, 8], [6, 6]]) {
       const sec = resolveSegmentSeconds('auto', duration, workers);
-      assert.equal(sec, Math.max(1, Math.ceil(duration / workers)));
-      assert.equal(Math.ceil(duration / sec), Math.min(workers, Math.ceil(duration)), `segments for ${duration}s / w=${workers}`);
+      assert.equal(sec, duration / workers);
+    }
+    assert.deepEqual(computeAutoSegmentFrames(180, 2), [90, 90]);
+    assert.deepEqual(computeAutoSegmentFrames(900, 2), [450, 450]);
+    assert.deepEqual(computeAutoSegmentFrames(100, 3), [34, 33, 33]);
+    assert.deepEqual(computeAutoSegmentFrames(101, 3), [34, 34, 33]);
+    assert.deepEqual(computeAutoSegmentFrames(1, 4), [1]);
+    for (const [total, w] of [[360, 2], [600, 2], [600, 4], [179, 5], [7, 3]]) {
+      const counts = computeAutoSegmentFrames(total, w);
+      assert.equal(counts.reduce((a, b) => a + b, 0), total);
+      assert.ok(Math.max(...counts) - Math.min(...counts) <= 1);
     }
   });
   it('keeps 2 s segments for "auto" live streams and rejects invalid values', () => {

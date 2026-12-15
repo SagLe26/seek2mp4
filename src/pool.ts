@@ -497,6 +497,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         frames: seg.frames,
         times: seg.times,
         ffmpegArgs: seg.ffmpegArgs,
+        reportProgress: Boolean(activeJob.onProgress),
         ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {}),
         ...(outMode > 0 ? { outMode, directTarget, directOffset, closeDirect, ...(outMode === 3 && ds?.mode === 'fmp4-shm' ? { chunkFrames: Number(ds.chunkFrames) || 15 } : {}) } : {})
       }) + '\n'

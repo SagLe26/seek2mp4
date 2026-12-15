@@ -2817,6 +2817,8 @@ struct Engine {
         D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)W, oy + (UINT)H, 1 };
         ctx->CopySubresourceRegion(ofFrameTex[cellSlots[k]], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
       }
+      // Round 18 (A4): record srcTex completion query before the existing copy/sync Flush so no second Flush is needed.
+      recordTexQuery();
       if (kCount > 0) {
         if (nvofInSyncMode == 0) {
           ctx->Flush();
@@ -2829,6 +2831,8 @@ struct Engine {
           ctx->End(ofDoneQuery); ctx->Flush();
           BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
         }
+      } else {
+        ctx->Flush();
       }
       for (int k = 0; k < kCount && framesEncoded < totalFrames; k++) {
         int curSlot = cellSlots[k];
@@ -2842,7 +2846,6 @@ struct Engine {
         if (!dispatchNvofComputeBlur(prevSlot, curSlot, 0, errOut)) return false;
         nvofPrevSlot = curSlot;
       }
-      recordTexQuery(); ctx->Flush();
       return true;
     }
 
@@ -2889,11 +2892,13 @@ struct Engine {
           ctx->CSSetShaderResources(0, 1, nullSrvs);
           ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
         }
+        // Round 18 (A4): record srcTex completion query before the final signalNvSlotReady() Flush.
+        if (k == emitCnt - 1) recordTexQuery();
         uint64_t nvFv = signalNvSlotReady(slot);
         enqueueNvencSlot(slot, nvFrameIdx++, t0, nvFv);
         framesEncoded++;
       }
-      recordTexQuery(); ctx->Flush();
+      if (emitCnt == 0) { recordTexQuery(); ctx->Flush(); }
       srcSrv->Release();
       return true;
     }
@@ -4328,20 +4333,66 @@ static napi_value js_appendFilesToFile(napi_env env, napi_callback_info info) {
   napi_value out; p_create_double(env, (double)totalWritten, &out); return out;
 }
 
-// readShmBuffer(shmName, bytes, offset = 0): copies [offset, offset + bytes) out of a named SHM. The view base is
-// aligned down to dwAllocationGranularity (64 KB) as MapViewOfFile requires (Core v4.2 CMAF segment slices).
-static napi_value js_readShmBuffer(napi_env env, napi_callback_info info) {
-  size_t argc = 3; napi_value args[3];
+// Round 18 (A3): cache open SHM mapping + full read-only view per segment to avoid repeated OpenFileMappingW/MapViewOfFile.
+struct ShmReadCacheEntry {
+  HANDLE hMap = nullptr;
+  const uint8_t* view = nullptr;
+  size_t size = 0;
+};
+static std::mutex g_shmReadMtx;
+static std::unordered_map<std::string, ShmReadCacheEntry> g_shmReadCache;
+
+static napi_value js_closeShmReader(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 2 || !p_create_buffer_copy) { p_throw_error(env, nullptr, "readShmBuffer requires (shmName, bytes[, offset])"); return nullptr; }
+  if (argc >= 1) {
+    std::string shmName = get_utf8_arg(env, args[0]);
+    std::lock_guard<std::mutex> lk(g_shmReadMtx);
+    auto it = g_shmReadCache.find(shmName);
+    if (it != g_shmReadCache.end()) {
+      if (it->second.view) UnmapViewOfFile(it->second.view);
+      if (it->second.hMap) CloseHandle(it->second.hMap);
+      g_shmReadCache.erase(it);
+    }
+  }
+  napi_value undef = nullptr;
+  if (p_get_undefined) p_get_undefined(env, &undef);
+  return undef;
+}
+
+// readShmBuffer(shmName, bytes, offset = 0, keepOpen = false): copies [offset, offset + bytes) out of a named SHM.
+static napi_value js_readShmBuffer(napi_env env, napi_callback_info info) {
+  size_t argc = 4; napi_value args[4];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 2 || !p_create_buffer_copy) { p_throw_error(env, nullptr, "readShmBuffer requires (shmName, bytes[, offset[, keepOpen]])"); return nullptr; }
   std::string shmName = get_utf8_arg(env, args[0]);
   double bytesD = 0.0; p_get_value_double(env, args[1], &bytesD);
   double offD = 0.0;
   if (argc >= 3 && p_get_value_double(env, args[2], &offD) != 0) offD = 0.0; // undefined / non-number -> 0
+  bool keepOpen = false;
+  if (argc >= 4 && p_get_value_bool) p_get_value_bool(env, args[3], &keepOpen);
   size_t sz = (size_t)std::max(0.0, bytesD);
   const uint64_t off = (uint64_t)std::max(0.0, offD);
   napi_value buf = nullptr; uint8_t dummy = 0;
   if (sz == 0) { p_create_buffer_copy(env, 0, &dummy, nullptr, &buf); return buf; }
+  if (keepOpen) {
+    std::lock_guard<std::mutex> lk(g_shmReadMtx);
+    auto it = g_shmReadCache.find(shmName);
+    if (it == g_shmReadCache.end()) {
+      std::wstring wShm = utf8_to_wide(shmName);
+      HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, wShm.c_str());
+      if (!hMap) { p_throw_error(env, nullptr, ("readShmBuffer: OpenFileMappingW failed: " + shmName).c_str()); return nullptr; }
+      const uint8_t* view = (const uint8_t*)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+      if (!view) { CloseHandle(hMap); p_throw_error(env, nullptr, "readShmBuffer: MapViewOfFile failed"); return nullptr; }
+      MEMORY_BASIC_INFORMATION mbi = {};
+      size_t regionSize = VirtualQuery(view, &mbi, sizeof(mbi)) ? mbi.RegionSize : 0;
+      it = g_shmReadCache.emplace(shmName, ShmReadCacheEntry{ hMap, view, regionSize }).first;
+    }
+    if (it->second.view && off + sz <= it->second.size) {
+      p_create_buffer_copy(env, sz, it->second.view + off, nullptr, &buf);
+      return buf;
+    }
+  }
   static const uint64_t gran = []() { SYSTEM_INFO si; GetSystemInfo(&si); return (uint64_t)(si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536u); }();
   const uint64_t base = off - (off % gran);
   const size_t delta = (size_t)(off - base);
@@ -4531,6 +4582,7 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   export_fn(env, exports, "appendShmToFile", js_appendShmToFile);
   export_fn(env, exports, "appendFilesToFile", js_appendFilesToFile);
   export_fn(env, exports, "readShmBuffer", js_readShmBuffer);
+  export_fn(env, exports, "closeShmReader", js_closeShmReader);
   export_fn(env, exports, "setPaintCallback", js_setPaintCallback);
   export_fn(env, exports, "submitTextureAsync", js_submitTextureAsync);
   export_fn(env, exports, "setChunkCallback", js_setChunkCallback);

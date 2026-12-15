@@ -262,16 +262,27 @@ function validateOptions(opts: RenderOptions): void {
 }
 
 /**
- * Resolves the segmentSeconds option to a concrete segment length. "auto" gives every worker exactly one
- * segment (max(1, ceil(duration / workers)) s) for MP4 file renders, removing the per-segment compositor
- * reset and NVENC reconfigure between segments; streams keep the 2 s default so TTFB does not grow.
- * The explicit default stays 2 s so existing outputs stay byte-identical.
+ * Round 18 (B1): splits totalFrames across workers so segment frame counts differ by at most 1.
+ */
+export function computeAutoSegmentFrames(totalFrames: number, workers: number): number[] {
+  const total = Math.max(1, Math.floor(totalFrames) || 1);
+  const w = Math.max(1, Math.min(Math.floor(workers) || 1, total));
+  const base = Math.floor(total / w);
+  const rem = total % w;
+  return Array.from({ length: w }, (_, i) => base + (i < rem ? 1 : 0));
+}
+
+/**
+ * Resolves the segmentSeconds option to a concrete segment length. "auto" splits frames evenly across
+ * workers (differing by at most 1 frame, duration / workers s) for MP4 file renders, removing the
+ * per-segment compositor reset and NVENC reconfigure between segments; streams keep the 2 s default so
+ * TTFB does not grow. The explicit default stays 2 s so existing outputs stay byte-identical.
  */
 export function resolveSegmentSeconds(value: SegmentSecondsOption | undefined, duration: number, workers: number, streaming = false): number {
   if (value === undefined) return 2;
   if (value === 'auto') {
     if (streaming) return 2;
-    return Math.max(1, Math.ceil(duration / Math.max(1, Math.floor(workers) || 1)));
+    return duration / Math.max(1, Math.floor(workers) || 1);
   }
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new Error(`Invalid segmentSeconds (${String(value)}): segmentSeconds must be a positive number or "auto".`);
@@ -508,9 +519,23 @@ function summarizeAudioTrack(track: ExtractedAudioTrack | null): AudioTrackSumma
 export function resolveAudioTrackForEntry(
   audio: AudioOption | undefined,
   entry: string,
-  durationSec: number
+  durationSec: number,
+  cache?: Map<string, ExtractedAudioTrack>
 ): ExtractedAudioTrack | null {
   if (!audio || audio === 'none') return null;
+  // Round 18 (A5): reuse extracted audio track in warm renderer when file mtime/size/duration are unchanged.
+  const extractCached = (absPath: string): ExtractedAudioTrack | null => {
+    if (!cache) return extractMp4AudioTrack(absPath, durationSec);
+    let key: string | null = null;
+    try {
+      const st = fs.statSync(absPath);
+      if (st.isFile()) key = `${absPath}|${st.mtimeMs}|${st.size}|${durationSec}`;
+    } catch { return null; }
+    if (key && cache.has(key)) return cache.get(key)!;
+    const track = extractMp4AudioTrack(absPath, durationSec);
+    if (track && key) cache.set(key, track);
+    return track;
+  };
   if (audio === 'auto') {
     let htmlPath: string | null = null;
     if (/^file:\/\//i.test(entry)) {
@@ -535,14 +560,14 @@ export function resolveAudioTrackForEntry(
       const candidate = path.resolve(dir, decoded);
       if (seen.has(candidate)) continue;
       seen.add(candidate);
-      const track = extractMp4AudioTrack(candidate, durationSec);
+      const track = extractCached(candidate);
       if (track) return track;
     }
     return null;
   }
   const abs = path.resolve(audio);
   if (!fs.existsSync(abs)) throw new Error(`Audio file not found: "${abs}".`);
-  const track = extractMp4AudioTrack(abs, durationSec);
+  const track = extractCached(abs);
   if (!track) throw new Error(`No supported ISO-BMFF audio track (MP4/M4A/MOV) found in "${abs}".`);
   return track;
 }
@@ -666,7 +691,8 @@ async function concatSegments(
 interface NativeDirectAddon {
   appendShmToFile(filePath: string, offset: number, entries: Array<{ name: string; bytes: number }>): number;
   appendFilesToFile(dstPath: string, offset: number, srcPaths: string[]): number;
-  readShmBuffer(shmName: string, bytes: number, offset?: number): Buffer;
+  readShmBuffer(shmName: string, bytes: number, offset?: number, keepOpen?: boolean): Buffer;
+  closeShmReader?(shmName: string): void;
 }
 
 function getNativeDirectAddon(): NativeDirectAddon | null {
@@ -790,7 +816,15 @@ function createFmp4LiveEmitter(params: {
   const segSharedShm = new Map<number, string>();
   const finishSeg = (segIndex: number) => {
     const name = segSharedShm.get(segIndex);
-    if (name) { segSharedShm.delete(segIndex); params.releaseShm([name]); }
+    if (name) {
+      segSharedShm.delete(segIndex);
+      addon.closeShmReader?.(name);
+      params.releaseShm([name]);
+    }
+  };
+  const dispose = () => {
+    for (const name of segSharedShm.values()) addon.closeShmReader?.(name);
+    segSharedShm.clear();
   };
   let nextSeg = 0, nextChunk = 0, seqNum = 1, emittedInit = false, dts = 0n, totalBytes = 0, muxMs = 0, firstByteAt = 0;
   const emitParts = (parts: Buffer[]) => {
@@ -802,7 +836,7 @@ function createFmp4LiveEmitter(params: {
   const emitFragment = (sps: Buffer, pps: Buffer, shmName: string | undefined, mdatBytes: number, sampleSizes: Uint32Array, syncSamples: Uint32Array, shmOffset?: number) => {
     const t0 = performance.now();
     const shared = typeof shmOffset === 'number';
-    const mdat = shmName ? addon.readShmBuffer(shmName, mdatBytes, shared ? shmOffset : 0) : Buffer.alloc(0);
+    const mdat = shmName ? addon.readShmBuffer(shmName, mdatBytes, shared ? shmOffset : 0, shared) : Buffer.alloc(0);
     if (shmName && !shared) params.releaseShm([shmName]);
     if (!emittedInit) {
       const initBuf = buildFmp4InitSegment({ width: params.width, height: params.height, fps: params.fps, sps, pps });
@@ -859,13 +893,14 @@ function createFmp4LiveEmitter(params: {
     }
     drain();
   };
-  return { pushChunk, pushSegment, get totalBytes() { return totalBytes; }, get muxMs() { return Math.round(muxMs); }, get firstByteAt() { return firstByteAt; }, get fragmentsEmitted() { return seqNum - 1; } };
+  return { pushChunk, pushSegment, dispose, get totalBytes() { return totalBytes; }, get muxMs() { return Math.round(muxMs); }, get firstByteAt() { return firstByteAt; }, get fragmentsEmitted() { return seqNum - 1; } };
 }
 
 function buildSegments(params: {
   duration: number;
   fps: number;
   segmentSeconds: number;
+  autoWorkers?: number;
   blurMode: BlurMode;
   subframes: number;
   shutter: number;
@@ -881,9 +916,16 @@ function buildSegments(params: {
 }): { totalFrames: number; segments: SegmentJob[] } {
   const totalFrames = Math.max(1, Math.round(params.duration * params.fps));
   const segFramesTarget = Math.max(1, Math.round(params.segmentSeconds * params.fps));
+  const frameCounts = params.autoWorkers
+    ? computeAutoSegmentFrames(totalFrames, params.autoWorkers)
+    : (() => {
+        const counts: number[] = [];
+        for (let s = 0; s < totalFrames; s += segFramesTarget) counts.push(Math.min(segFramesTarget, totalFrames - s));
+        return counts;
+      })();
   const segments: SegmentJob[] = [];
-  for (let startFrame = 0, segIdx = 0; startFrame < totalFrames; startFrame += segFramesTarget, segIdx++) {
-    const frames = Math.min(segFramesTarget, totalFrames - startFrame);
+  for (let startFrame = 0, segIdx = 0; segIdx < frameCounts.length; startFrame += frameCounts[segIdx], segIdx++) {
+    const frames = frameCounts[segIdx];
     const fromT = startFrame / params.fps;
     const times: number[] = [];
     if (params.blurMode === 'optical-flow') {
@@ -1059,6 +1101,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   try {
     const { totalFrames, segments } = buildSegments({
       duration: options.duration, fps: options.fps, segmentSeconds,
+      autoWorkers: options.segmentSeconds === 'auto' ? rc.requestedWorkers : undefined,
       blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
       width: options.width, height: options.height, encoder: rc.encoder,
       preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
@@ -1198,13 +1241,18 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         },
         releaseShm: (names) => { pool?.releaseShm(names); }
       });
-      const res = await pool.runJob({
-        url, seekMode: options.seek ?? 'auto', segments,
-        directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
-        onLiveChunk: (chunk) => emitter.pushChunk(chunk),
-        onSegmentDone: (rec) => emitter.pushSegment(rec),
-        onProgress: options.onProgress, signal: options.signal, shutdownWhenIdle: false
-      });
+      let res;
+      try {
+        res = await pool.runJob({
+          url, seekMode: options.seek ?? 'auto', segments,
+          directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
+          onLiveChunk: (chunk) => emitter.pushChunk(chunk),
+          onSegmentDone: (rec) => emitter.pushSegment(rec),
+          onProgress: options.onProgress, signal: options.signal, shutdownWhenIdle: false
+        });
+      } finally {
+        emitter.dispose();
+      }
       stream.end();
       pool.releaseShm();
       await pool.close();
@@ -1269,6 +1317,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   }
 
   let activeUrl = initialUrl;
+  const audioCache = new Map<string, ExtractedAudioTrack>();
 
   return {
     get workers() { return pool.workerCount; },
@@ -1301,14 +1350,16 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
-      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration);
+      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
+      let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
       try {
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
+          autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
           width: options.width, height: options.height, encoder: rc.encoder,
           preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux
@@ -1316,14 +1367,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         const jobTag = crypto.randomBytes(6).toString('hex');
         let reserveBytes = 0;
         let directStream: DirectStreamConfig | undefined;
-        let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
         if (useDirect && format === 'fmp4') {
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fmp4Fd = fs.openSync(outPath, 'w');
           directStream = { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` };
+          // Round 18 (A3): write fMP4 parts directly to fd without Buffer.concat.
           fmp4Emitter = createFmp4LiveEmitter({
             width: options.width, height: options.height, fps: options.fps,
-            onChunk: (buf) => { if (fmp4Fd !== null) fs.writeSync(fmp4Fd, buf); },
+            onParts: (parts) => { if (fmp4Fd !== null) for (const p of parts) fs.writeSync(fmp4Fd, p); },
             releaseShm: (names) => pool.releaseShm(names)
           });
         } else if (useDirect) {
@@ -1387,6 +1438,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           segmentStats: res.stats
         };
       } finally {
+        fmp4Emitter?.dispose();
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
       }
     },
@@ -1428,13 +1480,18 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         },
             releaseShm: (names) => pool.releaseShm(names)
           });
-          const res = await pool.runJob({
-            url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
-            directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
-            onLiveChunk: (chunk) => emitter.pushChunk(chunk),
-            onSegmentDone: (rec) => emitter.pushSegment(rec),
-            onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
-          });
+          let res;
+          try {
+            res = await pool.runJob({
+              url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
+              directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
+              onLiveChunk: (chunk) => emitter.pushChunk(chunk),
+              onSegmentDone: (rec) => emitter.pushSegment(rec),
+              onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
+            });
+          } finally {
+            emitter.dispose();
+          }
           stream.end();
           pool.releaseShm();
           return {
@@ -1464,6 +1521,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      audioCache.clear();
       await pool.close();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
