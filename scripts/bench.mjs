@@ -27,7 +27,7 @@ Options:
   --blur-mode <mode>         subframe | optical-flow (default: subframe)
   --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
-  --segment-seconds <sec>    Segment length in seconds (default: 2)
+  --segment-seconds <sec|auto> Segment length in seconds (default: 2); auto = one segment per worker
   --atlas                    Subframe Atlas (--subframes 2+) or Temporal Frame Atlas (sub=1 / --nvof)
   --encoder <mode>           auto | nvenc | x264 (default: auto)
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
@@ -80,7 +80,7 @@ function parseArgs(argv) {
     else if (a === '--blur-mode') blurMode = take(i++, a);
     else if (a === '--nvof') blurMode = 'optical-flow';
     else if (a === '--workers') workers = Number(take(i++, a));
-    else if (a === '--segment-seconds') segmentSeconds = Number(take(i++, a));
+    else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--encoder') encoder = take(i++, a);
     else if (a === '--preset') preset = take(i++, a);
     else if (a === '--warm') warm = Number(take(i++, a));

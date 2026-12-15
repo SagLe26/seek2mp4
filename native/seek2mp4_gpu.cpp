@@ -482,29 +482,16 @@ float3 ditherAndQuant(float3 rgb, int2 p) {
   float3 n = float3(pcg(uint3(uint2(p), uSeed)) % 3u) - 1.0;
   return clamp(q + n, 0.0, 255.0);
 }
-float3 sampleBlurredRgb(int2 p, float2 vDom, float domLen2, float2 invTexSz, float2 maxPt) {
-  float3 baseRgb = prevTex.Load(int3(p, 0)).rgb;
-  float2 vLoc = cleanFlow.SampleLevel(linSamp, (float2(p) + 0.5) * invTexSz, 0.0);
-  float locLen2 = dot(vLoc, vLoc);
-  float2 vUse = (locLen2 > 0.25 && dot(vLoc, vDom) < 0.45 * domLen2) ? vLoc : vDom;
-  float useLen2 = dot(vUse, vUse);
-  float3 nextRgb = nextTex.Load(int3(p, 0)).rgb;
-  float3 bgRgb = (locLen2 > 0.25) ? nextRgb : baseRgb;
-  float3 acc = float3(0.0, 0.0, 0.0);
-  [unroll]
-  for (int i = 0; i < 16; i++) {
-    float dt = ((float(i) + 0.5) * (1.0 / 16.0)) * uShutter;
-    float2 q0 = clamp(float2(p) - dt * vUse, float2(0.0, 0.0), maxPt);
-    float2 vQ = cleanFlow.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0);
-    float wFg = saturate((dot(vQ, vUse) - 0.10 * useLen2) / max(0.20 * useLen2, 1e-4));
-    float3 fgRgb = prevTex.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0).rgb;
-    acc += lerp(bgRgb, fgRgb, wFg);
-  }
-  return ditherAndQuant(acc * (1.0 / 16.0), p);
-}
 float rgbToY(float3 c) {
   return clamp(floor(16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b) + 0.5), 16.0, 235.0) / 255.0;
 }
+// One thread = one 2x2 pixel block, which always lies inside a single 4x4 flow cell. The block shares
+// one local flow vector and one cleanFlow fetch per blur tap (4x fewer flow fetches), while prevTex is
+// still sampled along each pixel's own trajectory so edges stay sharp. The tap count adapts to the
+// actual blur length (4..16 taps) and runs as a [loop]. The per-tap lerp(bg, fg, w) is accumulated as
+// float4(sum(w * fg), sum(w)) so the four background colours are not live inside the loop:
+//   mean(lerp(bg, fg, w)) = bg * (1 - sum(w) / taps) + sum(w * fg) / taps.
+// Static blocks take bgKeep = 1 / fgAcc = 0, which reproduces prevTex exactly.
 [numthreads(16, 16, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
   uint x2 = dtid.x * 2u, y2 = dtid.y * 2u;
@@ -513,20 +500,58 @@ void main(uint3 dtid : SV_DispatchThreadID) {
   int2 gp = int2(min(p00.x >> 2, uFlowW - 1), min(p00.y >> 2, uFlowH - 1));
   float2 vDom = dilateFlow.Load(int3(gp, 0));
   float domLen2 = dot(vDom, vDom);
-  float3 c00, c10, c01, c11;
-  if (domLen2 < 0.25 || uShutter <= 0.0001) {
-    c00 = ditherAndQuant(prevTex.Load(int3(p00, 0)).rgb, p00);
-    c10 = ditherAndQuant(prevTex.Load(int3(p00 + int2(1, 0), 0)).rgb, p00 + int2(1, 0));
-    c01 = ditherAndQuant(prevTex.Load(int3(p00 + int2(0, 1), 0)).rgb, p00 + int2(0, 1));
-    c11 = ditherAndQuant(prevTex.Load(int3(p00 + int2(1, 1), 0)).rgb, p00 + int2(1, 1));
-  } else {
+  float4 f00 = float4(0.0, 0.0, 0.0, 0.0), f10 = f00, f01 = f00, f11 = f00;
+  float invTaps = 0.0;
+  bool bgNext = false;
+  [branch]
+  if (domLen2 >= 0.25 && uShutter > 0.0001) {
     float2 invTexSz = float2(1.0 / float(uFlowW * 4), 1.0 / float(uFlowH * 4));
-    float2 maxPt = float2(float(uW - 1), float(uH - 1));
-    c00 = sampleBlurredRgb(p00, vDom, domLen2, invTexSz, maxPt);
-    c10 = sampleBlurredRgb(p00 + int2(1, 0), vDom, domLen2, invTexSz, maxPt);
-    c01 = sampleBlurredRgb(p00 + int2(0, 1), vDom, domLen2, invTexSz, maxPt);
-    c11 = sampleBlurredRgb(p00 + int2(1, 1), vDom, domLen2, invTexSz, maxPt);
+    // Texel-centre UVs of the block's low (x2, y2) and high (x2+1, y2+1) pixel columns/rows, and the
+    // valid UV range [0.5, size - 0.5] / texSize (clamping in UV space == clamping the pixel position).
+    float4 uvBase = (float4(float2(p00), float2(p00) + 1.0) + 0.5) * invTexSz.xyxy;
+    float4 uvLim = float4(0.5 * invTexSz, (float2(float(uW), float(uH)) - 0.5) * invTexSz);
+    float2 vLoc = cleanFlow.SampleLevel(linSamp, 0.5 * (uvBase.xy + uvBase.zw), 0.0);
+    float locLen2 = dot(vLoc, vLoc);
+    bgNext = locLen2 > 0.25;
+    float2 vUse = (bgNext && dot(vLoc, vDom) < 0.45 * domLen2) ? vLoc : vDom;
+    float useLen2 = dot(vUse, vUse);
+    int taps = clamp((int)ceil(sqrt(useLen2) * uShutter * 1.5), 4, 16);
+    invTaps = 1.0 / float(taps);
+    float2 stepUv = vUse * (uShutter * invTaps) * invTexSz;
+    float wOff = 0.10 * useLen2;
+    float wScale = 1.0 / max(0.20 * useLen2, 1e-4);
+    [loop]
+    for (int i = 0; i < taps; i++) {
+      float4 uv = clamp(uvBase - (float(i) + 0.5) * stepUv.xyxy, uvLim.xyxy, uvLim.zwzw);
+      float wFg = saturate((dot(cleanFlow.SampleLevel(linSamp, 0.5 * (uv.xy + uv.zw), 0.0), vUse) - wOff) * wScale);
+      f00 += wFg * float4(prevTex.SampleLevel(linSamp, uv.xy, 0.0).rgb, 1.0);
+      f10 += wFg * float4(prevTex.SampleLevel(linSamp, uv.zy, 0.0).rgb, 0.0);
+      f01 += wFg * float4(prevTex.SampleLevel(linSamp, uv.xw, 0.0).rgb, 0.0);
+      f11 += wFg * float4(prevTex.SampleLevel(linSamp, uv.zw, 0.0).rgb, 0.0);
+    }
   }
+  float3 c00, c10, c01, c11;
+  [branch]
+  if (bgNext) {
+    c00 = nextTex.Load(int3(p00, 0)).rgb;
+    c10 = nextTex.Load(int3(p00 + int2(1, 0), 0)).rgb;
+    c01 = nextTex.Load(int3(p00 + int2(0, 1), 0)).rgb;
+    c11 = nextTex.Load(int3(p00 + int2(1, 1), 0)).rgb;
+  } else {
+    c00 = prevTex.Load(int3(p00, 0)).rgb;
+    c10 = prevTex.Load(int3(p00 + int2(1, 0), 0)).rgb;
+    c01 = prevTex.Load(int3(p00 + int2(0, 1), 0)).rgb;
+    c11 = prevTex.Load(int3(p00 + int2(1, 1), 0)).rgb;
+  }
+  float bgKeep = 1.0 - f00.w * invTaps;
+  c00 = c00 * bgKeep + f00.rgb * invTaps;
+  c10 = c10 * bgKeep + f10.rgb * invTaps;
+  c01 = c01 * bgKeep + f01.rgb * invTaps;
+  c11 = c11 * bgKeep + f11.rgb * invTaps;
+  c00 = ditherAndQuant(c00, p00);
+  c10 = ditherAndQuant(c10, p00 + int2(1, 0));
+  c01 = ditherAndQuant(c01, p00 + int2(0, 1));
+  c11 = ditherAndQuant(c11, p00 + int2(1, 1));
   outY[uint2(x2, y2)] = rgbToY(c00);
   outY[uint2(x2 + 1u, y2)] = rgbToY(c10);
   outY[uint2(x2, y2 + 1u)] = rgbToY(c01);
@@ -819,7 +844,9 @@ static uint32_t resolve_nvenc_tuning() {
   return NV_ENC_TUNING_INFO_HIGH_QUALITY;
 }
 
-static uint32_t resolve_nvof_perf() {
+// SEEK2MP4_NVOF_PERF (slow | medium | fast) always wins. Otherwise --preset fast (presetMode 1) uses the
+// FAST OFA level (OFA ~69% vs ~93% busy, ~0.3 dB PSNR cost); balanced/quality keep MEDIUM.
+static uint32_t resolve_nvof_perf(int presetMode) {
   char buf[32] = {};
   DWORD n = GetEnvironmentVariableA("SEEK2MP4_NVOF_PERF", buf, sizeof(buf));
   if (n > 0) {
@@ -827,6 +854,7 @@ static uint32_t resolve_nvof_perf() {
     if (_stricmp(buf, "medium") == 0) return NV_OF_PERF_LEVEL_MEDIUM;
     if (_stricmp(buf, "fast") == 0) return NV_OF_PERF_LEVEL_FAST;
   }
+  if (presetMode == 1) return NV_OF_PERF_LEVEL_FAST;
   return NV_OF_PERF_LEVEL_MEDIUM;
 }
 
@@ -2401,7 +2429,7 @@ struct Engine {
     NV_OF_INIT_PARAMS ip = {};
     ip.width = (uint32_t)ofW; ip.height = (uint32_t)ofH;
     ip.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4; ip.mode = NV_OF_MODE_OPTICALFLOW;
-    ip.perfLevel = resolve_nvof_perf(); ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
+    ip.perfLevel = resolve_nvof_perf(presetMode); ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
     NV_OF_STATUS st;
     { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); st = gGpu.nvofFn.nvOFInit(nvOf, &ip); }
     if (st != NV_OF_SUCCESS) {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, getGpuCapabilities, patchFaststartHeader, render, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, getGpuCapabilities, patchFaststartHeader, render, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -509,5 +509,27 @@ describe('chooseTemporalAtlasGrid and native faststart MP4 muxer', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('resolveSegmentSeconds', () => {
+  it('keeps the 2 s default and explicit values unchanged', () => {
+    assert.equal(resolveSegmentSeconds(undefined, 15, 2), 2);
+    assert.equal(resolveSegmentSeconds(3, 8, 2), 3);
+    assert.equal(resolveSegmentSeconds(0.5, 8, 4), 0.5);
+  });
+  it('gives one segment per worker for "auto" MP4 renders', () => {
+    for (const [duration, workers] of [[15, 2], [8, 2], [2, 4], [15, 4], [3, 2], [1, 8], [6, 6]]) {
+      const sec = resolveSegmentSeconds('auto', duration, workers);
+      assert.equal(sec, Math.max(1, Math.ceil(duration / workers)));
+      assert.equal(Math.ceil(duration / sec), Math.min(workers, Math.ceil(duration)), `segments for ${duration}s / w=${workers}`);
+    }
+  });
+  it('keeps 2 s segments for "auto" live streams and rejects invalid values', () => {
+    assert.equal(resolveSegmentSeconds('auto', 15, 2, true), 2);
+    assert.throws(() => resolveSegmentSeconds(0, 1, 1), /segmentSeconds/);
+    assert.throws(() => resolveSegmentSeconds(-1, 1, 1), /segmentSeconds/);
+    assert.throws(() => resolveSegmentSeconds(Number.NaN, 1, 1), /segmentSeconds/);
+    assert.throws(() => resolveSegmentSeconds('fast', 1, 1), /segmentSeconds/);
   });
 });

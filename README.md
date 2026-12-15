@@ -142,11 +142,11 @@ console.log(result);
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
 | `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (`--nvof`: NVIDIA Hardware Optical Flow motion blur) |
 | `workers` | `--workers` | auto (scales to all NVENC engines) | Parallel Electron workers (uses all detected hardware NVENC engines by default) |
-| `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds |
+| `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds, or `'auto'`: one segment per worker (`max(1, ceil(duration / workers))` s) for MP4 files; live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, or `'hyperframes'` |
 | `atlas` | `--atlas` | off | Subframe Atlas (`subframes >= 2`) or Temporal Frame Atlas (`subframes = 1` / `--nvof`): paint 4–8 frames/subframes per Chromium paint (local files only) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'`, `'nvenc'`, or `'x264'` |
-| `preset` | `--preset` | `'balanced'` | NVENC preset: `'fast'` (P1 peak FPS), `'balanced'` (P4 HQ+AQ), or `'quality'` (P6 HQ+AQ) |
+| `preset` | `--preset` | `'balanced'` | NVENC preset: `'fast'` (P1 peak FPS; with `--nvof` also selects `NV_OF_PERF_LEVEL_FAST`), `'balanced'` (P4 HQ+AQ), or `'quality'` (P6 HQ+AQ) |
 | `qp` | `--qp` | `14` | `h264_nvenc` constant QP |
 | `crf` | `--crf` | `16` | `libx264` CRF (encoded with fixed `-threads 2`) |
 | `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` executable |
@@ -193,6 +193,8 @@ seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --durat
 
 - **Works everywhere:** unlike `--atlas`, `--nvof` supports `http(s)://` URLs and HTML5 `<video>` pages (such as `examples/motion-reel`) without multiplying page copies or video decoders.
 - **Deterministic:** NVOF resets cleanly at canonical segment boundaries with `disableTemporalHints = 1`, producing byte-identical MP4s across `--workers 1` and `--workers N`.
+- **OFA speed level follows `--preset` (Core v4.1):** `--preset fast` runs the Optical Flow Accelerator at `NV_OF_PERF_LEVEL_FAST`; `balanced` and `quality` keep `NV_OF_PERF_LEVEL_MEDIUM`. `SEEK2MP4_NVOF_PERF=slow|medium|fast` always overrides the preset. On `dom-motion` 6 s (1080x1920@60) FAST vs MEDIUM costs ~0.35 dB against real 8-subframe blur (46.72 vs 47.08 dB with the same encoder settings) while cutting OFA load from ~73% to ~55–64%.
+- **Adaptive blur shader (Core v4.1):** each compute thread blurs one 2x2 pixel block (always inside one 4x4 flow cell), shares one flow fetch per tap across the block and runs `clamp(ceil(1.5 x blur px), 4, 16)` taps in a `[loop]` instead of a fixed unrolled 16. DXBC (`fxc /O3`): 20 → 14 temp registers, 957 → 239 instruction slots, 144 → 14 texture instructions. GPU time at 1080x1920 with 5 px motion: ~410–545 µs → ~104–108 µs (27 px blur, 16 taps: ~415 → ~286 µs). Against real `sub=8` blur the output moves by only −0.02 dB (47.06 vs 47.08 dB; 58.5 dB vs the previous shader).
 - **Multi-NVENC auto-scaling:** `getGpuCapabilities()` detects physical NVIDIA GPUs via `nvml.dll` and reports total hardware NVENC engines (e.g. 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090/L40/RTX 6000 Ada; override with `SEEK2MP4_NVENC_ENGINES=<n>`). Each native engine encodes on its own dedicated C++ background NVENC thread, and default worker counts automatically scale to saturate all detected NVENC engines.
 
 ## TRUE Direct HTML → MP4 pipeline (Core v4: zero-CPU-wait GPU-to-GPU sync, native NVDEC, sub-100ms CMAF & CLI daemon)
@@ -285,7 +287,7 @@ Pass options after `--` to test different worker counts, motion blur, or save th
 npm run bench -- --workers 4 --subframes 4 -o motion-reel-out.mp4
 ```
 
-On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_NVENC_TUNING=hq|ll|ull`, `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_PAINT=0|1`, `SEEK2MP4_NATIVE_VIDEO=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`, `SEEK2MP4_DAEMON_FILE=<path>`.
+On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_NVENC_TUNING=hq|ll|ull`, `SEEK2MP4_NVOF_PERF=slow|medium|fast` (overrides the `--preset` OFA level), `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_PAINT=0|1`, `SEEK2MP4_NATIVE_VIDEO=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`, `SEEK2MP4_DAEMON_FILE=<path>`.
 
 Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, Core v3 `direct-stream` + Zero-Stall Async Paint + Native D3D11 NVDEC unless noted):
 
@@ -297,11 +299,15 @@ Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, Core v
 | `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--preset fast` | **1.48–1.49 s** | **605–609 fps** | **10.1x** | **10–11 ms** (`direct-stream`) |
 | `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--chunk-frames 15` | **1.50 s** | **601 fps** | **10.0x** | **TTFB 86 ms** (`fmp4-stream`) |
 | `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--chunk-frames 8` | **1.49 s** | **604 fps** | **10.1x** | **TTFB 65 ms** (`fmp4-stream`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` | **2.03 s** | **443 fps** | **7.4x** | **12 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--segment-seconds auto --preset fast` (v4.1) | **1.47 s** | **612 fps** | **10.2x** | **10–11 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` (v4.1; v4: 1.83 s) | **1.57 s** | **573 fps** | **9.6x** | **12 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --segment-seconds auto --preset fast` (v4.1) | **1.49–1.50 s** | **600–604 fps** | **10.0x** | **12 ms** (`direct-stream`) |
 | `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `sub=8` (baseline blur) | 2.28 s | 53 fps | 0.9x | 5 ms |
 | `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `sub=8 --preset fast` | **1.42–1.45 s** | **83–85 fps** | **1.4x** | **1 ms** (`direct-stream`) |
 | `dom-motion` 8 s (1080x1920@60, 480f) | Cold, `w=4`, `sub=8` (baseline blur) | 4.29 s | 112 fps | 1.9x | 4 ms |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` | **0.98 s** | **491 fps** | **8.2x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 6 s (1080x1920@60, 360f) | Warm `createRenderer()`, `w=2`, `--nvof --segment-seconds 3 --preset fast` (v4.1; v4: 0.64 s) | **0.53–0.54 s** | **667–679 fps** | **11.2x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` (v4.1; v4: 0.87 s) | **0.72 s** | **667 fps** | **11.1x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` (v4.1; v4: 0.96 s) | **0.78 s** | **615 fps** | **10.3x** | **2 ms** (`direct-stream`) |
 | `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `sub=1 --atlas --preset fast` | **0.74 s** | **646 fps** | **10.8x** | **2 ms** (`direct-stream`) |
 
 ### Reference GPU numbers
@@ -330,7 +336,7 @@ The default (`min(4, cores/2)` workers, 2 s segments) is conservative. On a stro
 | --- | --- | --- | --- | --- | --- |
 | Wall time | 27.0 s | 20.3 s | **18.0 s** | 19.8 s | failed (stalled) |
 
-With the defaults the same render took 25.1 s. `--workers 8 --segment-seconds 1` took 18.0 s: 1.33x realtime with 8x motion blur, about 640 subframes captured per second. Past the GPU's limit, renders slow down or stall (12 workers on a laptop RTX 3060 took 72-129 s for the same video), so raise `--workers` step by step. Output bytes do not depend on `--workers`, but they do depend on `--segment-seconds`.
+With the defaults the same render took 25.1 s. `--workers 8 --segment-seconds 1` took 18.0 s: 1.33x realtime with 8x motion blur, about 640 subframes captured per second. Past the GPU's limit, renders slow down or stall (12 workers on a laptop RTX 3060 took 72-129 s for the same video), so raise `--workers` step by step. Output bytes do not depend on `--workers`, but they do depend on `--segment-seconds`. `--segment-seconds auto` gives every worker exactly one segment, which skips the per-segment compositor reset and NVENC reconfigure (`motion-reel` 15 s `--nvof w=2`: 1.57 → 1.50 s; without `--nvof` the NVENC-bound run only moves 1.49 → 1.47 s). Because the segment length then comes from the worker count, `auto` output is deterministic for a given `--workers` value and identical to the matching explicit `--segment-seconds`, but not identical across different worker counts.
 
 ### Compared with Playwright screenshots + ffmpeg
 

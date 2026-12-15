@@ -38,7 +38,7 @@ Render options:
   --blur-mode <mode>          subframe | optical-flow (default: subframe)
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
-  --segment-seconds <sec>     Canonical segment length in seconds (default: 2)
+  --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes (default: auto)
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
                               frames (Temporal Frame Atlas with --subframes 1 / --nvof) per paint
@@ -93,7 +93,7 @@ function parseArgs(argv: string[]) {
   let shutter: number | undefined;
   let blurMode: BlurMode | undefined;
   let workers: number | undefined;
-  let segmentSeconds: number | undefined;
+  let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
   let encoder: EncoderChoice | undefined;
   let format: OutputFormat | undefined;
@@ -125,7 +125,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--blur-mode') { blurMode = take(i++, a) as BlurMode; }
     else if (a === '--nvof') { blurMode = 'optical-flow'; }
     else if (a === '--workers') { workers = Number(take(i++, a)); }
-    else if (a === '--segment-seconds') { segmentSeconds = Number(take(i++, a)); }
+    else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }

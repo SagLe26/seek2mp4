@@ -881,4 +881,92 @@ window.seek(0);
     assert.ok(avgMad < 3.0, `expected avg video luma MAD < 3.0, got ${avgMad.toFixed(3)}`);
     assert.ok(maxMad < 5.0, `expected max video luma MAD < 5.0, got ${maxMad.toFixed(3)}`);
   });
+
+  it('maps preset "fast" to NV_OF_PERF_LEVEL_FAST deterministically while SEEK2MP4_NVOF_PERF still overrides it', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable || !caps.nvofAvailable) {
+      t.skip('Direct NVENC or Hardware NVOF unavailable on this machine');
+      return;
+    }
+    const html = path.join(tmpDir, 'nvof-perf-motion.html');
+    fs.writeFileSync(html, `<!doctype html><html><body style="margin:0;overflow:hidden;background:#0d1117">
+<canvas id="c" width="720" height="480"></canvas>
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+window.seek = (t) => {
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, 720, 480);
+  const x = 360 + Math.sin(t * 3.1) * 220, y = 240 + Math.cos(t * 4.2) * 120;
+  ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(x, y, 56, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f97316'; ctx.fillRect((t * 240) % 620, 60, 96, 96);
+  ctx.fillStyle = '#a3e635'; ctx.font = 'bold 48px sans-serif'; ctx.fillText('seek2mp4', 40 + (t * 160) % 400, 400);
+};
+window.seek(0);
+</script></body></html>`);
+    const base = { entry: html, width: 720, height: 480, fps: 30, duration: 2, segmentSeconds: 1, blurMode: 'optical-flow', encoder: 'nvenc', preset: 'fast' };
+    const prevPerf = process.env.SEEK2MP4_NVOF_PERF;
+    const out = (name) => path.join(tmpDir, `nvof-perf-${name}.mp4`);
+    try {
+      delete process.env.SEEK2MP4_NVOF_PERF;
+      await render({ ...base, output: out('default-w1'), workers: 1 });
+      await render({ ...base, output: out('default-w2'), workers: 2 });
+      process.env.SEEK2MP4_NVOF_PERF = 'fast';
+      await render({ ...base, output: out('envfast-w2'), workers: 2 });
+      process.env.SEEK2MP4_NVOF_PERF = 'medium';
+      await render({ ...base, output: out('envmedium-w1'), workers: 1 });
+      await render({ ...base, output: out('envmedium-w2'), workers: 2 });
+    } finally {
+      if (prevPerf === undefined) delete process.env.SEEK2MP4_NVOF_PERF; else process.env.SEEK2MP4_NVOF_PERF = prevPerf;
+    }
+    const hDefault = sha256File(out('default-w1'));
+    assert.equal(sha256File(out('default-w2')), hDefault, 'preset fast NVOF output must be byte-identical across workers=1 vs workers=2');
+    assert.equal(sha256File(out('envfast-w2')), hDefault, 'preset fast without SEEK2MP4_NVOF_PERF must select NV_OF_PERF_LEVEL_FAST (identical to SEEK2MP4_NVOF_PERF=fast)');
+    const hMedium = sha256File(out('envmedium-w1'));
+    assert.equal(sha256File(out('envmedium-w2')), hMedium, 'SEEK2MP4_NVOF_PERF=medium output must be byte-identical across workers=1 vs workers=2');
+    assert.notEqual(hMedium, hDefault, 'SEEK2MP4_NVOF_PERF=medium must override the preset fast default (different OFA flow field)');
+  });
+
+  it('keeps the optimized NVOF blur shader within PSNR budget of real 8-subframe motion blur on dom-motion', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable || !caps.nvofAvailable) {
+      t.skip('Direct NVENC or Hardware NVOF unavailable on this machine');
+      return;
+    }
+    const domMotion = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'dom-motion.html');
+    const base = { entry: domMotion, width: 1080, height: 1920, fps: 60, duration: 2, workers: 2, encoder: 'nvenc', preset: 'fast' };
+    const outNvof = path.join(tmpDir, 'psnr-nvof.mp4');
+    const outSub8 = path.join(tmpDir, 'psnr-sub8.mp4');
+    await render({ ...base, output: outNvof, blurMode: 'optical-flow' });
+    await render({ ...base, output: outSub8, subframes: 8 });
+    const statsFile = path.join(tmpDir, 'psnr-stats.log');
+    // Run from tmpDir with a relative stats path: the psnr filter option parser treats ':' and '\\' specially.
+    const res = spawnSync(ffmpegBin, ['-hide_banner', '-nostats', '-i', outNvof, '-i', outSub8, '-lavfi', 'psnr=stats_file=psnr-stats.log', '-f', 'null', '-'],
+      { cwd: tmpDir, encoding: 'utf8', windowsHide: true });
+    assert.equal(res.status, 0, `ffmpeg psnr failed: ${res.stderr}`);
+    const avgMatch = /PSNR .*average:([0-9.]+|inf)/.exec(res.stderr || '');
+    assert.ok(avgMatch, `could not parse PSNR from ffmpeg output: ${res.stderr}`);
+    const avg = avgMatch[1] === 'inf' ? Infinity : Number(avgMatch[1]);
+    const perFrame = fs.readFileSync(statsFile, 'utf8').split(/\r?\n/).filter(Boolean)
+      .map((l) => /psnr_avg:([0-9.]+|inf)/.exec(l)).filter(Boolean).map((m) => (m[1] === 'inf' ? Infinity : Number(m[1])));
+    assert.equal(perFrame.length, 120);
+    const min = Math.min(...perFrame);
+    assert.ok(avg >= 45.0, `expected NVOF vs sub=8 average PSNR >= 45.0 dB, got ${avg.toFixed(2)} dB`);
+    assert.ok(min >= 40.0, `expected NVOF vs sub=8 min frame PSNR >= 40.0 dB, got ${min.toFixed(2)} dB`);
+  });
+
+  it('supports segmentSeconds "auto" (one segment per worker) with deterministic output', async () => {
+    const outAuto2 = path.join(tmpDir, 'segauto-w2.mp4');
+    const outAuto2b = path.join(tmpDir, 'segauto-w2b.mp4');
+    const outExplicit1 = path.join(tmpDir, 'segauto-explicit-w1.mp4');
+    const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 3 };
+    const rA = await render({ ...base, output: outAuto2, workers: 2, segmentSeconds: 'auto' });
+    const rB = await render({ ...base, output: outAuto2b, workers: 2, segmentSeconds: 'auto' });
+    const rE = await render({ ...base, output: outExplicit1, workers: 1, segmentSeconds: 2 });
+    assert.equal(rA.segments, Math.min(2, Math.ceil(base.duration)), 'auto must give one segment per worker');
+    assert.equal(rA.frames, 90);
+    assert.equal(rE.segments, 2);
+    assert.equal(sha256File(outAuto2), sha256File(outAuto2b), 'segmentSeconds auto must be deterministic across runs');
+    assert.equal(sha256File(outAuto2), sha256File(outExplicit1), 'segmentSeconds auto (w=2 -> 2 s) must equal an explicit 2 s segment render byte-for-byte');
+    assert.match(probeVideoStream(outAuto2).streamLine, /h264/i);
+    assert.equal(rB.segments, rA.segments);
+  });
 });

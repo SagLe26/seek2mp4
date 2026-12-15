@@ -43,6 +43,11 @@ export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
 export type ResolvedEncoder = 'nvenc' | 'x264';
 export type OutputFormat = 'mp4' | 'fmp4';
+/**
+ * Segment length in seconds, or "auto": one segment per worker for MP4 file renders
+ * (max(1, ceil(duration / workers)) seconds). Live fMP4 streams keep the 2 s default with "auto".
+ */
+export type SegmentSecondsOption = number | 'auto';
 export type ResolvedMuxer = 'direct-stream' | 'fmp4-stream' | 'native-mp4' | 'ffmpeg';
 
 export interface GpuDeviceCapability {
@@ -78,7 +83,7 @@ export interface RenderOptions {
    */
   blurMode?: BlurMode;
   workers?: number;
-  segmentSeconds?: number;
+  segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
   /**
    * With subframes >= 2, paint up to 8 subframes of a frame in one Chromium paint, one per copy
@@ -141,7 +146,7 @@ export interface RendererJobOptions {
   output: string;
   duration: number;
   format?: OutputFormat;
-  segmentSeconds?: number;
+  segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
@@ -200,10 +205,7 @@ function validateOptions(opts: RenderOptions): void {
   if (opts.workers !== undefined && (!Number.isInteger(opts.workers) || opts.workers < 1)) {
     throw new Error(`Invalid workers (${opts.workers}): workers must be a positive integer.`);
   }
-  const segSec = opts.segmentSeconds ?? 2;
-  if (typeof segSec !== 'number' || !Number.isFinite(segSec) || segSec <= 0) {
-    throw new Error(`Invalid segmentSeconds (${segSec}): segmentSeconds must be a positive number.`);
-  }
+  resolveSegmentSeconds(opts.segmentSeconds, opts.duration, opts.workers ?? 1);
   const seekMode = opts.seek ?? 'auto';
   if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes') {
     throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", or "hyperframes".`);
@@ -226,6 +228,24 @@ function validateOptions(opts: RenderOptions): void {
   if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'x264') {
     throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", or "x264".`);
   }
+}
+
+/**
+ * Resolves the segmentSeconds option to a concrete segment length. "auto" gives every worker exactly one
+ * segment (max(1, ceil(duration / workers)) s) for MP4 file renders, removing the per-segment compositor
+ * reset and NVENC reconfigure between segments; streams keep the 2 s default so TTFB does not grow.
+ * The explicit default stays 2 s so existing outputs stay byte-identical.
+ */
+export function resolveSegmentSeconds(value: SegmentSecondsOption | undefined, duration: number, workers: number, streaming = false): number {
+  if (value === undefined) return 2;
+  if (value === 'auto') {
+    if (streaming) return 2;
+    return Math.max(1, Math.ceil(duration / Math.max(1, Math.floor(workers) || 1)));
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid segmentSeconds (${String(value)}): segmentSeconds must be a positive number or "auto".`);
+  }
+  return value;
 }
 
 function resolveEntryUrl(entry: string): string {
@@ -844,7 +864,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const useDirect = shouldUseDirectStream(rc.encoder);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const segmentSeconds = options.segmentSeconds ?? 2;
+  const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers);
   const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
 
   const outPath = path.resolve(options.output);
@@ -954,7 +974,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     }
     await ensureElectronRuntime();
     const electronBin = resolveElectronBinary();
-    const segmentSeconds = options.segmentSeconds ?? 2;
+    const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers, true);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-'));
     let pool: PersistentPool | null = null;
     try {
@@ -1068,10 +1088,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
         throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
       }
-      const segmentSeconds = job.segmentSeconds ?? 2;
-      if (typeof segmentSeconds !== 'number' || !Number.isFinite(segmentSeconds) || segmentSeconds <= 0) {
-        throw new Error(`Invalid segmentSeconds (${segmentSeconds}): segmentSeconds must be a positive number.`);
-      }
+      const format: OutputFormat = job.format ?? 'mp4';
+      const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
       const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
       if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.render()).');
       if (options.atlas && !jobUrl.startsWith('file:')) {
@@ -1079,7 +1097,6 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       }
       activeUrl = jobUrl;
 
-      const format: OutputFormat = job.format ?? 'mp4';
       if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
       const useDirect = shouldUseDirectStream(rc.encoder);
@@ -1174,10 +1191,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
           throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
         }
-        const segmentSeconds = job.segmentSeconds ?? 2;
-        if (typeof segmentSeconds !== 'number' || !Number.isFinite(segmentSeconds) || segmentSeconds <= 0) {
-          throw new Error(`Invalid segmentSeconds (${segmentSeconds}): segmentSeconds must be a positive number.`);
-        }
+        const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, true);
         if (!shouldUseDirectStream(rc.encoder)) {
           throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.');
         }
