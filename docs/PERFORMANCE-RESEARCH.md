@@ -310,7 +310,7 @@ Mỗi vòng ghi theo khung: **khởi nguồn → đo → phát hiện → sửa 
 - **Khởi nguồn:** "project chưa perfect đâu", yêu cầu breakdown + giả thuyết x100, kể cả giả thuyết "mơ mộng".
 - **Đo (bảng của người dùng, trung vị 3 lần, 5 workload):** vòng render ~63%, mở trang + khởi tạo GPU ~21%, mỗi khoản khác < 5%. Trong vòng render:
   - `motion-reel`: NVENC bận 100%, main thread chờ NVENC 0,92 ms/frame.
-  - `sub=8` 1 worker: giới hạn ở main thread Electron; đọc marker 0,41–1,76 ms/paint; GPU chỉ bận 34%. (Đây là phép chèn trễ ở [mẫu 4](#22-mười-hai-mẫu-suy-luận-đã-tìm-ra-bottleneck).)
+  - `sub=8` 1 worker: giới hạn ở main thread Electron; đọc marker 0,41–1,76 ms/paint; GPU chỉ bận 34%. (Đây là phép chèn trễ ở [mẫu 4](#22-mười-ba-mẫu-suy-luận-đã-tìm-ra-bottleneck).)
   - Atlas / nhiều worker: GPU bận 64–93%.
 - **Phân tích:** 10 giả thuyết x100 (daemon, muxer tự viết, NVDEC trực tiếp, atlas, replay display list, NVOF blur, ghép bitstream, P-skip frame trùng, renderer riêng, phân tán nhiều máy). Kết luận: với kiến trúc "Chromium raster từng subframe + 1 NVENC" thì không còn x2–x10; muốn nhảy phải **làm ít việc đi**.
 - **Sửa** (người dùng chọn, vào `a39fc17`):
@@ -329,7 +329,7 @@ Mỗi vòng ghi theo khung: **khởi nguồn → đo → phát hiện → sửa 
 ### Vòng 6 — "Core bên dưới chưa direct": đi theo từng byte
 
 - **Khởi nguồn:** "nhìn bề mặt thì ít trung gian, nhưng core bên dưới chưa direct, ví dụ stream thì lấy dữ liệu gửi thẳng lên luồng".
-- **Đo:** đọc mã lõi và vẽ đường đi thật của dữ liệu qua 4 process ([mẫu 7](#22-mười-hai-mẫu-suy-luận-đã-tìm-ra-bottleneck)).
+- **Đo:** đọc mã lõi và vẽ đường đi thật của dữ liệu qua 4 process ([mẫu 7](#22-mười-ba-mẫu-suy-luận-đã-tìm-ra-bottleneck)).
 - **Phát hiện:**
   - Sau NVENC: copy vào `nvMemBuf` → đợi hết segment → `napi_create_buffer_copy` sang V8 → TCP loopback mới mỗi segment → `Buffer.concat` ở Node → đợi **hết video** mới ghi file. Tức 4–5 lần copy và giữ toàn bộ video trong RAM.
   - 3 lần CPU đứng chờ GPU mỗi frame ở `--nvof` (`Map` marker, spin `GetData`, `Map(1×1)` chờ OFA).

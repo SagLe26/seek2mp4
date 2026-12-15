@@ -1,0 +1,124 @@
+# Installation and setup
+
+[← Docs index](README.md)
+
+seek2mp4 runs on **Windows 10 or 11 with a hardware GPU** and needs Node.js `>= 22.12`. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs encode through ffmpeg. seek2mp4 is not on npm yet: install it from GitHub with `npx`, or build it from a clone.
+
+- [Install with an AI agent](#install-with-an-ai-agent)
+- [Install by hand](#install-by-hand)
+- [What `setup` does](#what-setup-does)
+- [Fixes that need your consent](#fixes-that-need-your-consent)
+- [The agent skill](#the-agent-skill)
+- [Requirements in detail](#requirements-in-detail)
+- [Running the tests](#running-the-tests)
+
+## Install with an AI agent
+
+Paste this into Claude Code, Codex, Cursor or any coding agent running on the Windows machine:
+
+```text
+Install seek2mp4 for me: run `npx -y github:TongDucThanhNam/seek2mp4 setup --json`, explain each check to me,
+and before running any fix it lists, tell me what it changes and what I give up. Then run
+`npx -y github:TongDucThanhNam/seek2mp4 skill` so you know how to use seek2mp4 next time.
+```
+
+Once seek2mp4 is on npm, the commands become `npx -y seek2mp4 setup` and `npx -y seek2mp4 skill`.
+
+## Install by hand
+
+### 1. Install Node.js, git and (optionally) ffmpeg
+
+ffmpeg is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`. With winget:
+
+```powershell
+winget install --id OpenJS.NodeJS.LTS -e
+winget install --id Git.Git -e
+winget install --id Gyan.FFmpeg -e
+```
+
+Without winget (Windows Server, LTSC, or a fresh install where App Installer has not updated yet):
+
+- **Node.js:** download the LTS Windows Installer (`.msi`) from <https://nodejs.org> and run it.
+- **ffmpeg:** download `ffmpeg-release-essentials.zip` from <https://www.gyan.dev/ffmpeg/builds/> and extract it, for example to `C:\ffmpeg`. Then either add `C:\ffmpeg\bin` to `PATH`, or run `setx SEEK2MP4_FFMPEG "C:\ffmpeg\bin\ffmpeg.exe"`.
+- **git** (optional): install it from <https://git-scm.com>, or download the source as a ZIP in step 2.
+
+Open a **new** terminal afterwards so it sees the updated `PATH`, and check that `node -v` prints `v22.12` or newer.
+
+> **PowerShell says "running scripts is disabled on this system"?** The default execution policy blocks `npm.ps1` and `npx.ps1`. Type `npm.cmd` / `npx.cmd` instead, or allow local scripts for your account once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. cmd.exe is not affected.
+
+### 2. Get seek2mp4 and run setup
+
+Without a clone:
+
+```powershell
+npx -y github:TongDucThanhNam/seek2mp4 setup
+```
+
+From a clone (needed to change the code or run the tests):
+
+```powershell
+git clone https://github.com/TongDucThanhNam/seek2mp4.git
+cd seek2mp4
+npm install
+node dist/cli.js setup
+```
+
+Without git, download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into `seek2mp4-main` and run the last two commands. `npm install` also builds `dist/` (the `prepare` script). In a clone, `seek2mp4 <command>` in these docs means `node dist/cli.js <command>`.
+
+Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` before setup. If github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
+
+## What `setup` does
+
+`setup` does on its own only what stays inside the seek2mp4 install and has no trade-off:
+
+1. Downloads the pinned Electron runtime (about 160 MB, once). `npm install` does not download it, because Electron 45 has no install script.
+2. Checks Node.js, the GPU Chromium renders on (and that it is the NVIDIA GPU when there is one), Direct NVENC, NVIDIA Optical Flow and ffmpeg. Without NVENC, ffmpeg is required. With NVENC, a missing ffmpeg is only a warning.
+3. Renders a 1 s self-test end to end.
+4. Writes the result to `.seek2mp4-setup.json` in the install folder (override with `SEEK2MP4_SETUP_STATE=<path>`).
+
+`seek2mp4 setup --json` prints the same checks as JSON for AI agents; progress goes to stderr. Each check has a `status` (`ok`, `warn` or `fail`) and, when something can be fixed, a `fix`.
+
+`render` checks the saved result before it starts. If setup has not passed, or seek2mp4, Electron or the NVIDIA GPUs changed since, it exits with **code 3** and `Error [SETUP_REQUIRED]`. Run setup again in that case. `SEEK2MP4_SKIP_SETUP_CHECK=1` skips the check.
+
+## Fixes that need your consent
+
+Anything that changes the machine is listed, never run. Each `fix` has the command, what it changes (`scope`), the trade-off and how to undo it.
+
+| Check | Fix | Trade-off |
+| --- | --- | --- |
+| `gpu-adapter`: on a laptop with two GPUs, Electron renders on the integrated GPU | `seek2mp4 setup --apply gpu-preference` sets the Windows graphics preference of seek2mp4's own `electron.exe` to "High performance". Undo: `setup --revert gpu-preference` | Renders use the NVIDIA GPU: much faster, more power drawn while rendering. No other app changes. |
+| `ffmpeg` missing | `winget install --id Gyan.FFmpeg -e` | Optional with NVENC; required without it. |
+| `node` too old | `winget install --id OpenJS.NodeJS.LTS -e` | Other Node.js projects use the new version too. |
+
+Setup cannot change these, but they matter on laptops:
+- render **on AC power** with Windows power mode set to **Best performance**;
+- keep the NVIDIA driver current, since an old one can hide NVENC or NVOF.
+
+## The agent skill
+
+`seek2mp4 skill` installs [`skills/seek2mp4/SKILL.md`](../skills/seek2mp4/SKILL.md) through the [skills CLI](https://skills.sh) (`npx skills add`, needs Node.js `>= 22.20`). The skill teaches an agent to run setup, write pages, choose options and explain their trade-offs.
+
+- Without extra options, the skills CLI asks which agents to install for (Claude Code, Codex, Cursor, Antigravity, ...) and whether to install for the current project or globally.
+- An agent can pass the user's choice directly, for example `seek2mp4 skill -a claude-code -g -y`.
+- `seek2mp4 skill --path` prints the skill folder for a manual copy.
+- The skills CLI sends anonymous telemetry unless `DISABLE_TELEMETRY=1` is set.
+
+## Requirements in detail
+
+- **Node.js** `>= 22.12` (required by Electron 45).
+- **OS and GPU:** Windows with a D3D11 hardware GPU only. Software renderers (SwiftShader, Microsoft Basic Render) are rejected. There is no CPU-only capture fallback, so most CI runners cannot render.
+- **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → CPU `libx264`. Only NVENC skips ffmpeg entirely.
+- **ffmpeg** is never bundled. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put it on `PATH`.
+- **Electron** is pinned to exactly `45.0.0`, because the offscreen `sharedTexture` API is experimental.
+
+Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060, and on an RTX 3060 Laptop.
+
+## Running the tests
+
+From a clone:
+
+```powershell
+npm test
+```
+
+The tests need a hardware GPU and ffmpeg with `libx264`. The NVENC test is skipped when ffmpeg has no `h264_nvenc`. A full run takes a few minutes.

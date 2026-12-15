@@ -1,0 +1,89 @@
+# Features and trade-offs
+
+[← Docs index](README.md)
+
+- [Motion blur: subframes](#motion-blur-subframes)
+- [Atlas mode](#atlas-mode)
+- [Hardware optical-flow blur (`--nvof`)](#hardware-optical-flow-blur---nvof)
+- [Audio](#audio)
+- [Live streaming](#live-streaming)
+- [Warm renderer and daemon](#warm-renderer-and-daemon)
+- [Encoders and multiple NVENC engines](#encoders-and-multiple-nvenc-engines)
+- [Limitations](#limitations)
+
+## Motion blur: subframes
+
+`--subframes N` renders N subframes per output frame, spread over the shutter interval (`--shutter`, default 0.5). The subframes are summed as integers on the GPU (in RGB, before NV12 conversion), so the result does not depend on summation order. This is real temporal blur, but it costs N Chromium paints per frame.
+
+## Atlas mode
+
+Most of the time with subframes goes into Chromium's fixed cost per paint. `--atlas` loads up to 8 copies of the page into one window, laid out as a grid, and shows a different subframe in each copy, so one paint carries up to 8 subframes. With `--subframes 1` or `--nvof`, it packs 4–8 consecutive output frames into one paint instead (Temporal Frame Atlas). Atlas mode needs a local file entry.
+
+RTX 3060 Laptop, 8 subframes, 60 fps, 3 alternating runs each:
+
+| Workload | Normal | `--atlas` |
+| --- | --- | --- |
+| `dom-motion.html` 1080x1920, 2 s, 1 worker | 2.41–2.85 s | 1.44–1.58 s |
+| `dom-motion.html` 1080x1920, 8 s | 4.08–4.94 s (4 workers) | 2.58–3.21 s (2 workers) |
+| `canvas.html` 1920x1080, 4 s, 2 workers | 3.08–3.57 s | 1.61–1.78 s |
+
+Trade-offs:
+
+- **Output differs slightly.** Raster tiles start at other offsets inside the grid, so gradients can come out one level apart (about 54 dB PSNR against normal mode). Pages without gradients are byte-identical, and atlas output is repeatable and independent of `--workers`.
+- **Pages that decode video get slower.** Every copy decodes its own video: `motion-reel` with 8 subframes took 6.4 s instead of 3.8 s.
+- Each copy loads and runs the page's scripts separately, which adds about 0.15 s of startup.
+- With 2 or more workers the GPU becomes the limit (98–99% busy, where normal mode saturates the CPU), so adding workers stops helping sooner.
+
+## Hardware optical-flow blur (`--nvof`)
+
+On NVIDIA RTX 20 series and newer, `--nvof` (`blurMode: 'optical-flow'`) synthesizes directional motion blur from **one capture per frame** (plus one look-ahead frame per segment). It uses NVIDIA's Optical Flow Accelerator and a compute shader.
+
+```powershell
+seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10 --nvof --shutter 0.5
+```
+
+- **Works with any page**, including `http(s)://` URLs and `<video>` pages, without multiplying page copies or decoders.
+- **Close to real blur:** about 47 dB PSNR against real 8-subframe blur on `dom-motion`.
+- **Deterministic:** flow resets at segment boundaries, so output is byte-identical across worker counts.
+- **The OFA speed level follows `--preset`:** `fast` uses `NV_OF_PERF_LEVEL_FAST`; `balanced` and `quality` use `MEDIUM`. FAST costs about 0.35 dB and cuts OFA load from about 73% to 55–64%. `SEEK2MP4_NVOF_PERF` overrides it.
+
+Implementation details: [internals](internals.md#optical-flow-blur).
+
+## Audio
+
+`--audio` (or `audio: 'auto'`) copies the AAC track of the page's local `<video>`/`<audio>` MP4 into the output, trimmed to the render duration. `--audio file.m4a` uses an explicit file. ffmpeg is not involved and the audio is not re-encoded.
+
+- The source must be an MP4/M4A/MOV file; its audio track (normally AAC) is copied as is.
+- For other audio (WAV, MP3, mixing several tracks), mux afterwards: `ffmpeg -i video.mp4 -i audio.wav -c:v copy -c:a aac -shortest -movflags +faststart out.mp4`.
+- Live fMP4 output (`--format fmp4`, `-o -`, `renderStream()`) has no audio yet.
+
+## Live streaming
+
+`-o -` (CLI), `renderStream()` and `renderer.renderStream()` stream CMAF fragmented MP4 while rendering:
+- a fragment every `--chunk-frames` frames (default 15);
+- 65–86 ms time to first byte when warm;
+- the same throughput as file output.
+
+Examples: [API](api.md#renderstream-live-fragmented-mp4).
+
+## Warm renderer and daemon
+
+Starting Electron and the GPU engines costs about 0.7 s per cold render. Two ways to pay it once:
+
+- **API:** `createRenderer()` ([API](api.md#createrenderer-many-renders-warm)).
+- **CLI:** `seek2mp4 render ... --daemon` starts a background daemon on first use and reuses it. Manage it with `seek2mp4 daemon start|status|stop`. It exits after an idle timeout (`--idle-ms`).
+
+Both keep RAM and VRAM in use while alive. Output is byte-identical to cold renders.
+
+## Encoders and multiple NVENC engines
+
+- `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync → AMD AMF → `libx264`. Direct NVENC encodes in VRAM and writes the MP4 itself; the others pipe through ffmpeg.
+- GPUs with several NVENC engines (for example 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090) are detected automatically, and the default worker count uses all of them. `SEEK2MP4_NVENC_ENGINES=<n>` overrides the detection.
+- Each worker opens one NVENC session. Consumer GPUs limit concurrent sessions, so if encoding fails to start with many workers or while another app records, lower `--workers`.
+
+## Limitations
+
+- **Windows only**, with a hardware D3D11 GPU. The fast path is verified on NVIDIA. There is no CPU-only fallback.
+- **Electron 45.0.0 only:** the offscreen `sharedTexture` API is experimental and may change.
+- **`100vh` is one pixel too tall** ([pages](pages.md#layout-caveats)).
+- **H.264 only;** no HEVC/AV1 output yet.
