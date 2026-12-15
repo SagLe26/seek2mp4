@@ -77,6 +77,8 @@ export interface DirectChunkRecord {
   segIndex: number;
   chunkIdx: number;
   shmName: string;
+  /** Core v4.2: byte offset of this chunk inside the single per-segment SHM; undefined = legacy per-chunk SHM. */
+  shmOffset?: number;
   mdatBytes: number;
   sps: Buffer;
   pps: Buffer;
@@ -595,6 +597,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             segIndex: num(c.segIndex),
             chunkIdx: num(c.chunkIdx),
             shmName: String(c.shmName || ''),
+            ...(typeof c.shmOffset === 'number' && Number.isFinite(c.shmOffset) && c.shmOffset >= 0 ? { shmOffset: c.shmOffset } : {}),
             mdatBytes: num(c.mdatBytes),
             sps: Buffer.from(String(c.spsBase64 || ''), 'base64'),
             pps: Buffer.from(String(c.ppsBase64 || ''), 'base64'),

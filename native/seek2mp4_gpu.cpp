@@ -918,7 +918,17 @@ struct SharedGpu {
   std::string adapterName;
   LUID adapterLuid = {};
   bool hasAdapterLuid = false;
-  std::mutex nvofMtx;
+  std::mutex nvofMtx; // NVOF lifecycle (create/init/register/unregister/destroy) across engines
+  // Core v4.2: nvOFExecute() runs WITHOUT the process-global nvofMtx (each engine owns its dev/ctx/nvOf;
+  // callers still hold their per-engine devMtx). SEEK2MP4_NVOF_LOCK=1 restores the global lock for A/B.
+  static bool nvofExecNeedsGlobalLock() {
+    static const bool on = []() { char b[8] = {}; DWORD n = GetEnvironmentVariableA("SEEK2MP4_NVOF_LOCK", b, sizeof(b)); return n > 0 && b[0] == '1'; }();
+    return on;
+  }
+  NV_OF_STATUS nvofExecute(NvOFHandle h, const NV_OF_EXECUTE_INPUT_PARAMS* in, NV_OF_EXECUTE_OUTPUT_PARAMS* out) {
+    if (nvofExecNeedsGlobalLock()) { std::lock_guard<std::mutex> oflk(nvofMtx); return nvofFn.nvOFExecute(h, in, out); }
+    return nvofFn.nvOFExecute(h, in, out);
+  }
 
   bool ensureNvencApi() {
     if (nvApiLoaded) return true;
@@ -1183,6 +1193,7 @@ struct ChunkEvent {
   int segIndex = 0;
   int chunkIdx = 0;
   std::string shmName;
+  double shmOffset = -1.0; // >= 0: slice of the single per-segment SHM (Core v4.2); < 0: legacy per-chunk SHM
   size_t mdatBytes = 0;
   std::vector<uint8_t> sps;
   std::vector<uint8_t> pps;
@@ -1199,6 +1210,7 @@ static void chunk_tsfn_call_js(napi_env env, napi_value js_cb, void*, void* data
     set_prop_int(env, obj, "segIndex", ce->segIndex);
     set_prop_int(env, obj, "chunkIdx", ce->chunkIdx);
     set_prop_str(env, obj, "shmName", ce->shmName.c_str());
+    if (ce->shmOffset >= 0.0) set_prop_double(env, obj, "shmOffset", ce->shmOffset);
     set_prop_double(env, obj, "mdatBytes", (double)ce->mdatBytes);
     auto mkB = [&](const void* p, size_t n) {
       napi_value b = nullptr; uint8_t d = 0;
@@ -1344,6 +1356,7 @@ struct Engine {
   int nvChunkFrames = 0;
   int nvChunkSegIndex = 0;
   int nvChunkCounter = 0;
+  size_t nvChunkShmStart = 0; // Core v4.2: start of the pending CMAF chunk inside the per-segment SHM
   std::vector<uint8_t> nvChunkBuf;
   std::vector<uint32_t> nvChunkSizes;
   std::vector<uint32_t> nvChunkSyncs;
@@ -1436,6 +1449,7 @@ struct Engine {
   NvOFHandle nvOf = nullptr;
   ID3D11Texture2D* ofFrameTex[OF_FRAME_RING] = {};
   ID3D11ShaderResourceView* ofFrameSrv[OF_FRAME_RING] = {};
+  ID3D11UnorderedAccessView* ofFrameUav[OF_FRAME_RING] = {}; // Core v4.2: direct <video> composite target (nullptr = fallback)
   NvOFGPUBufferHandle ofFrameBuf[OF_FRAME_RING] = {};
   ID3D11Query* ofSlotDoneQuery[OF_FRAME_RING] = {};
   uint64_t ofSlotFenceVal[OF_FRAME_RING] = {};
@@ -1583,11 +1597,35 @@ struct Engine {
     shmReserveBytes = est; shmCommittedBytes = initCommit; shmWrittenBytes = 0; shmDirectActive = true;
   }
 
+  // Hands the live segment SHM handle to gShmMap (kept alive until JS releaseShm) and stops direct writes.
+  void publishSegmentShm() {
+    if (shmView) { UnmapViewOfFile(shmView); shmView = nullptr; }
+    HANDLE hMap = shmHandle; shmHandle = nullptr;
+    shmReserveBytes = 0; shmCommittedBytes = 0; shmWrittenBytes = 0; shmDirectActive = false;
+    if (!hMap) return;
+    std::lock_guard<std::mutex> slk(gShmMtx);
+    auto it = gShmMap.find(nvShmName);
+    if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
+    else gShmMap.emplace(nvShmName, hMap);
+  }
+
+  // Direct SHM write failed (reserve exhausted / commit failure): fall back to heap buffers.
+  void fallbackFromDirectShm() {
+    if (nvOutMode == 3) {
+      // Earlier CMAF chunks were already announced as slices of this SHM -> keep it alive via gShmMap;
+      // the still-pending chunk moves to nvChunkBuf and the rest of the segment uses per-chunk SHM.
+      nvChunkBuf.assign(shmView + nvChunkShmStart, shmView + shmWrittenBytes);
+      publishSegmentShm();
+      return;
+    }
+    nvMemBuf.assign(shmView, shmView + shmWrittenBytes);
+    abortSegmentShm();
+  }
+
   bool writeDirectShmNal(uint32_t nlen, const uint8_t* payload) {
     size_t need = shmWrittenBytes + 4u + (size_t)nlen;
     if (need > shmReserveBytes) {
-      nvMemBuf.assign(shmView, shmView + shmWrittenBytes);
-      abortSegmentShm();
+      fallbackFromDirectShm();
       return false;
     }
     if (need > shmCommittedBytes) {
@@ -1595,8 +1633,7 @@ struct Engine {
       size_t target = (need + step - 1u) & ~(step - 1u);
       if (target > shmReserveBytes) target = shmReserveBytes;
       if (!VirtualAlloc(shmView + shmCommittedBytes, target - shmCommittedBytes, MEM_COMMIT, PAGE_READWRITE)) {
-        nvMemBuf.assign(shmView, shmView + shmWrittenBytes);
-        abortSegmentShm();
+        fallbackFromDirectShm();
         return false;
       }
       shmCommittedBytes = target;
@@ -1837,27 +1874,37 @@ struct Engine {
       PropVariantClear(&pv);
       if (FAILED(hr)) return false;
     }
+    // Core v4.2: after a keyframe rewind MF decodes every intermediate GOP frame up to `target`, but only
+    // the LAST sample with pts <= target + tol is ever composited -> defer the NV12 VRAM copy to that one.
+    IMFSample* pendingUpload = nullptr;
+    auto dropPending = [&]() { if (pendingUpload) { pendingUpload->Release(); pendingUpload = nullptr; } };
+    auto commitPending = [&]() -> bool {
+      if (!pendingUpload) return true;
+      const bool ok = uploadMfSampleToVidTex(pendingUpload);
+      dropPending();
+      return ok;
+    };
     while (true) {
       if (vidHasNext && vidNextSample) {
         if (vidNextPts <= target + tol || !vidHasCur) {
-          if (!uploadMfSampleToVidTex(vidNextSample)) { vidNextSample->Release(); vidNextSample = nullptr; vidHasNext = false; return false; }
+          dropPending();
+          pendingUpload = vidNextSample; vidNextSample = nullptr; vidHasNext = false;
           vidCurPts = vidNextPts; vidHasCur = true;
-          vidNextSample->Release(); vidNextSample = nullptr; vidHasNext = false;
           continue;
         }
-        return true;
+        return commitPending();
       }
-      if (vidEof) return vidHasCur;
+      if (vidEof) return commitPending() && vidHasCur;
       IMFSample* samp = nullptr; int64_t pts = -1; bool eof = false;
-      if (!readNextMfSample(&samp, pts, eof)) return false;
-      if (eof) { vidEof = true; return vidHasCur; }
+      if (!readNextMfSample(&samp, pts, eof)) { dropPending(); return false; }
+      if (eof) { vidEof = true; return commitPending() && vidHasCur; }
       if (!vidHasCur || pts <= target + tol) {
-        if (!uploadMfSampleToVidTex(samp)) { samp->Release(); return false; }
+        dropPending();
+        pendingUpload = samp;
         vidCurPts = pts; vidHasCur = true;
-        samp->Release();
       } else {
         vidNextSample = samp; vidNextPts = pts; vidHasNext = true;
-        return true;
+        return commitPending();
       }
     }
   }
@@ -1924,7 +1971,8 @@ struct Engine {
     if (FAILED(dev->CreateShaderResourceView(vidTex, &sd, &vidSrvUV))) { errOut = "vidSrvUV failed"; closeNativeVideo(); return false; }
     D3D11_BUFFER_DESC cbd = {}; cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; cbd.ByteWidth = sizeof(VideoCompParams);
     if (FAILED(dev->CreateBuffer(&cbd, nullptr, &cbVideoComp))) { errOut = "cbVideoComp failed"; closeNativeVideo(); return false; }
-    if (nvofActive || sub > 1) {
+    const bool nvofDirectComp = nvofActive && cells == 1 && ofFrameUav[0] != nullptr;
+    if ((nvofActive && !nvofDirectComp) || sub > 1) {
       D3D11_TEXTURE2D_DESC cd = {}; cd.Width = (UINT)W; cd.Height = (UINT)H; cd.MipLevels = 1; cd.ArraySize = 1;
       cd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; cd.SampleDesc.Count = 1; cd.Usage = D3D11_USAGE_DEFAULT; cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
       if (FAILED(dev->CreateTexture2D(&cd, nullptr, &vidCompTex)) ||
@@ -1957,6 +2005,24 @@ struct Engine {
     std::deque<PendingNvenc> inFlight;
     auto flushCmafChunk = [&]() {
       if (nvOutMode != 3 || nvChunkSizes.empty() || !chunkTsfn || !p_call_tsfn) return;
+      if (shmDirectActive) {
+        // Core v4.2: NALs already live in the per-segment SHM -> announce the [start, written) slice only.
+        ChunkEvent* ce = new ChunkEvent();
+        ce->segGen = segGen.load(std::memory_order_acquire);
+        ce->segIndex = nvChunkSegIndex;
+        ce->chunkIdx = nvChunkCounter;
+        ce->shmName = nvShmName;
+        ce->shmOffset = (double)nvChunkShmStart;
+        ce->mdatBytes = shmWrittenBytes - nvChunkShmStart;
+        if (nvChunkCounter == 0) { ce->sps = nvSps; ce->pps = nvPps; }
+        ce->sampleSizes = std::move(nvChunkSizes);
+        ce->syncSamples = std::move(nvChunkSyncs);
+        nvChunkSizes.clear(); nvChunkSyncs.clear();
+        nvChunkShmStart = shmWrittenBytes;
+        nvChunkCounter++;
+        if (p_call_tsfn(chunkTsfn, ce, napi_tsfn_nonblocking) != 0) delete ce;
+        return;
+      }
       const size_t sz = nvChunkBuf.size();
       const uint64_t mapSz = sz > 0 ? (uint64_t)sz : 16ull;
       std::string cname = nvShmName + "-c" + std::to_string(nvChunkCounter);
@@ -2000,12 +2066,19 @@ struct Engine {
     };
 
     auto appendAvcc = [&](const uint8_t* ptr, size_t len) -> size_t {
+      // Core v4.2: CRT memchr (SSE2/AVX2) skips straight to candidate 0x00 bytes; same candidate set
+      // [pos, len - 2) and same match rule as the former byte loop -> identical NAL split positions.
       auto findSC = [&](size_t pos, size_t& scLen) -> size_t {
-        for (size_t i = pos; i + 2 < len; i++) {
-          if (ptr[i] == 0 && ptr[i + 1] == 0) {
+        size_t i = pos;
+        while (i + 2 < len) {
+          const void* z = memchr(ptr + i, 0, len - 2 - i);
+          if (!z) break;
+          i = (size_t)((const uint8_t*)z - ptr);
+          if (ptr[i + 1] == 0) {
             if (ptr[i + 2] == 1) { scLen = 3; return i; }
             if (i + 3 < len && ptr[i + 2] == 0 && ptr[i + 3] == 1) { scLen = 4; return i; }
           }
+          i++;
         }
         scLen = 0;
         return len;
@@ -2031,7 +2104,7 @@ struct Engine {
             // Skip AUD in MP4 AVCC
           } else {
             if (nt == 5) isIdr = true;
-            if (nvOutMode == 2 && shmDirectActive && writeDirectShmNal((uint32_t)nlen, ptr + nalStart)) {
+            if ((nvOutMode == 2 || nvOutMode == 3) && shmDirectActive && writeDirectShmNal((uint32_t)nlen, ptr + nalStart)) {
               sampleBytes += (uint32_t)(4 + nlen);
             } else {
               size_t oldSz = dstVec.size();
@@ -2404,7 +2477,7 @@ struct Engine {
       }
       if (nvOf) { gGpu.nvofFn.nvOFDestroy(nvOf); nvOf = nullptr; }
     }
-    for (int i = 0; i < OF_FRAME_RING; i++) { rel(ofFrameSrv[i]); rel(ofFrameTex[i]); rel(ofSlotDoneQuery[i]); ofSlotBusy[i] = false; }
+    for (int i = 0; i < OF_FRAME_RING; i++) { rel(ofFrameUav[i]); rel(ofFrameSrv[i]); rel(ofFrameTex[i]); rel(ofSlotDoneQuery[i]); ofSlotBusy[i] = false; }
     for (int i = 0; i < 2; i++) { rel(ofFlowSrv[i]); rel(ofFlowTex[i]); rel(ofFlowSyncStg[i]); }
     rel(ofCleanFlowUav); rel(ofCleanFlowSrv); rel(ofCleanFlowTex);
     rel(ofDilateTempUav); rel(ofDilateTempSrv); rel(ofDilateTempTex);
@@ -2453,16 +2526,41 @@ struct Engine {
     }
     ofFrameRingCount = (cells > 1) ? std::min(OF_FRAME_RING, cells + 2) : 4;
     D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
-    for (int i = 0; i < ofFrameRingCount; i++) {
-      if (FAILED(dev->CreateTexture2D(&fd, pInitZero, &ofFrameTex[i])) ||
-          FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
-          FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i])) ||
-          ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
-        errOut = "NVOF input texture registration failed"; destroyNvof(); return false;
+    // Core v4.2: single-cell rings also get a UAV so the <video> composite CS can write straight into the NVOF
+    // input slot (no 8.3 MB vidCompTex -> ofFrameTex copy). If the driver refuses to create/register a UAV-capable
+    // texture, the ring is rebuilt without UAV and the vidCompTex path is kept. SEEK2MP4_NVOF_DIRECT_COMP=0 disables.
+    auto releaseFrameRing = [&]() {
+      for (int i = 0; i < OF_FRAME_RING; i++) {
+        if (ofFrameBuf[i]) { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFrameBuf[i]); ofFrameBuf[i] = nullptr; }
+        if (ofFrameUav[i]) { ofFrameUav[i]->Release(); ofFrameUav[i] = nullptr; }
+        if (ofFrameSrv[i]) { ofFrameSrv[i]->Release(); ofFrameSrv[i] = nullptr; }
+        if (ofFrameTex[i]) { ofFrameTex[i]->Release(); ofFrameTex[i] = nullptr; }
       }
-      ofSlotBusy[i] = false;
-      ofSlotFenceVal[i] = 0;
+    };
+    auto buildFrameRing = [&](bool withUav) -> bool {
+      D3D11_TEXTURE2D_DESC d = fd;
+      if (withUav) d.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+      for (int i = 0; i < ofFrameRingCount; i++) {
+        if (FAILED(dev->CreateTexture2D(&d, pInitZero, &ofFrameTex[i])) ||
+            FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
+            (withUav && FAILED(dev->CreateUnorderedAccessView(ofFrameTex[i], nullptr, &ofFrameUav[i]))) ||
+            (!ofSlotDoneQuery[i] && FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i]))) ||
+            ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
+          return false;
+        }
+        ofSlotBusy[i] = false;
+        ofSlotFenceVal[i] = 0;
+      }
+      return true;
+    };
+    bool wantUav = (cells == 1);
+    if (wantUav) {
+      char dcEnv[8] = {}; DWORD dcN = GetEnvironmentVariableA("SEEK2MP4_NVOF_DIRECT_COMP", dcEnv, sizeof(dcEnv));
+      if (dcN > 0 && dcEnv[0] == '0') wantUav = false;
     }
+    bool ringOk = buildFrameRing(wantUav);
+    if (!ringOk && wantUav) { releaseFrameRing(); ringOk = buildFrameRing(false); }
+    if (!ringOk) { errOut = "NVOF input texture registration failed"; destroyNvof(); return false; }
     D3D11_TEXTURE2D_DESC rfd = {};
     rfd.Width = (UINT)flowW; rfd.Height = (UINT)flowH; rfd.MipLevels = 1; rfd.ArraySize = 1;
     rfd.Format = DXGI_FORMAT_R16G16_SINT; rfd.SampleDesc.Count = 1;
@@ -2609,7 +2707,7 @@ struct Engine {
     NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
     exOut.outputBuffer = ofFlowBuf[flowIdx];
     NV_OF_STATUS ofSt;
-    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofFn.nvOFExecute(nvOf, &exIn, &exOut); }
+    { std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofExecute(nvOf, &exIn, &exOut); }
     if (ofSt != NV_OF_SUCCESS) {
       char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
       if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
@@ -2647,23 +2745,27 @@ struct Engine {
     if (nvofActive) {
       if (!isBgra) { errOut = "NVOF requires BGRA8 shared texture"; return false; }
       ID3D11Texture2D* ofSrcTex = srcTex;
-      if (useVidComp && vidCompTex && vidCompUav && csCompositeVideoBgra) {
+      auto compositeVideoInto = [&](ID3D11UnorderedAccessView* outUav) -> bool {
         ID3D11ShaderResourceView* domSrv = nullptr;
         D3D11_SHADER_RESOURCE_VIEW_DESC dsd = {}; dsd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; dsd.Texture2D.MipLevels = 1;
-        if (SUCCEEDED(dev->CreateShaderResourceView(srcTex, &dsd, &domSrv)) && domSrv) {
-          ID3D11ShaderResourceView* srvs[3] = { domSrv, vidSrvY, vidSrvUV };
-          ctx->CSSetShader(csCompositeVideoBgra, nullptr, 0);
-          ctx->CSSetConstantBuffers(0, 1, &cbVideoComp);
-          ctx->CSSetSamplers(0, 1, &linSamp);
-          ctx->CSSetShaderResources(0, 3, srvs);
-          ctx->CSSetUnorderedAccessViews(0, 1, &vidCompUav, nullptr);
-          ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
-          ctx->CSSetShaderResources(0, 3, nullSrvs);
-          ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-          ctx->CSSetSamplers(0, 1, &nullSamp);
-          domSrv->Release();
-          ofSrcTex = vidCompTex;
-        }
+        if (FAILED(dev->CreateShaderResourceView(srcTex, &dsd, &domSrv)) || !domSrv) return false;
+        ID3D11ShaderResourceView* srvs[3] = { domSrv, vidSrvY, vidSrvUV };
+        ctx->CSSetShader(csCompositeVideoBgra, nullptr, 0);
+        ctx->CSSetConstantBuffers(0, 1, &cbVideoComp);
+        ctx->CSSetSamplers(0, 1, &linSamp);
+        ctx->CSSetShaderResources(0, 3, srvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, &outUav, nullptr);
+        ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
+        ctx->CSSetShaderResources(0, 3, nullSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+        ctx->CSSetSamplers(0, 1, &nullSamp);
+        domSrv->Release();
+        return true;
+      };
+      // Core v4.2: single-cell <video> + NVOF composites DOM + NVDEC straight into the NVOF ring slot (see initNvof).
+      const bool directVidComp = useVidComp && cells == 1 && csCompositeVideoBgra && ofFrameUav[0] != nullptr;
+      if (useVidComp && !directVidComp && vidCompTex && vidCompUav && csCompositeVideoBgra) {
+        if (compositeVideoInto(vidCompUav)) ofSrcTex = vidCompTex;
       }
       const int maxNeed = (nvofHasPrev ? 0 : 1) + std::max(0, totalFrames - framesEncoded);
       const int kCount = std::min(cells, maxNeed);
@@ -2692,6 +2794,7 @@ struct Engine {
       }
       if (waitBusyFv > 0) { ctx->Flush(); waitFenceZeroSpin(ofFence, ofFenceEvent, waitBusyFv); }
       for (int k = 0; k < kCount; k++) {
+        if (k == 0 && directVidComp && ofFrameUav[cellSlots[0]] && compositeVideoInto(ofFrameUav[cellSlots[0]])) continue;
         UINT ox = (UINT)((k % cols) * W), oy = (UINT)((k / cols) * (H + 1));
         D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)W, oy + (UINT)H, 1 };
         ctx->CopySubresourceRegion(ofFrameTex[cellSlots[k]], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
@@ -3580,7 +3683,13 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
       e->nvChunkSegIndex = (int)segIndexArg;
       e->nvChunkCounter = 0;
       e->nvChunkBuf.clear(); e->nvChunkSizes.clear(); e->nvChunkSyncs.clear();
-      e->nvChunkBuf.reserve((size_t)e->nvChunkFrames * 32768u);
+      e->nvChunkShmStart = 0;
+      // Core v4.2: one SEC_RESERVE SHM per segment; chunks are announced as (offset, bytes) slices instead of
+      // one CreateFileMappingW + memcpy per chunk. SEEK2MP4_CMAF_SEGMENT_SHM=0 restores per-chunk SHM.
+      char csEnv[8] = {}; DWORD csN = GetEnvironmentVariableA("SEEK2MP4_CMAF_SEGMENT_SHM", csEnv, sizeof(csEnv));
+      if (!(csN > 0 && csEnv[0] == '0')) e->openSegmentShm(directTarget, frames);
+      else e->abortSegmentShm();
+      if (!e->shmDirectActive) e->nvChunkBuf.reserve((size_t)e->nvChunkFrames * 32768u);
     } else if (h264Path.empty()) {
       e->nvInMemory = true;
       e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
@@ -3786,7 +3895,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
       NV_OF_EXECUTE_INPUT_PARAMS exIn = {}; exIn.inputFrame = e->ofFrameBuf[prevSlot]; exIn.referenceFrame = e->ofFrameBuf[curSlot]; exIn.disableTemporalHints = 1;
       NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf[0];
-      NV_OF_STATUS ofSt; { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); ofSt = gGpu.nvofFn.nvOFExecute(e->nvOf, &exIn, &exOut); }
+      NV_OF_STATUS ofSt; { std::lock_guard<std::mutex> dlk(e->devMtx); ofSt = gGpu.nvofExecute(e->nvOf, &exIn, &exOut); }
       if (ofSt != NV_OF_SUCCESS) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "nvOFExecute failed"); return res; }
       e->syncNvofFlowOutput(0);
       ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv[0] };
@@ -3920,15 +4029,12 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
     return b;
   };
 
-  if (ok && e->nvOutMode == 2 && !e->nvShmName.empty()) {
+  if (ok && e->nvOutMode == 3 && !e->nvShmName.empty() && e->shmDirectActive && e->shmHandle) {
+    // Core v4.2: keep the single segment SHM alive until the host emitter has read its last chunk slice.
+    e->publishSegmentShm();
+  } else if (ok && e->nvOutMode == 2 && !e->nvShmName.empty()) {
     if (e->shmDirectActive && e->shmHandle) {
-      if (e->shmView) { UnmapViewOfFile(e->shmView); e->shmView = nullptr; }
-      HANDLE hMap = e->shmHandle; e->shmHandle = nullptr;
-      e->shmReserveBytes = 0; e->shmCommittedBytes = 0; e->shmWrittenBytes = 0; e->shmDirectActive = false;
-      std::lock_guard<std::mutex> slk(gShmMtx);
-      auto it = gShmMap.find(e->nvShmName);
-      if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
-      else gShmMap.emplace(e->nvShmName, hMap);
+      e->publishSegmentShm();
     } else {
       e->abortSegmentShm();
       const size_t sz = e->nvMemBuf.size();
@@ -4172,21 +4278,29 @@ static napi_value js_appendFilesToFile(napi_env env, napi_callback_info info) {
   napi_value out; p_create_double(env, (double)totalWritten, &out); return out;
 }
 
+// readShmBuffer(shmName, bytes, offset = 0): copies [offset, offset + bytes) out of a named SHM. The view base is
+// aligned down to dwAllocationGranularity (64 KB) as MapViewOfFile requires (Core v4.2 CMAF segment slices).
 static napi_value js_readShmBuffer(napi_env env, napi_callback_info info) {
-  size_t argc = 2; napi_value args[2];
+  size_t argc = 3; napi_value args[3];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 2 || !p_create_buffer_copy) { p_throw_error(env, nullptr, "readShmBuffer requires (shmName, bytes)"); return nullptr; }
+  if (argc < 2 || !p_create_buffer_copy) { p_throw_error(env, nullptr, "readShmBuffer requires (shmName, bytes[, offset])"); return nullptr; }
   std::string shmName = get_utf8_arg(env, args[0]);
   double bytesD = 0.0; p_get_value_double(env, args[1], &bytesD);
+  double offD = 0.0;
+  if (argc >= 3 && p_get_value_double(env, args[2], &offD) != 0) offD = 0.0; // undefined / non-number -> 0
   size_t sz = (size_t)std::max(0.0, bytesD);
+  const uint64_t off = (uint64_t)std::max(0.0, offD);
   napi_value buf = nullptr; uint8_t dummy = 0;
   if (sz == 0) { p_create_buffer_copy(env, 0, &dummy, nullptr, &buf); return buf; }
+  static const uint64_t gran = []() { SYSTEM_INFO si; GetSystemInfo(&si); return (uint64_t)(si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536u); }();
+  const uint64_t base = off - (off % gran);
+  const size_t delta = (size_t)(off - base);
   std::wstring wShm = utf8_to_wide(shmName);
   HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, wShm.c_str());
   if (!hMap) { p_throw_error(env, nullptr, ("readShmBuffer: OpenFileMappingW failed: " + shmName).c_str()); return nullptr; }
-  const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sz);
+  const uint8_t* view = (const uint8_t*)MapViewOfFile(hMap, FILE_MAP_READ, (DWORD)(base >> 32), (DWORD)(base & 0xFFFFFFFFull), delta + sz);
   if (!view) { CloseHandle(hMap); p_throw_error(env, nullptr, "readShmBuffer: MapViewOfFile failed"); return nullptr; }
-  p_create_buffer_copy(env, sz, view, nullptr, &buf);
+  p_create_buffer_copy(env, sz, view + delta, nullptr, &buf);
   UnmapViewOfFile(view);
   CloseHandle(hMap);
   return buf;

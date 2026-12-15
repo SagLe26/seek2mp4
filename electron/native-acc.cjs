@@ -191,6 +191,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
         segIndex: ce.segIndex,
         chunkIdx: ce.chunkIdx,
         shmName: String(ce.shmName || ''),
+        ...(typeof ce.shmOffset === 'number' && ce.shmOffset >= 0 ? { shmOffset: ce.shmOffset } : {}),
         mdatBytes: Number(ce.mdatBytes) || 0,
         spsBase64: ce.sps ? ce.sps.toString('base64') : '',
         ppsBase64: ce.pps ? ce.pps.toString('base64') : '',

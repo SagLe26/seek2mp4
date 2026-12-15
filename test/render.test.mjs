@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { createRenderer, getDaemonStatus, getGpuCapabilities, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
@@ -52,6 +53,50 @@ function sampleCenterRgb(buf, frameIdx, width, height) {
   const cy = height >> 1;
   const off = frameIdx * frameSize + (cy * width + cx) * 3;
   return [buf[off], buf[off + 1], buf[off + 2]];
+}
+
+// Frame-by-frame alignment of the motion-reel <video> box vs the source reel.mp4 (160x90 gray crops):
+// every output frame i must best-match source frame i (no duplicated / skipped / shifted video frames).
+function assertReelVideoAlignment(outMp4, frames) {
+  const reelSrcMp4 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'reel.mp4');
+  const rw = 160, rh = 90, fsz = rw * rh;
+  const decodeCrop = (file, cropVf) => execFileSync(ffmpegBin, [
+    '-hide_banner', '-loglevel', 'error', '-i', file,
+    '-vf', `${cropVf},scale=${rw}:${rh},format=gray`,
+    '-frames:v', String(frames), '-f', 'rawvideo', 'pipe:1'
+  ], { maxBuffer: 64 * 1024 * 1024 });
+
+  // Inner video region (inset 16px from the 1200x675 <video> box at x=352, y=100 on 1920x1080)
+  const srcBuf = decodeCrop(reelSrcMp4, 'crop=1868:1028:26:26');
+  const outBuf = decodeCrop(outMp4, 'crop=1168:644:368:116');
+  assert.equal(srcBuf.length, frames * fsz);
+  assert.equal(outBuf.length, frames * fsz);
+
+  const frameMad = (a, ia, b, ib) => {
+    let sum = 0;
+    const oa = ia * fsz, ob = ib * fsz;
+    for (let p = 0; p < fsz; p++) sum += Math.abs(a[oa + p] - b[ob + p]);
+    return sum / fsz;
+  };
+
+  let totalMad = 0, maxMad = 0, realShifts = 0;
+  for (let i = 0; i < frames; i++) {
+    const exact = frameMad(outBuf, i, srcBuf, i);
+    totalMad += exact;
+    if (exact > maxMad) maxMad = exact;
+    let best = exact, bestIdx = i;
+    const lo = Math.max(0, i - 4), hi = Math.min(frames - 1, i + 4);
+    for (let j = lo; j <= hi; j++) {
+      if (j === i) continue;
+      const m = frameMad(outBuf, i, srcBuf, j);
+      if (m < best) { best = m; bestIdx = j; }
+    }
+    if (bestIdx !== i && (exact - best) > 1.5) realShifts++;
+  }
+  const avgMad = totalMad / frames;
+  assert.equal(realShifts, 0, `expected 0 shifted/duplicated/skipped video frames across ${frames} frames, got ${realShifts}`);
+  assert.ok(avgMad < 3.0, `expected avg video luma MAD < 3.0, got ${avgMad.toFixed(3)}`);
+  assert.ok(maxMad < 5.0, `expected max video luma MAD < 5.0, got ${maxMad.toFixed(3)}`);
 }
 
 before(() => {
@@ -735,6 +780,98 @@ describe('seek2mp4 render integration', () => {
     fs.writeFileSync(outStdoutFmp4, stdoutBuf);
     assert.equal(sha256File(outStdoutFmp4), sha256File(outFmp4), 'CLI -o - stdout fMP4 must match renderStream() byte-for-byte');
   });
+
+  it('streams CMAF chunks as offset slices of one per-segment SHM (chunkFrames 8 and 15) byte-identically, releasing every segment SHM after done', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
+    }
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const RW = 960, RH = 540;
+    // ~15-25 KB per 540p frame -> 8-frame chunks land at SHM offsets well past 64 KB and not granularity-aligned,
+    // exercising readShmBuffer(name, bytes, offset) view alignment to dwAllocationGranularity.
+    const base = { entry: reelHtml, width: RW, height: RH, fps: 60, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc', preset: 'fast' };
+    const outClassic = path.join(tmpDir, 'cmaf-slice-classic.mp4');
+    await render({ ...base, output: outClassic });
+    const dClassic = decodeRgbFrames(outClassic, RW, RH);
+    assert.equal(dClassic.count, 120);
+
+    const collect = async (opts) => {
+      const parts = [];
+      const { stream, done } = renderStream({ ...base, ...opts });
+      stream.on('data', (c) => parts.push(c));
+      const endP = new Promise((res, rej) => { stream.once('end', res); stream.once('error', rej); });
+      const [res] = await Promise.all([done, endP]);
+      assert.equal(res.muxer, 'fmp4-stream');
+      return Buffer.concat(parts);
+    };
+    const mdatSizes = (buf) => {
+      const out = [];
+      for (let o = 0; o + 8 <= buf.length;) {
+        let sz = buf.readUInt32BE(o);
+        const ty = buf.subarray(o + 4, o + 8).toString('ascii');
+        if (sz === 1) sz = Number(buf.readBigUInt64BE(o + 8));
+        if (ty === 'mdat') out.push(sz - 8);
+        o += sz;
+      }
+      return out;
+    };
+
+    let slice8 = null;
+    for (const cf of [8, 15]) {
+      const buf = await collect({ chunkFrames: cf });
+      const perSeg = Math.ceil(60 / cf);
+      const mdats = mdatSizes(buf);
+      assert.equal(mdats.length, 2 * perSeg, `chunkFrames=${cf}: expected ${2 * perSeg} media fragments`);
+      // Offset of the last chunk inside segment 0's SHM must be past the first 64 KB allocation granule and unaligned.
+      const lastOff = mdats.slice(0, perSeg - 1).reduce((a, b) => a + b, 0);
+      assert.ok(lastOff > 65536 && lastOff % 65536 !== 0, `chunkFrames=${cf}: last chunk SHM offset ${lastOff} must be > 64 KB and unaligned`);
+      const f = path.join(tmpDir, `cmaf-slice-cf${cf}.fmp4`);
+      fs.writeFileSync(f, buf);
+      const d = decodeRgbFrames(f, RW, RH);
+      assert.equal(d.count, 120);
+      assert.ok(d.buf.equals(dClassic.buf), `chunkFrames=${cf}: fMP4 decoded pixels must match classic MP4 bit-for-bit`);
+      if (cf === 8) slice8 = buf;
+    }
+
+    // Legacy one-SHM-per-chunk path (SEEK2MP4_CMAF_SEGMENT_SHM=0, inherited by freshly spawned workers) must be byte-identical.
+    process.env.SEEK2MP4_CMAF_SEGMENT_SHM = '0';
+    let legacy8;
+    try { legacy8 = await collect({ chunkFrames: 8 }); } finally { delete process.env.SEEK2MP4_CMAF_SEGMENT_SHM; }
+    assert.ok(legacy8.equals(slice8), 'segment-SHM slices must produce the same fMP4 bytes as per-chunk SHM');
+
+    // Warm renderer: the per-segment SHM must exist while streaming (proves the slice path is live) and be released after done.
+    const addon = createRequire(import.meta.url)(path.join(repoRoot, 'native', 'seek2mp4_gpu.node'));
+    const shmExists = (name) => { try { addon.readShmBuffer(name, 1); return true; } catch { return false; } };
+    const renderer = await createRenderer({ entry: reelHtml, width: RW, height: RH, fps: 60, workers: 2, encoder: 'nvenc', preset: 'fast' });
+    const origRandomBytes = crypto.randomBytes;
+    const tag = Buffer.alloc(6, 0x5a);
+    const prefix = `Local\\seek2mp4-shm-${process.pid}-${tag.toString('hex')}`;
+    try {
+      // Pin the 6-byte jobTag so the SHM names (Local\seek2mp4-shm-<pid>-<jobTag>-s<seg>) are predictable.
+      crypto.randomBytes = function (n, ...rest) { return n === 6 && rest.length === 0 ? Buffer.from(tag) : origRandomBytes.call(this, n, ...rest); };
+      let liveSeen = false;
+      const wParts = [];
+      const ws = renderer.renderStream({ duration: 2, segmentSeconds: 1, chunkFrames: 8 });
+      ws.stream.on('data', (c) => { if (!liveSeen) liveSeen = shmExists(`${prefix}-s0`) || shmExists(`${prefix}-s1`); wParts.push(c); });
+      const wEnd = new Promise((res, rej) => { ws.stream.once('end', res); ws.stream.once('error', rej); });
+      await Promise.all([ws.done, wEnd]);
+      crypto.randomBytes = origRandomBytes;
+      assert.ok(liveSeen, 'per-segment SHM must be live (named <prefix>-s<seg>) while its chunks stream');
+      assert.ok(Buffer.concat(wParts).equals(slice8), 'warm renderStream() must match cold renderStream() byte-for-byte');
+      let leaked = [`${prefix}-s0`, `${prefix}-s1`];
+      for (let i = 0; i < 60 && leaked.length > 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        leaked = leaked.filter(shmExists);
+      }
+      assert.deepEqual(leaked, [], 'segment SHM handles must be released after done');
+    } finally {
+      crypto.randomBytes = origRandomBytes;
+      await renderer.close();
+    }
+  });
   it('renders via the auto-idle persistent CLI daemon with byte-identical output vs cold render', async () => {
     const prevDaemonFile = process.env.SEEK2MP4_DAEMON_FILE;
     process.env.SEEK2MP4_DAEMON_FILE = path.join(tmpDir, 'test-daemon.json');
@@ -828,9 +965,7 @@ window.seek(0);
       t.skip('Direct NVENC unavailable on this machine');
       return;
     }
-    const reelDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel');
-    const reelHtml = path.join(reelDir, 'index.html');
-    const reelSrcMp4 = path.join(reelDir, 'reel.mp4');
+    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'index.html');
     const outMp4 = path.join(tmpDir, 'reel-frame-accuracy.mp4');
 
     // Render 4 s @ 60 fps = 240 frames across 2 segments on 2 workers (crosses segment boundary at frame 120)
@@ -840,46 +975,32 @@ window.seek(0);
       workers: 2, encoder: 'nvenc', preset: 'fast'
     });
     assert.equal(res.frames, 240);
+    assertReelVideoAlignment(outMp4, 240);
+  });
 
-    // Decode inner video region (inset 16px from 1200x675 <video> box at x=352, y=100) to 160x90 gray for exact frame matching
-    const frames = 240;
-    const rw = 160, rh = 90, fsz = rw * rh;
-    const decodeCrop = (file, cropVf) => execFileSync(ffmpegBin, [
-      '-hide_banner', '-loglevel', 'error', '-i', file,
-      '-vf', `${cropVf},scale=${rw}:${rh},format=gray`,
-      '-frames:v', String(frames), '-f', 'rawvideo', 'pipe:1'
-    ], { maxBuffer: 32 * 1024 * 1024 });
-
-    const srcBuf = decodeCrop(reelSrcMp4, 'crop=1868:1028:26:26');
-    const outBuf = decodeCrop(outMp4, 'crop=1168:644:368:116');
-    assert.equal(srcBuf.length, frames * fsz);
-    assert.equal(outBuf.length, frames * fsz);
-
-    const frameMad = (a, ia, b, ib) => {
-      let sum = 0;
-      const oa = ia * fsz, ob = ib * fsz;
-      for (let p = 0; p < fsz; p++) sum += Math.abs(a[oa + p] - b[ob + p]);
-      return sum / fsz;
-    };
-
-    let totalMad = 0, maxMad = 0, realShifts = 0;
-    for (let i = 0; i < frames; i++) {
-      const exact = frameMad(outBuf, i, srcBuf, i);
-      totalMad += exact;
-      if (exact > maxMad) maxMad = exact;
-      let best = exact, bestIdx = i;
-      const lo = Math.max(0, i - 4), hi = Math.min(frames - 1, i + 4);
-      for (let j = lo; j <= hi; j++) {
-        if (j === i) continue;
-        const m = frameMad(outBuf, i, srcBuf, j);
-        if (m < best) { best = m; bestIdx = j; }
-      }
-      if (bestIdx !== i && (exact - best) > 1.5) realShifts++;
+  it('skips NV12 uploads of keyframe-rewind GOP frames yet stays frame-accurate and byte-identical when segments start mid-GOP', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('Direct NVENC unavailable on this machine');
+      return;
     }
-    const avgMad = totalMad / frames;
-    assert.equal(realShifts, 0, `expected 0 shifted/duplicated/skipped video frames across 240 frames, got ${realShifts}`);
-    assert.ok(avgMad < 3.0, `expected avg video luma MAD < 3.0, got ${avgMad.toFixed(3)}`);
-    assert.ok(maxMad < 5.0, `expected max video luma MAD < 5.0, got ${maxMad.toFixed(3)}`);
+    const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'motion-reel', 'index.html');
+    // reel.mp4 keyframes: 0, 2.1, 3.0, 3.5, 4.0, 4.95 s. With 1.5 s segments on 3 workers, segment 1 starts cold at
+    // 1.5 s (rewinds to the 0 s IDR -> 89 decoded-but-never-composited frames) and segment 3 at 4.5 s rewinds to the
+    // 4.0 s IDR when picked up by the segment-0 worker; workers=1 walks the video continuously with no rewind.
+    const base = {
+      entry: reelHtml, width: 1920, height: 1080, fps: 60, duration: 6, segmentSeconds: 1.5,
+      encoder: 'nvenc', preset: 'fast'
+    };
+    const out1 = path.join(tmpDir, 'reel-midgop-w1.mp4');
+    const out3 = path.join(tmpDir, 'reel-midgop-w3.mp4');
+    const r1 = await render({ ...base, output: out1, workers: 1 });
+    const r3 = await render({ ...base, output: out3, workers: 3 });
+    assert.equal(r1.frames, 360);
+    assert.equal(r3.frames, 360);
+    assert.equal(r3.segments, 4);
+    assert.equal(sha256File(out1), sha256File(out3), 'mid-GOP segment starts (workers=3) must be byte-identical to a continuous workers=1 render');
+    assertReelVideoAlignment(out3, 360);
   });
 
   it('maps preset "fast" to NV_OF_PERF_LEVEL_FAST deterministically while SEEK2MP4_NVOF_PERF still overrides it', async (t) => {

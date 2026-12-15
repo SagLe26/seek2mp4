@@ -512,7 +512,7 @@ async function concatSegments(
 interface NativeDirectAddon {
   appendShmToFile(filePath: string, offset: number, entries: Array<{ name: string; bytes: number }>): number;
   appendFilesToFile(dstPath: string, offset: number, srcPaths: string[]): number;
-  readShmBuffer(shmName: string, bytes: number): Buffer;
+  readShmBuffer(shmName: string, bytes: number, offset?: number): Buffer;
 }
 
 function getNativeDirectAddon(): NativeDirectAddon | null {
@@ -613,6 +613,12 @@ function createFmp4LiveEmitter(params: {
   const pendingSegs = new Map<number, DirectSegmentRecord>();
   const pendingChunks = new Map<string, DirectChunkRecord>();
   const segChunkCounts = new Map<number, number>();
+  // Core v4.2: segments whose chunks are slices of one shared SHM; released once after their last chunk.
+  const segSharedShm = new Map<number, string>();
+  const finishSeg = (segIndex: number) => {
+    const name = segSharedShm.get(segIndex);
+    if (name) { segSharedShm.delete(segIndex); params.releaseShm([name]); }
+  };
   let nextSeg = 0, nextChunk = 0, seqNum = 1, emittedInit = false, dts = 0n, totalBytes = 0, muxMs = 0, firstByteAt = 0;
   const emitParts = (parts: Buffer[]) => {
     if (!firstByteAt) firstByteAt = performance.now();
@@ -620,10 +626,11 @@ function createFmp4LiveEmitter(params: {
     if (params.onParts) params.onParts(parts);
     else if (params.onChunk) params.onChunk(parts.length === 1 ? parts[0] : Buffer.concat(parts));
   };
-  const emitFragment = (sps: Buffer, pps: Buffer, shmName: string | undefined, mdatBytes: number, sampleSizes: Uint32Array, syncSamples: Uint32Array) => {
+  const emitFragment = (sps: Buffer, pps: Buffer, shmName: string | undefined, mdatBytes: number, sampleSizes: Uint32Array, syncSamples: Uint32Array, shmOffset?: number) => {
     const t0 = performance.now();
-    const mdat = shmName ? addon.readShmBuffer(shmName, mdatBytes) : Buffer.alloc(0);
-    if (shmName) params.releaseShm([shmName]);
+    const shared = typeof shmOffset === 'number';
+    const mdat = shmName ? addon.readShmBuffer(shmName, mdatBytes, shared ? shmOffset : 0) : Buffer.alloc(0);
+    if (shmName && !shared) params.releaseShm([shmName]);
     if (!emittedInit) {
       const initBuf = buildFmp4InitSegment({ width: params.width, height: params.height, fps: params.fps, sps, pps });
       emittedInit = true;
@@ -643,14 +650,17 @@ function createFmp4LiveEmitter(params: {
       if (pendingChunks.has(ckey)) {
         const c = pendingChunks.get(ckey)!;
         pendingChunks.delete(ckey);
-        emitFragment(c.sps, c.pps, c.shmName, c.mdatBytes, c.sampleSizes, c.syncSamples);
+        if (typeof c.shmOffset === 'number' && c.shmName) segSharedShm.set(c.segIndex, c.shmName);
+        emitFragment(c.sps, c.pps, c.shmName, c.mdatBytes, c.sampleSizes, c.syncSamples, c.shmOffset);
         nextChunk++;
         if (segChunkCounts.has(nextSeg) && nextChunk >= segChunkCounts.get(nextSeg)!) {
+          finishSeg(nextSeg);
           nextSeg++; nextChunk = 0;
         }
         continue;
       }
       if (segChunkCounts.has(nextSeg) && nextChunk >= segChunkCounts.get(nextSeg)!) {
+        finishSeg(nextSeg);
         nextSeg++; nextChunk = 0;
         continue;
       }
