@@ -195,7 +195,8 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
       output: reqOpts.output,
       format: reqOpts.format,
       duration: reqOpts.duration,
-      segmentSeconds: reqOpts.segmentSeconds
+      segmentSeconds: reqOpts.segmentSeconds,
+      audio: reqOpts.audio
     });
     jobsServed++;
     resetIdleTimer();

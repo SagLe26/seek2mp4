@@ -81,8 +81,8 @@ node dist/cli.js render page.html -o out.mp4 --width 1080 --height 1920 --fps 60
 
 - **Node.js** `>= 22.12` (required by Electron 45)
 - **OS & GPU**: **Windows with a D3D11 hardware GPU** only. Software WebGL renderers (SwiftShader, Microsoft Basic Render) are rejected.
-- **ffmpeg (optional on NVIDIA GPUs)**: Direct NVENC renders stream straight to `.mp4` / `fMP4` with zero `ffmpeg`. Install `ffmpeg` separately (never bundled) if you use `--encoder x264`, non-NVIDIA GPUs, `SEEK2MP4_MUX=ffmpeg`, or external audio muxing; pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
-- **NVENC (optional)**: An NVIDIA GPU with `h264_nvenc` support enables hardware encoding; otherwise `encoder: 'auto'` falls back to `libx264`.
+- **ffmpeg (optional on NVIDIA GPUs)**: Direct NVENC renders — including `--audio` AAC/MP4 pass-through muxing — stream straight to `.mp4` / `fMP4` with zero `ffmpeg`. Install `ffmpeg` separately (never bundled) if you use `--encoder qsv|amf|x264`, non-NVIDIA GPUs, or `SEEK2MP4_MUX=ffmpeg`; pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put `ffmpeg` on `PATH`.
+- **Hardware encoders (optional)**: `encoder: 'auto'` prioritizes NVIDIA Direct NVENC (`nvenc`) → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → CPU `libx264`.
 - **Electron runtime**: downloaded on first use (about 160 MB), by `setup` or the first render. `package.json` pins `electron` to `45.0.0` exactly because Electron's offscreen `sharedTexture` API is experimental.
 
 Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060. `seek2mp4 setup` reports what it finds on yours.
@@ -145,9 +145,10 @@ console.log(result);
 | `segmentSeconds` | `--segment-seconds` | `2` | Canonical segment length in seconds, or `'auto'`: one segment per worker (`max(1, ceil(duration / workers))` s) for MP4 files; live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, or `'hyperframes'` |
 | `atlas` | `--atlas` | off | Subframe Atlas (`subframes >= 2`) or Temporal Frame Atlas (`subframes = 1` / `--nvof`): paint 4–8 frames/subframes per Chromium paint (local files only) |
-| `encoder` | `--encoder` | `'auto'` | `'auto'`, `'nvenc'`, or `'x264'` |
-| `preset` | `--preset` | `'balanced'` | NVENC preset: `'fast'` (P1 peak FPS; with `--nvof` also selects `NV_OF_PERF_LEVEL_FAST`), `'balanced'` (P4 HQ+AQ), or `'quality'` (P6 HQ+AQ) |
-| `qp` | `--qp` | `14` | `h264_nvenc` constant QP |
+| `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'` (Intel QuickSync), `'amf'` (AMD AMF), or `'x264'` |
+| `preset` | `--preset` | `'balanced'` | Hardware preset: `'fast'` (NVENC P1 + `NV_OF_PERF_LEVEL_FAST` / QSV `veryfast` / AMF `speed`), `'balanced'` (P4 HQ+AQ / `medium` / `balanced`), or `'quality'` (P6 HQ+AQ / `veryslow` / `quality`) |
+| `audio` | `--audio` | `'none'` | `'none'`, `'auto'` (pass-through mux local `<video>`/`<audio>` MP4 track without FFmpeg), or explicit `.mp4`/`.m4a` path (bare `--audio` = `auto`) |
+| `qp` | `--qp` | `14` | Constant QP / quality for `nvenc`, `qsv` (`-global_quality`), and `amf` (`-qp_i/-qp_p`) |
 | `crf` | `--crf` | `16` | `libx264` CRF (encoded with fixed `-threads 2`) |
 | `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` executable |
 | — | `--stats` | off | Print per-segment timings after rendering |
@@ -205,6 +206,9 @@ seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --durat
   - Worker 0's `nvThread` writes converted 4-byte AVCC frames into double-buffered 512 KB slabs flushed asynchronously by a dedicated `nvIoThread` (`CreateFileW`/`WriteFile` at `[reserveBytes ..)` — zero SSD I/O bubbles on NVENC).
   - Tail workers stream AVCC directly into `SEC_RESERVE` Windows Named Shared Memory (`Local\seek2mp4-shm-...`, **zero `memcpy` at segment finish**, spilling seamlessly to `.avcc` files only past `SEEK2MP4_MUX_RAM_MB=512`), returning only ~750 bytes of JSON metadata.
   - At finalize, native `appendShmToFile()` + `patchFaststartHeader()` finishes `+faststart` MP4 in **1–2 ms (`w=1`)** or **10–15 ms (`w=2`, 45 MB)** — up to **143x faster than `ffmpeg` muxing** and byte-identical across `--workers 1` and `--workers N`.
+- **Zero-FFmpeg Native Audio Pass-Through Muxing (`--audio` / `audio: 'auto' | '<path>'`):** extracts and trims the AAC/`mp4a` (`soun`) track directly from a local `<video>`/`<audio>` MP4 (or explicit `.mp4`/`.m4a` file) in **<3 ms** without spawning `ffmpeg`, preserves AAC priming delay via `edts/elst` for frame-exact audio duration, appends raw audio samples straight to `mdat`, and writes both `vide` and `soun` tracks into the `+faststart` `moov` header (**2–3 ms total mux**, 100% byte-identical across `--workers 1` and `--workers N`).
+- **Symmetric Warm Compositor Reset:** every segment (including `segSeq === 0`) pre-seeks `window.seek(t0)` before toggling `display: none → prev`, keeping `cold w=1`, `cold w=N`, repeated warm `createRenderer().render()`, and warm `renderStream()` runs 100% byte-identical even on pages with CSS 2D→3D transform layer promotion.
+- **Multi-Vendor Hardware Encoders & Multi-NVENC Verification:** `--encoder auto` probes NVIDIA NVENC → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → `libx264` (`seek2mp4 setup` reports all four). On multi-NVENC GPUs (e.g. RTX 4080/4090/5070 Ti/5080/5090), benchmark multi-engine scaling directly with `node scripts/bench.mjs --preset fast --warm 3 --segment-seconds auto`.
 - **Sub-100ms CMAF Live Fragmented MP4 Streaming (`renderStream()`, `renderer.renderStream()`, `--format fmp4`, `-o -`):** streams valid ISO-BMFF CMAF `fMP4` fragments (`ftyp+moov` then `moof+mdat` every `chunkFrames` frames, default `15`, directly from `nvThread` while the segment is still rendering) with zero `Buffer.concat` copies, zero temp disk writes, and **65–86 ms warm TTFB** at **600+ fps (`10x` realtime)**:
 
 ```ts

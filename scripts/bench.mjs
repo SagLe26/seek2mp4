@@ -29,7 +29,7 @@ Options:
   --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
   --segment-seconds <sec|auto> Segment length in seconds (default: 2); auto = one segment per worker
   --atlas                    Subframe Atlas (--subframes 2+) or Temporal Frame Atlas (sub=1 / --nvof)
-  --encoder <mode>           auto | nvenc | x264 (default: auto)
+  --encoder <mode>           auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
   --warm <n>                 Benchmark n warm runs via createRenderer() persistent pool
   --stream                   Benchmark live Fragmented MP4 renderStream() with TTFB measurement

@@ -21,17 +21,44 @@ export interface AvccSegmentMeta {
   mdatBytes: number;
 }
 
+export interface ExtractedAudioTrack {
+  /** Verbatim 'stsd' box bytes from the source MP4 audio track (e.g. mp4a + esds). */
+  stsdBox: Buffer;
+  /** Audio media timescale from source mdhd (e.g. 48000). */
+  timescale: number;
+  /** Total media duration of included audio samples in audio timescale units. */
+  mediaDuration: bigint;
+  /** Optional priming delay from source elst media_time in audio timescale units (e.g. 1024 for AAC). */
+  primingDelay: number;
+  /** Compact stts run-length entries for included audio samples. */
+  sttsEntries: Array<{ count: number; delta: number }>;
+  /** Byte size of each included audio sample. */
+  sampleSizes: Uint32Array;
+  /** Contiguous raw audio sample payload bytes appended as a single chunk inside mdat. */
+  mdat: Buffer;
+  /** 4CC codec tag from stsd (e.g. 'mp4a'). */
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  /** Source file path this track was extracted from (optional). */
+  sourcePath?: string;
+}
+
 export interface FaststartMp4Options {
   width: number;
   height: number;
   fps: number;
   segments: AvccSegment[];
   outputPath: string;
+  audioTrack?: ExtractedAudioTrack;
 }
 
 export interface FaststartReserveOptions {
   totalFrames: number;
   segmentCount: number;
+  audioSamples?: number;
+  audioStsdBytes?: number;
+  audioSttsEntries?: number;
 }
 
 export interface PatchFaststartHeaderOptions {
@@ -41,6 +68,9 @@ export interface PatchFaststartHeaderOptions {
   height: number;
   fps: number;
   segments: AvccSegmentMeta[];
+  audioTrack?: ExtractedAudioTrack;
+  /** Exact file byte offset where audioTrack.mdat was written (defaults to mdatDataStart + videoMdatBytes). */
+  audioMdatOffset?: bigint;
 }
 
 export interface Fmp4InitOptions {
@@ -126,7 +156,7 @@ function writeUnityMatrix(buf: Buffer, off: number): void {
   buf.writeUInt32BE(0x40000000, off + 32);
 }
 
-function buildMvhd(timescale: number, duration: bigint): Buffer {
+function buildMvhd(timescale: number, duration: bigint, nextTrackId = 2): Buffer {
   const use64 = duration > 0xffffffffn;
   if (!use64) {
     const b = Buffer.alloc(96);
@@ -137,7 +167,7 @@ function buildMvhd(timescale: number, duration: bigint): Buffer {
     b.writeUInt32BE(0x00010000, 16);
     b.writeUInt16BE(0x0100, 20);
     writeUnityMatrix(b, 32);
-    b.writeUInt32BE(2, 92);
+    b.writeUInt32BE(nextTrackId >>> 0, 92);
     return fullBox('mvhd', 0, 0, b);
   }
   const b = Buffer.alloc(108);
@@ -148,7 +178,7 @@ function buildMvhd(timescale: number, duration: bigint): Buffer {
   b.writeUInt32BE(0x00010000, 28);
   b.writeUInt16BE(0x0100, 32);
   writeUnityMatrix(b, 44);
-  b.writeUInt32BE(2, 104);
+  b.writeUInt32BE(nextTrackId >>> 0, 104);
   return fullBox('mvhd', 1, 0, b);
 }
 
@@ -345,6 +375,112 @@ function buildChunkOffsets(offsets: bigint[], useCo64: boolean): Buffer {
   return fullBox('co64', 0, 0, b);
 }
 
+function buildAudioTkhd(trackId: number, duration: bigint): Buffer {
+  const use64 = duration > 0xffffffffn;
+  if (!use64) {
+    const b = Buffer.alloc(80);
+    b.writeUInt32BE(trackId >>> 0, 8);
+    b.writeUInt32BE(Number(duration) >>> 0, 16);
+    b.writeUInt16BE(1, 30); // alternate_group = 1
+    b.writeUInt16BE(0x0100, 32); // volume = 1.0 (8.8 fixed-point)
+    writeUnityMatrix(b, 36);
+    return fullBox('tkhd', 0, 0x000003, b);
+  }
+  const b = Buffer.alloc(92);
+  b.writeUInt32BE(trackId >>> 0, 16);
+  b.writeBigUInt64BE(duration, 24);
+  b.writeUInt16BE(1, 42);
+  b.writeUInt16BE(0x0100, 44);
+  writeUnityMatrix(b, 48);
+  return fullBox('tkhd', 1, 0x000003, b);
+}
+
+function buildAudioEdts(segmentDurationMovie: bigint, mediaTime: number): Buffer {
+  const use64 = segmentDurationMovie > 0xffffffffn || mediaTime > 0x7fffffff || mediaTime < -0x80000000;
+  if (!use64) {
+    const b = Buffer.allocUnsafe(16);
+    b.writeUInt32BE(1, 0);
+    b.writeUInt32BE(Number(segmentDurationMovie) >>> 0, 4);
+    b.writeInt32BE(mediaTime | 0, 8);
+    b.writeInt16BE(1, 12);
+    b.writeInt16BE(0, 14);
+    return box('edts', fullBox('elst', 0, 0, b));
+  }
+  const b = Buffer.allocUnsafe(24);
+  b.writeUInt32BE(1, 0);
+  b.writeBigUInt64BE(segmentDurationMovie, 4);
+  b.writeBigInt64BE(BigInt(mediaTime), 12);
+  b.writeInt16BE(1, 20);
+  b.writeInt16BE(0, 22);
+  return box('edts', fullBox('elst', 1, 0, b));
+}
+
+function buildSoundHdlr(): Buffer {
+  const name = Buffer.from('SoundHandler\0', 'ascii');
+  const b = Buffer.alloc(20 + name.length);
+  b.write('soun', 4, 4, 'ascii');
+  name.copy(b, 20);
+  return fullBox('hdlr', 0, 0, b);
+}
+
+function buildSmhd(): Buffer {
+  return fullBox('smhd', 0, 0, Buffer.alloc(4));
+}
+
+function buildAudioStts(entries: Array<{ count: number; delta: number }>): Buffer {
+  const b = Buffer.allocUnsafe(4 + entries.length * 8);
+  b.writeUInt32BE(entries.length >>> 0, 0);
+  for (let i = 0; i < entries.length; i++) {
+    b.writeUInt32BE(entries[i].count >>> 0, 4 + i * 8);
+    b.writeUInt32BE(entries[i].delta >>> 0, 8 + i * 8);
+  }
+  return fullBox('stts', 0, 0, b);
+}
+
+function buildAudioStsz(sampleSizes: Uint32Array): Buffer {
+  const b = Buffer.allocUnsafe(8 + sampleSizes.length * 4);
+  b.writeUInt32BE(0, 0);
+  b.writeUInt32BE(sampleSizes.length >>> 0, 4);
+  for (let i = 0; i < sampleSizes.length; i++) {
+    b.writeUInt32BE(sampleSizes[i] >>> 0, 8 + i * 4);
+  }
+  return fullBox('stsz', 0, 0, b);
+}
+
+function buildAudioTrak(
+  trackId: number,
+  audio: ExtractedAudioTrack,
+  movieTimescale: number,
+  videoMovieDuration: bigint,
+  audioChunkOffset: bigint,
+  useCo64: boolean
+): Buffer {
+  const playableTicks = audio.mediaDuration > BigInt(audio.primingDelay)
+    ? audio.mediaDuration - BigInt(audio.primingDelay)
+    : audio.mediaDuration;
+  let audioMovieDuration = audio.timescale > 0
+    ? (playableTicks * BigInt(movieTimescale)) / BigInt(audio.timescale)
+    : videoMovieDuration;
+  if (audioMovieDuration > videoMovieDuration) audioMovieDuration = videoMovieDuration;
+  if (audioMovieDuration <= 0n) audioMovieDuration = videoMovieDuration;
+
+  const stbl = box(
+    'stbl',
+    audio.stsdBox,
+    buildAudioStts(audio.sttsEntries),
+    buildStsc([audio.sampleSizes.length]),
+    buildAudioStsz(audio.sampleSizes),
+    buildChunkOffsets([audioChunkOffset], useCo64)
+  );
+  const minf = box('minf', buildSmhd(), buildDinf(), stbl);
+  const mdia = box('mdia', buildMdhd(audio.timescale, audio.mediaDuration), buildSoundHdlr(), minf);
+  const tkhd = buildAudioTkhd(trackId, audioMovieDuration);
+  if (audio.primingDelay > 0) {
+    return box('trak', tkhd, buildAudioEdts(audioMovieDuration, audio.primingDelay), mdia);
+  }
+  return box('trak', tkhd, mdia);
+}
+
 /**
  * Computes a deterministic, 4096-byte-aligned leading byte reservation for
  * `ftyp + moov + free + mdat_largesize_hdr(16B)` so C++ NVENC threads can stream
@@ -361,7 +497,11 @@ export function computeFaststartReserve(opts: FaststartReserveOptions): number {
   // + stss (4 B/IDR; conservatively reserve up to 1 IDR per 8 frames + 4 per segment)
   // + stsc (12 B/seg) + co64 (8 B/seg) + free header (8 B) + 16-byte mdat header.
   const maxSyncEntries = Math.min(frames, Math.max(segs * 4, Math.ceil(frames / 8) + segs * 2 + 16));
-  const raw = 2048 + frames * 4 + maxSyncEntries * 4 + segs * 20 + 64;
+  const audioSamples = opts.audioSamples ? Math.max(0, Math.floor(opts.audioSamples)) : 0;
+  const audioExtra = audioSamples > 0
+    ? 1024 + (opts.audioStsdBytes ?? 256) + audioSamples * 4 + (opts.audioSttsEntries ?? 4) * 8
+    : 0;
+  const raw = 2048 + frames * 4 + maxSyncEntries * 4 + segs * 20 + audioExtra + 64;
   return Math.ceil(raw / 4096) * 4096;
 }
 
@@ -370,7 +510,7 @@ export function computeFaststartReserve(opts: FaststartReserveOptions): number {
  * in a single small write (~few KB, <0.5 ms regardless of video file size).
  */
 export function patchFaststartHeader(opts: PatchFaststartHeaderOptions): { totalBytes: number; headerBytes: number } {
-  const { outputPath, reserveBytes, width, height, fps, segments } = opts;
+  const { outputPath, reserveBytes, width, height, fps, segments, audioTrack } = opts;
   if (segments.length === 0) throw new Error('patchFaststartHeader requires at least one segment');
   const first = segments.find((s) => s.sps.length > 0 && s.pps.length > 0) ?? segments[0];
   const { timescale, sampleDelta } = resolveMp4Timescale(fps);
@@ -403,7 +543,11 @@ export function patchFaststartHeader(opts: PatchFaststartHeaderOptions): { total
   const stsz = buildStsz(totalFrames, segments);
 
   const mdatDataStart = BigInt(reserveBytes);
-  const useCo64 = mdatDataStart + totalMdatBytes > 0xffffffffn;
+  const videoMdatBytes = totalMdatBytes;
+  const audioBytes = audioTrack && audioTrack.sampleSizes.length > 0 ? BigInt(audioTrack.mdat.length) : 0n;
+  totalMdatBytes = videoMdatBytes + audioBytes;
+  const audioChunkOffset = opts.audioMdatOffset ?? (mdatDataStart + videoMdatBytes);
+  const useCo64 = mdatDataStart + totalMdatBytes > 0xffffffffn || (audioBytes > 0n && audioChunkOffset + audioBytes > 0xffffffffn);
   const finalOffsets = relativeChunkOffsets.map((rel) => mdatDataStart + rel);
   const stblChildren = stss
     ? [stsd, stts, stss, stsc, stsz, buildChunkOffsets(finalOffsets, useCo64)]
@@ -412,7 +556,9 @@ export function patchFaststartHeader(opts: PatchFaststartHeaderOptions): { total
   const minf = box('minf', buildVmhd(), buildDinf(), stbl);
   const mdia = box('mdia', buildMdhd(timescale, duration), buildHdlr(), minf);
   const trak = box('trak', buildTkhd(width, height, duration), mdia);
-  const moov = box('moov', buildMvhd(timescale, duration), trak);
+  const moov = audioTrack && audioTrack.sampleSizes.length > 0
+    ? box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, audioChunkOffset, useCo64))
+    : box('moov', buildMvhd(timescale, duration, 2), trak);
 
   // Always use 16-byte largesize mdat header so mdat payload starts at exact byte `reserveBytes`.
   const mdatHdrLen = 16;
@@ -545,7 +691,7 @@ export function buildFmp4MediaSegment(opts: Fmp4MediaSegmentOptions): Buffer {
  * AVCC segments in a single sequential disk write pass (zero temp files, zero ffmpeg spawn).
  */
 export function writeFaststartMp4(opts: FaststartMp4Options): number {
-  const { width, height, fps, segments, outputPath } = opts;
+  const { width, height, fps, segments, outputPath, audioTrack } = opts;
   if (segments.length === 0) throw new Error('writeFaststartMp4 requires at least one segment');
   const first = segments.find((s) => s.sps.length > 0 && s.pps.length > 0) ?? segments[0];
   const { timescale, sampleDelta } = resolveMp4Timescale(fps);
@@ -577,10 +723,14 @@ export function writeFaststartMp4(opts: FaststartMp4Options): number {
   const stsc = buildStsc(chunkSampleCounts);
   const stsz = buildStsz(totalFrames, segments);
 
+  const hasAudio = Boolean(audioTrack && audioTrack.sampleSizes.length > 0 && audioTrack.mdat.length > 0);
+  const videoMdatBytes = totalMdatBytes;
+  if (hasAudio && audioTrack) totalMdatBytes += BigInt(audioTrack.mdat.length);
+
   const mdatLarge = totalMdatBytes + 8n > 0xffffffffn;
   const mdatHdrLen = mdatLarge ? 16n : 8n;
 
-  const assembleMoov = (offsets: bigint[], useCo64: boolean): Buffer => {
+  const assembleMoov = (offsets: bigint[], audioOffset: bigint, useCo64: boolean): Buffer => {
     const stblChildren = stss
       ? [stsd, stts, stss, stsc, stsz, buildChunkOffsets(offsets, useCo64)]
       : [stsd, stts, stsc, stsz, buildChunkOffsets(offsets, useCo64)];
@@ -588,19 +738,22 @@ export function writeFaststartMp4(opts: FaststartMp4Options): number {
     const minf = box('minf', buildVmhd(), buildDinf(), stbl);
     const mdia = box('mdia', buildMdhd(timescale, duration), buildHdlr(), minf);
     const trak = box('trak', buildTkhd(width, height, duration), mdia);
-    return box('moov', buildMvhd(timescale, duration), trak);
+    if (hasAudio && audioTrack) {
+      return box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, audioOffset, useCo64));
+    }
+    return box('moov', buildMvhd(timescale, duration, 2), trak);
   };
 
   let useCo64 = false;
-  let probeMoov = assembleMoov(relativeChunkOffsets, false);
+  let probeMoov = assembleMoov(relativeChunkOffsets, videoMdatBytes, false);
   let mdatDataStart = BigInt(ftyp.length) + BigInt(probeMoov.length) + mdatHdrLen;
   if (mdatDataStart + totalMdatBytes > 0xffffffffn) {
     useCo64 = true;
-    probeMoov = assembleMoov(relativeChunkOffsets, true);
+    probeMoov = assembleMoov(relativeChunkOffsets, videoMdatBytes, true);
     mdatDataStart = BigInt(ftyp.length) + BigInt(probeMoov.length) + mdatHdrLen;
   }
   const finalOffsets = relativeChunkOffsets.map((rel) => mdatDataStart + rel);
-  const moov = assembleMoov(finalOffsets, useCo64);
+  const moov = assembleMoov(finalOffsets, mdatDataStart + videoMdatBytes, useCo64);
 
   const mdatHdr = mdatLarge ? Buffer.allocUnsafe(16) : Buffer.allocUnsafe(8);
   if (mdatLarge) {
@@ -615,6 +768,9 @@ export function writeFaststartMp4(opts: FaststartMp4Options): number {
   const chunks: Buffer[] = [ftyp, moov, mdatHdr];
   for (const seg of segments) {
     if (seg.mdat.length > 0) chunks.push(seg.mdat);
+  }
+  if (hasAudio && audioTrack) {
+    chunks.push(audioTrack.mdat);
   }
 
   const fd = fs.openSync(outputPath, 'w');
@@ -738,4 +894,301 @@ export function annexBToAvccSegment(annexB: Buffer): AvccSegment {
   flushSample();
 
   return { sps, pps, mdat: Buffer.concat(sampleParts), sampleSizes, syncSamples };
+}
+
+
+interface Mp4BoxSlice {
+  type: string;
+  start: number;
+  headerSize: number;
+  end: number;
+}
+
+function listChildBoxes(buf: Buffer, start: number, end: number): Mp4BoxSlice[] {
+  const out: Mp4BoxSlice[] = [];
+  let off = start;
+  while (off + 8 <= end) {
+    let size = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    let headerSize = 8;
+    if (size === 1) {
+      if (off + 16 > end) break;
+      const big = buf.readBigUInt64BE(off + 8);
+      if (big > BigInt(end - off)) break;
+      size = Number(big);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - off;
+    }
+    if (size < headerSize || off + size > end) break;
+    out.push({ type, start: off, headerSize, end: off + size });
+    off += size;
+  }
+  return out;
+}
+
+function findChildBox(buf: Buffer, start: number, end: number, type: string): Mp4BoxSlice | null {
+  for (const b of listChildBoxes(buf, start, end)) {
+    if (b.type === type) return b;
+  }
+  return null;
+}
+
+function readTopLevelBox(fd: number, fileSize: number, targetType: string): Buffer | null {
+  const hdr = Buffer.allocUnsafe(16);
+  let pos = 0;
+  while (pos + 8 <= fileSize) {
+    const n = fs.readSync(fd, hdr, 0, Math.min(16, fileSize - pos), pos);
+    if (n < 8) break;
+    let size = hdr.readUInt32BE(0);
+    const type = hdr.toString('ascii', 4, 8);
+    let headerSize = 8;
+    if (size === 1) {
+      if (n < 16) break;
+      const big = hdr.readBigUInt64BE(8);
+      if (big > BigInt(fileSize - pos)) break;
+      size = Number(big);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = fileSize - pos;
+    }
+    if (size < headerSize || pos + size > fileSize) break;
+    if (type === targetType) {
+      const boxBuf = Buffer.allocUnsafe(size);
+      let got = 0;
+      while (got < size) {
+        const r = fs.readSync(fd, boxBuf, got, size - got, pos + got);
+        if (r <= 0) break;
+        got += r;
+      }
+      return got === size ? boxBuf : null;
+    }
+    pos += size;
+  }
+  return null;
+}
+
+/**
+ * Extracts and trims the first ISO-BMFF audio ('soun') track from an MP4/M4A/MOV file
+ * directly without spawning FFmpeg. Reads only the 'moov' box and the needed audio sample
+ * bytes (typically <500 KB for 15 s of AAC) in <1 ms.
+ *
+ * Returns null if the file is not an ISO-BMFF container or has no usable audio track.
+ */
+export function extractMp4AudioTrack(filePath: string, maxDurationSec?: number): ExtractedAudioTrack | null {
+  if (!fs.existsSync(filePath)) return null;
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size < 24) return null;
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const moov = readTopLevelBox(fd, stat.size, 'moov');
+    if (!moov) return null;
+    const moovHdr = moov.readUInt32BE(0) === 1 ? 16 : 8;
+    const traks = listChildBoxes(moov, moovHdr, moov.length).filter((b) => b.type === 'trak');
+
+    for (const trak of traks) {
+      const mdia = findChildBox(moov, trak.start + trak.headerSize, trak.end, 'mdia');
+      if (!mdia) continue;
+      const hdlr = findChildBox(moov, mdia.start + mdia.headerSize, mdia.end, 'hdlr');
+      if (!hdlr || hdlr.end - hdlr.start < hdlr.headerSize + 12) continue;
+      const handlerType = moov.toString('ascii', hdlr.start + hdlr.headerSize + 8, hdlr.start + hdlr.headerSize + 12);
+      if (handlerType !== 'soun') continue;
+
+      const mdhd = findChildBox(moov, mdia.start + mdia.headerSize, mdia.end, 'mdhd');
+      const minf = findChildBox(moov, mdia.start + mdia.headerSize, mdia.end, 'minf');
+      if (!mdhd || !minf) continue;
+      const stbl = findChildBox(moov, minf.start + minf.headerSize, minf.end, 'stbl');
+      if (!stbl) continue;
+
+      const mdhdOff = mdhd.start + mdhd.headerSize;
+      const mdhdVer = moov[mdhdOff];
+      const timescale = mdhdVer === 1
+        ? moov.readUInt32BE(mdhdOff + 20)
+        : moov.readUInt32BE(mdhdOff + 12);
+      if (!timescale || timescale <= 0) continue;
+
+      // Optional priming delay from edts/elst (e.g. 1024 samples for AAC-LC).
+      let primingDelay = 0;
+      const edts = findChildBox(moov, trak.start + trak.headerSize, trak.end, 'edts');
+      if (edts) {
+        const elst = findChildBox(moov, edts.start + edts.headerSize, edts.end, 'elst');
+        if (elst && elst.end - elst.start >= elst.headerSize + 8) {
+          const eo = elst.start + elst.headerSize;
+          const elstVer = moov[eo];
+          const elstCnt = moov.readUInt32BE(eo + 4);
+          if (elstCnt >= 1) {
+            const entryOff = eo + 8;
+            if (elstVer === 1 && entryOff + 20 <= elst.end) {
+              const mt = Number(moov.readBigInt64BE(entryOff + 8));
+              if (mt > 0 && Number.isSafeInteger(mt)) primingDelay = mt;
+            } else if (elstVer === 0 && entryOff + 12 <= elst.end) {
+              const mt = moov.readInt32BE(entryOff + 4);
+              if (mt > 0) primingDelay = mt;
+            }
+          }
+        }
+      }
+
+      const stblStart = stbl.start + stbl.headerSize;
+      const stsd = findChildBox(moov, stblStart, stbl.end, 'stsd');
+      const stts = findChildBox(moov, stblStart, stbl.end, 'stts');
+      const stsc = findChildBox(moov, stblStart, stbl.end, 'stsc');
+      const stsz = findChildBox(moov, stblStart, stbl.end, 'stsz');
+      const stco = findChildBox(moov, stblStart, stbl.end, 'stco');
+      const co64 = findChildBox(moov, stblStart, stbl.end, 'co64');
+      if (!stsd || !stts || !stsc || !stsz || (!stco && !co64)) continue;
+
+      // Copy stsd verbatim (patch data_reference_index to 1 if needed) and inspect codec/channels/sampleRate.
+      const stsdBox = Buffer.from(moov.subarray(stsd.start, stsd.end));
+      if (stsdBox.length < 16 + 36) continue;
+      const codec = stsdBox.toString('ascii', 16 + 4, 16 + 8);
+      if (stsdBox.readUInt16BE(16 + 14) !== 1) stsdBox.writeUInt16BE(1, 16 + 14);
+      const channels = stsdBox.readUInt16BE(16 + 24) || 2;
+      const sampleRate = (stsdBox.readUInt32BE(16 + 32) >>> 16) || timescale;
+
+      // Parse stsz
+      const stszOff = stsz.start + stsz.headerSize;
+      const fixedSize = moov.readUInt32BE(stszOff + 4);
+      const totalSamples = moov.readUInt32BE(stszOff + 8);
+      if (totalSamples === 0) continue;
+      const allSizes = new Uint32Array(totalSamples);
+      if (fixedSize > 0) {
+        allSizes.fill(fixedSize);
+      } else {
+        if (stszOff + 12 + totalSamples * 4 > stsz.end) continue;
+        for (let i = 0; i < totalSamples; i++) {
+          allSizes[i] = moov.readUInt32BE(stszOff + 12 + i * 4);
+        }
+      }
+
+      // Parse stts and determine how many samples to keep for [0 .. maxDurationSec)
+      const sttsOff = stts.start + stts.headerSize;
+      const sttsCount = moov.readUInt32BE(sttsOff + 4);
+      const targetMediaTicks = maxDurationSec !== undefined && Number.isFinite(maxDurationSec) && maxDurationSec > 0
+        ? BigInt(primingDelay) + BigInt(Math.round(maxDurationSec * timescale))
+        : null;
+
+      let keepSamples = 0;
+      let mediaDuration = 0n;
+      const sttsEntries: Array<{ count: number; delta: number }> = [];
+      for (let i = 0; i < sttsCount; i++) {
+        const eo = sttsOff + 8 + i * 8;
+        if (eo + 8 > stts.end) break;
+        const cnt = moov.readUInt32BE(eo);
+        const delta = moov.readUInt32BE(eo + 4);
+        if (cnt === 0) continue;
+        const avail = Math.min(cnt, totalSamples - keepSamples);
+        if (avail <= 0) break;
+
+        if (targetMediaTicks === null || delta === 0) {
+          sttsEntries.push({ count: avail, delta });
+          keepSamples += avail;
+          mediaDuration += BigInt(avail) * BigInt(delta);
+        } else {
+          const remTicks = targetMediaTicks > mediaDuration ? targetMediaTicks - mediaDuration : 0n;
+          if (remTicks === 0n) break;
+          // Ceiling division so audio covers the full requested video duration (elst trims any fractional frame tail).
+          const need = Number((remTicks + BigInt(delta) - 1n) / BigInt(delta));
+          const take = Math.min(avail, Math.max(1, need));
+          sttsEntries.push({ count: take, delta });
+          keepSamples += take;
+          mediaDuration += BigInt(take) * BigInt(delta);
+          if (mediaDuration >= targetMediaTicks) break;
+        }
+      }
+      if (keepSamples === 0) continue;
+
+      // Parse chunk offsets (stco or co64)
+      const chunkOffsets: number[] = [];
+      if (stco) {
+        const o = stco.start + stco.headerSize;
+        const nChunks = moov.readUInt32BE(o + 4);
+        for (let i = 0; i < nChunks && o + 8 + i * 4 + 4 <= stco.end; i++) {
+          chunkOffsets.push(moov.readUInt32BE(o + 8 + i * 4));
+        }
+      } else if (co64) {
+        const o = co64.start + co64.headerSize;
+        const nChunks = moov.readUInt32BE(o + 4);
+        for (let i = 0; i < nChunks && o + 8 + i * 8 + 8 <= co64.end; i++) {
+          chunkOffsets.push(Number(moov.readBigUInt64BE(o + 8 + i * 8)));
+        }
+      }
+      if (chunkOffsets.length === 0) continue;
+
+      // Parse stsc (1-based first_chunk, samples_per_chunk)
+      const stscOff = stsc.start + stsc.headerSize;
+      const stscCount = moov.readUInt32BE(stscOff + 4);
+      const stscRuns: Array<{ firstChunk: number; spc: number }> = [];
+      for (let i = 0; i < stscCount && stscOff + 8 + i * 12 + 12 <= stsc.end; i++) {
+        stscRuns.push({
+          firstChunk: moov.readUInt32BE(stscOff + 8 + i * 12),
+          spc: moov.readUInt32BE(stscOff + 8 + i * 12 + 4)
+        });
+      }
+      if (stscRuns.length === 0) continue;
+
+      // Build coalesced disk read spans for samples [0 .. keepSamples)
+      const spans: Array<{ fileOff: number; len: number }> = [];
+      let totalAudioBytes = 0;
+      let sampleIdx = 0;
+      let runIdx = 0;
+      for (let c = 0; c < chunkOffsets.length && sampleIdx < keepSamples; c++) {
+        const chunk1 = c + 1;
+        while (runIdx + 1 < stscRuns.length && stscRuns[runIdx + 1].firstChunk <= chunk1) {
+          runIdx++;
+        }
+        const spc = stscRuns[runIdx].spc;
+        let chunkBytes = 0;
+        const takeInChunk = Math.min(spc, keepSamples - sampleIdx);
+        for (let k = 0; k < takeInChunk; k++) {
+          chunkBytes += allSizes[sampleIdx++];
+        }
+        if (chunkBytes <= 0) continue;
+        const fileOff = chunkOffsets[c];
+        if (fileOff < 0 || fileOff + chunkBytes > stat.size) {
+          throw new Error(`Audio chunk out of bounds in "${filePath}" (offset=${fileOff}, len=${chunkBytes}, size=${stat.size})`);
+        }
+        const prev = spans.length > 0 ? spans[spans.length - 1] : null;
+        if (prev && prev.fileOff + prev.len === fileOff) {
+          prev.len += chunkBytes;
+        } else {
+          spans.push({ fileOff, len: chunkBytes });
+        }
+        totalAudioBytes += chunkBytes;
+      }
+      if (sampleIdx < keepSamples || totalAudioBytes === 0) continue;
+
+      const mdat = Buffer.allocUnsafe(totalAudioBytes);
+      let dstOff = 0;
+      for (const sp of spans) {
+        let rem = sp.len;
+        let fPos = sp.fileOff;
+        while (rem > 0) {
+          const r = fs.readSync(fd, mdat, dstOff, rem, fPos);
+          if (r <= 0) throw new Error(`Unexpected EOF reading audio track from "${filePath}"`);
+          dstOff += r;
+          fPos += r;
+          rem -= r;
+        }
+      }
+
+      return {
+        stsdBox,
+        timescale,
+        mediaDuration,
+        primingDelay,
+        sttsEntries,
+        sampleSizes: allSizes.subarray(0, keepSamples),
+        mdat,
+        codec,
+        sampleRate,
+        channels,
+        sourcePath: filePath
+      };
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
 }

@@ -10,7 +10,7 @@ import {
   resolveElectronBinary,
   resolveFfmpeg
 } from './env.js';
-import { getGpuCapabilities, probeNvenc } from './index.js';
+import { getGpuCapabilities, probeAmf, probeNvenc, probeQsv } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -33,12 +33,18 @@ function indent(text: string): string {
   return text.split('\n').map((l) => '        ' + l).join('\n');
 }
 
-function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean } {
+function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean } {
   const ver = spawnSync(ffmpegBin, ['-hide_banner', '-version'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const enc = spawnSync(ffmpegBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const version = (ver.stdout || '').split(/\r?\n/)[0]?.replace(/\s*Copyright.*$/, '').replace(/^ffmpeg version /, '').trim() || 'unknown version';
   const list = enc.stdout || '';
-  return { version, x264: /\blibx264\b/.test(list), nvencListed: /\bh264_nvenc\b/.test(list) };
+  return {
+    version,
+    x264: /\blibx264\b/.test(list),
+    nvencListed: /\bh264_nvenc\b/.test(list),
+    qsvListed: /\bh264_qsv\b/.test(list),
+    amfListed: /\bh264_amf\b/.test(list)
+  };
 }
 
 // Launches one offscreen Electron worker in probe mode: it creates the WebGL2 accumulator,
@@ -126,15 +132,22 @@ export async function setup(options: SetupOptions = {}): Promise<boolean> {
 
   try {
     const ffmpegBin = resolveFfmpeg(options.ffmpegPath);
-    const { version, x264, nvencListed } = ffmpegEncoders(ffmpegBin);
+    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(ffmpegBin);
     const nvenc = nvencListed && probeNvenc(ffmpegBin);
-    if (!x264 && !nvenc) {
+    const qsv = qsvListed && probeQsv(ffmpegBin);
+    const amf = amfListed && probeAmf(ffmpegBin);
+    if (!x264 && !nvenc && !qsv && !amf) {
       ok = false;
-      log(`  FAIL  ffmpeg ${version} (${ffmpegBin}) has neither libx264 nor a working h264_nvenc.`);
+      log(`  FAIL  ffmpeg ${version} (${ffmpegBin}) has no working H.264 encoder (libx264/h264_nvenc/h264_qsv/h264_amf).`);
       log('        Use a full build such as gyan.dev "release essentials": https://www.gyan.dev/ffmpeg/builds/');
     } else {
       log(`  ok    ffmpeg ${version} (${ffmpegBin})`);
-      log(`        encoders: h264_nvenc ${nvenc ? 'yes' : nvencListed ? 'listed but cannot open (no NVIDIA GPU/driver?)' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`);
+      log(
+        `        encoders: h264_nvenc ${nvenc ? 'yes' : nvencListed ? 'no (driver/GPU)' : 'no'}, `
+        + `h264_qsv ${qsv ? 'yes' : qsvListed ? 'no (Intel iGPU)' : 'no'}, `
+        + `h264_amf ${amf ? 'yes' : amfListed ? 'no (AMD GPU)' : 'no'}, `
+        + `libx264 ${x264 ? 'yes' : 'no'}`
+      );
     }
   } catch (err) {
     ok = false;

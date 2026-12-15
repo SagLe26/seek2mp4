@@ -1090,4 +1090,143 @@ window.seek(0);
     assert.match(probeVideoStream(outAuto2).streamLine, /h264/i);
     assert.equal(rB.segments, rA.segments);
   });
+
+  it('keeps warm renderer and live stream outputs byte-identical across repeated runs (compositor reset symmetry)', async (t) => {
+    const caps = getGpuCapabilities();
+    if (!caps.nvencAvailable) {
+      t.skip('NVIDIA Direct NVENC unavailable on this machine');
+      return;
+    }
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const coldW1 = path.join(tmpDir, 'warmdet-reel-c1.mp4');
+    const coldW2 = path.join(tmpDir, 'warmdet-reel-c2.mp4');
+    const warm1 = path.join(tmpDir, 'warmdet-reel-w1.mp4');
+    const warm2 = path.join(tmpDir, 'warmdet-reel-w2.mp4');
+    const warm3 = path.join(tmpDir, 'warmdet-reel-w3.mp4');
+
+    const baseReel = { entry: reelHtml, width: 1080, height: 1920, fps: 60, duration: 4, segmentSeconds: 2, encoder: 'nvenc', preset: 'fast' };
+    await render({ ...baseReel, output: coldW1, workers: 1 });
+    await render({ ...baseReel, output: coldW2, workers: 2 });
+    const refHash = sha256File(coldW1);
+    assert.equal(sha256File(coldW2), refHash, 'motion-reel cold w=2 must match cold w=1');
+
+    const r = await createRenderer({ entry: reelHtml, width: 1080, height: 1920, fps: 60, workers: 2, encoder: 'nvenc', preset: 'fast' });
+    try {
+      await r.render({ entry: reelHtml, duration: 4, segmentSeconds: 2, output: warm1 });
+      await r.render({ entry: reelHtml, duration: 4, segmentSeconds: 2, output: warm2 });
+      await r.render({ entry: reelHtml, duration: 4, segmentSeconds: 2, output: warm3 });
+      assert.equal(sha256File(warm1), refHash, 'motion-reel warm run 1 must match cold render byte-for-byte');
+      assert.equal(sha256File(warm2), refHash, 'motion-reel warm run 2 must match cold render byte-for-byte');
+      assert.equal(sha256File(warm3), refHash, 'motion-reel warm run 3 must match cold render byte-for-byte');
+
+      const collectStreamSha = async (handle) => {
+        const chunks = [];
+        for await (const c of handle.stream) chunks.push(Buffer.from(c));
+        await handle.done;
+        return crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
+      };
+      const s1 = await collectStreamSha(r.renderStream({ entry: reelHtml, duration: 4, segmentSeconds: 2, chunkFrames: 8 }));
+      const s2 = await collectStreamSha(r.renderStream({ entry: reelHtml, duration: 4, segmentSeconds: 2, chunkFrames: 8 }));
+      const s3 = await collectStreamSha(r.renderStream({ entry: reelHtml, duration: 4, segmentSeconds: 2, chunkFrames: 8 }));
+      assert.equal(s2, s1, 'motion-reel warm stream run 2 must match run 1 byte-for-byte');
+      assert.equal(s3, s1, 'motion-reel warm stream run 3 must match run 1 byte-for-byte');
+    } finally {
+      await r.close();
+    }
+
+    if (caps.nvofAvailable) {
+      const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
+      const dCold = path.join(tmpDir, 'warmdet-dom-c.mp4');
+      const dW1 = path.join(tmpDir, 'warmdet-dom-w1.mp4');
+      const dW2 = path.join(tmpDir, 'warmdet-dom-w2.mp4');
+      await render({ entry: domHtml, output: dCold, width: 720, height: 480, fps: 60, duration: 2, segmentSeconds: 1, workers: 1, blurMode: 'optical-flow', encoder: 'nvenc', preset: 'fast' });
+      const rd = await createRenderer({ entry: domHtml, width: 720, height: 480, fps: 60, workers: 2, blurMode: 'optical-flow', encoder: 'nvenc', preset: 'fast' });
+      try {
+        await rd.render({ entry: domHtml, duration: 2, segmentSeconds: 1, output: dW1 });
+        await rd.render({ entry: domHtml, duration: 2, segmentSeconds: 1, output: dW2 });
+      } finally {
+        await rd.close();
+      }
+      const dRef = sha256File(dCold);
+      assert.equal(sha256File(dW1), dRef, 'dom-motion NVOF warm run 1 must match cold w=1');
+      assert.equal(sha256File(dW2), dRef, 'dom-motion NVOF warm run 2 must match cold w=1');
+    }
+  });
+
+  it('muxes AAC audio natively without FFmpeg (--audio auto and explicit path) deterministically across workers', async (t) => {
+    const caps = getGpuCapabilities();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const reelHtml = path.join(repoRoot, 'examples', 'motion-reel', 'index.html');
+    const reelMp4 = path.join(repoRoot, 'examples', 'motion-reel', 'reel.mp4');
+    const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
+    const ffprobeBin = ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+    const hasFfprobe = fs.existsSync(ffprobeBin);
+
+    const outW1 = path.join(tmpDir, 'audio-reel-w1.mp4');
+    const outW2 = path.join(tmpDir, 'audio-reel-w2.mp4');
+    const r1 = await render({
+      entry: reelHtml, output: outW1, width: 720, height: 1280, fps: 60, duration: 4,
+      segmentSeconds: 2, workers: 1, preset: 'fast', audio: 'auto'
+    });
+    const r2 = await render({
+      entry: reelHtml, output: outW2, width: 720, height: 1280, fps: 60, duration: 4,
+      segmentSeconds: 2, workers: 2, preset: 'fast', audio: 'auto'
+    });
+    assert.equal(r1.audio, true);
+    assert.equal(r2.audio, true);
+    assert.equal(r1.audioTrack?.codec, 'mp4a');
+    assert.equal(r1.audioTrack?.sampleRate, 48000);
+    assert.equal(r1.audioTrack?.channels, 2);
+    if (caps.nvencAvailable) {
+      assert.equal(r1.muxer, 'direct-stream', 'audio pass-through must stay on zero-FFmpeg direct-stream muxer');
+      assert.equal(r2.muxer, 'direct-stream');
+    }
+    assert.equal(sha256File(outW2), sha256File(outW1), 'audio-muxed MP4 must be byte-identical across workers=1 vs workers=2');
+
+    // Decode full audio+video with ffmpeg -v error (must exit 0 with no errors)
+    const dec = spawnSync(ffmpegBin, ['-v', 'error', '-i', outW2, '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(dec.status, 0, `ffmpeg decode failed: ${dec.stderr}`);
+    assert.equal((dec.stderr || '').trim(), '', `unexpected ffmpeg decode warnings: ${dec.stderr}`);
+
+    if (hasFfprobe) {
+      const pr = spawnSync(ffprobeBin, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', outW2], { encoding: 'utf8', windowsHide: true });
+      assert.equal(pr.status, 0);
+      const parsed = JSON.parse(pr.stdout);
+      const vStream = parsed.streams.find((s) => s.codec_type === 'video');
+      const aStream = parsed.streams.find((s) => s.codec_type === 'audio');
+      assert.ok(vStream && vStream.codec_name === 'h264');
+      assert.ok(aStream && aStream.codec_name === 'aac');
+      assert.equal(Number(aStream.sample_rate), 48000);
+      assert.equal(Number(aStream.channels), 2);
+      assert.ok(Math.abs(Number(aStream.duration) - 4.0) < 0.05, `audio duration must match 4.0 s (got ${aStream.duration})`);
+    }
+
+    // audio: 'auto' on page with no <video>/<audio> gracefully emits video-only MP4
+    const outNoAud = path.join(tmpDir, 'audio-dom-none.mp4');
+    const rNo = await render({ entry: domHtml, output: outNoAud, width: W, height: H, fps: FPS, duration: 1, workers: 1, audio: 'auto' });
+    assert.equal(rNo.audio, false);
+
+    // Explicit audio path on dom-motion + x264 fallback with audio
+    const outExplicit = path.join(tmpDir, 'audio-dom-explicit.mp4');
+    const rExp = await render({ entry: domHtml, output: outExplicit, width: W, height: H, fps: FPS, duration: 2, workers: 1, encoder: 'x264', audio: reelMp4 });
+    assert.equal(rExp.audio, true);
+    const decExp = spawnSync(ffmpegBin, ['-v', 'error', '-i', outExplicit, '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(decExp.status, 0, `x264+audio decode failed: ${decExp.stderr}`);
+    if (hasFfprobe) {
+      const pr = spawnSync(ffprobeBin, ['-v', 'error', '-show_streams', '-of', 'json', outExplicit], { encoding: 'utf8', windowsHide: true });
+      const parsed = JSON.parse(pr.stdout);
+      assert.ok(parsed.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+    }
+
+    // CLI --audio smoke check
+    const outCli = path.join(tmpDir, 'audio-cli.mp4');
+    const cli = spawnSync(process.execPath, [
+      path.join(repoRoot, 'dist', 'cli.js'), 'render', reelHtml,
+      '-o', outCli, '--width', '360', '--height', '640', '--fps', '30', '--duration', '2',
+      '--workers', '1', '--preset', 'fast', '--audio'
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.equal(cli.status, 0, `CLI --audio failed: ${cli.stderr}`);
+    assert.match(cli.stdout, /audio=mp4a/);
+  });
 });

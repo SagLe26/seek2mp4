@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, getGpuCapabilities, patchFaststartHeader, render, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFfmpegArgs, buildFmp4InitSegment, buildFmp4MediaSegment, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -531,5 +531,163 @@ describe('resolveSegmentSeconds', () => {
     assert.throws(() => resolveSegmentSeconds(-1, 1, 1), /segmentSeconds/);
     assert.throws(() => resolveSegmentSeconds(Number.NaN, 1, 1), /segmentSeconds/);
     assert.throws(() => resolveSegmentSeconds('fast', 1, 1), /segmentSeconds/);
+  });
+});
+
+describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x264)', () => {
+  it('follows auto priority chain nvenc -> qsv -> amf -> x264 without redundant probes', () => {
+    let calls = [];
+    const r1 = resolveEncoderChoice('auto', {
+      hasNativeNvenc: () => { calls.push('nativeNvenc'); return true; },
+      probeNvenc: () => { calls.push('nvenc'); return false; },
+      probeQsv: () => { calls.push('qsv'); return false; },
+      probeAmf: () => { calls.push('amf'); return false; }
+    });
+    assert.equal(r1.encoder, 'nvenc');
+    assert.deepEqual(calls, ['nativeNvenc']);
+
+    calls = [];
+    const r2 = resolveEncoderChoice('auto', {
+      hasNativeNvenc: () => { calls.push('nativeNvenc'); return false; },
+      probeNvenc: () => { calls.push('nvenc'); return false; },
+      probeQsv: () => { calls.push('qsv'); return true; },
+      probeAmf: () => { calls.push('amf'); return true; }
+    });
+    assert.equal(r2.encoder, 'qsv');
+    assert.match(r2.fallbackNote || '', /QuickSync|h264_qsv/i);
+    assert.deepEqual(calls, ['nativeNvenc', 'nvenc', 'qsv']);
+
+    calls = [];
+    const r3 = resolveEncoderChoice('auto', {
+      hasNativeNvenc: () => { calls.push('nativeNvenc'); return false; },
+      probeNvenc: () => { calls.push('nvenc'); return false; },
+      probeQsv: () => { calls.push('qsv'); return false; },
+      probeAmf: () => { calls.push('amf'); return true; }
+    });
+    assert.equal(r3.encoder, 'amf');
+    assert.match(r3.fallbackNote || '', /AMF|h264_amf/i);
+    assert.deepEqual(calls, ['nativeNvenc', 'nvenc', 'qsv', 'amf']);
+
+    calls = [];
+    const r4 = resolveEncoderChoice('auto', {
+      hasNativeNvenc: () => { calls.push('nativeNvenc'); return false; },
+      probeNvenc: () => { calls.push('nvenc'); return false; },
+      probeQsv: () => { calls.push('qsv'); return false; },
+      probeAmf: () => { calls.push('amf'); return false; }
+    });
+    assert.equal(r4.encoder, 'x264');
+    assert.match(r4.fallbackNote || '', /libx264/);
+
+    calls = [];
+    const rX = resolveEncoderChoice('x264', {
+      hasNativeNvenc: () => { calls.push('nativeNvenc'); return true; },
+      probeNvenc: () => { calls.push('nvenc'); return true; },
+      probeQsv: () => { calls.push('qsv'); return true; },
+      probeAmf: () => { calls.push('amf'); return true; }
+    });
+    assert.equal(rX.encoder, 'x264');
+    assert.deepEqual(calls, []);
+  });
+
+  it('validates explicit qsv / amf choices cleanly', () => {
+    const okQsv = resolveEncoderChoice('qsv', {
+      hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => true, probeAmf: () => false
+    });
+    assert.equal(okQsv.encoder, 'qsv');
+    assert.throws(() => resolveEncoderChoice('qsv', {
+      hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => false, probeAmf: () => false
+    }), /h264_qsv/i);
+
+    const okAmf = resolveEncoderChoice('amf', {
+      hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => false, probeAmf: () => true
+    });
+    assert.equal(okAmf.encoder, 'amf');
+    assert.throws(() => resolveEncoderChoice('amf', {
+      hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => false, probeAmf: () => false
+    }), /h264_amf/i);
+  });
+
+  it('builds correct FFmpeg BT.709 args for nvenc, qsv, amf, and x264 across presets', () => {
+    const qsvFast = buildFfmpegArgs('ffmpeg', 1920, 1080, 60, 'qsv', 16, 18, 'out.mp4', 'fast');
+    assert.ok(qsvFast.includes('h264_qsv'));
+    assert.equal(qsvFast[qsvFast.indexOf('-preset') + 1], 'veryfast');
+    assert.equal(qsvFast[qsvFast.indexOf('-global_quality') + 1], '16');
+    assert.equal(qsvFast[qsvFast.indexOf('-look_ahead') + 1], '0');
+    assert.equal(qsvFast[qsvFast.indexOf('-bf') + 1], '0');
+    assert.equal(qsvFast[qsvFast.lastIndexOf('-pix_fmt') + 1], 'nv12');
+    assert.equal(qsvFast[qsvFast.lastIndexOf('-color_primaries') + 1], 'bt709');
+
+    const amfQual = buildFfmpegArgs('ffmpeg', 1920, 1080, 60, 'amf', 15, 18, 'out.mp4', 'quality');
+    assert.ok(amfQual.includes('h264_amf'));
+    assert.equal(amfQual[amfQual.indexOf('-quality') + 1], 'quality');
+    assert.equal(amfQual[amfQual.indexOf('-rc') + 1], 'cqp');
+    assert.equal(amfQual[amfQual.indexOf('-qp_i') + 1], '15');
+    assert.equal(amfQual[amfQual.indexOf('-qp_p') + 1], '15');
+    assert.equal(amfQual[amfQual.indexOf('-bf') + 1], '0');
+    assert.equal(amfQual[amfQual.lastIndexOf('-pix_fmt') + 1], 'yuv420p');
+
+    const nvFast = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'fast');
+    assert.equal(nvFast[nvFast.indexOf('-preset') + 1], 'p1');
+    const nvQual = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'quality');
+    assert.equal(nvQual[nvQual.indexOf('-preset') + 1], 'p6');
+  });
+});
+
+describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => {
+  it('extracts and trims AAC audio directly from examples/motion-reel/reel.mp4 without FFmpeg', () => {
+    const reelMp4 = path.join(root, 'examples', 'motion-reel', 'reel.mp4');
+    const track = extractMp4AudioTrack(reelMp4, 4);
+    assert.ok(track, 'must extract audio track from reel.mp4');
+    assert.equal(track.codec, 'mp4a');
+    assert.equal(track.sampleRate, 48000);
+    assert.equal(track.channels, 2);
+    assert.equal(track.primingDelay, 1024);
+    assert.ok(track.sampleSizes.length >= 188 && track.sampleSizes.length <= 190, `expected ~189 AAC frames for 4 s, got ${track.sampleSizes.length}`);
+    assert.ok(track.mdat.length > 50000);
+
+    // Auto-discovery from HTML entry
+    const autoTrack = resolveAudioTrackForEntry('auto', path.join(root, 'examples', 'motion-reel', 'index.html'), 4);
+    assert.ok(autoTrack);
+    assert.equal(autoTrack.mdat.equals(track.mdat), true, 'auto-discovered audio bytes must match direct extraction');
+
+    // Graceful null for pages without local audio/video
+    const noneFound = resolveAudioTrackForEntry('auto', path.join(root, 'examples', 'dom-motion.html'), 2);
+    assert.equal(noneFound, null);
+    assert.equal(resolveAudioTrackForEntry('none', path.join(root, 'examples', 'motion-reel', 'index.html'), 4), null);
+    assert.throws(() => resolveAudioTrackForEntry(path.join(root, 'examples', 'does-not-exist.mp4'), path.join(root, 'examples', 'dom-motion.html'), 2), /Audio file not found/);
+  });
+
+  it('writes +faststart MP4 with both vide and soun tracks via writeFaststartMp4()', () => {
+    const reelMp4 = path.join(root, 'examples', 'motion-reel', 'reel.mp4');
+    const audioTrack = extractMp4AudioTrack(reelMp4, 1);
+    assert.ok(audioTrack);
+    const sps = Buffer.from([0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50]);
+    const pps = Buffer.from([0x68, 0xee, 0x3c, 0x80]);
+    const fakeFrame = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x04]), Buffer.from([0x65, 0x88, 0x84, 0x21])]);
+    const seg = { sps, pps, mdat: fakeFrame, sampleSizes: [fakeFrame.length], syncSamples: [1] };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-unit-aud-'));
+    try {
+      const outPath = path.join(dir, 'with-audio.mp4');
+      const written = writeFaststartMp4({ width: 320, height: 180, fps: 30, segments: [seg], outputPath: outPath, audioTrack });
+      const buf = fs.readFileSync(outPath);
+      assert.equal(buf.length, written);
+      const topBoxes = [];
+      for (let o = 0; o + 8 <= buf.length;) {
+        const sz = buf.readUInt32BE(o);
+        topBoxes.push(buf.subarray(o + 4, o + 8).toString('ascii'));
+        o += sz;
+      }
+      assert.deepEqual(topBoxes, ['ftyp', 'moov', 'mdat']);
+      assert.ok(buf.includes(Buffer.from('vide', 'ascii')));
+      assert.ok(buf.includes(Buffer.from('soun', 'ascii')));
+      assert.ok(buf.includes(Buffer.from('mp4a', 'ascii')));
+      assert.ok(buf.includes(Buffer.from('elst', 'ascii')));
+      // Reserve size grows cleanly when audio is present
+      const rNo = computeFaststartReserve({ totalFrames: 240, segmentCount: 2 });
+      const rYes = computeFaststartReserve({ totalFrames: 240, segmentCount: 2, audioSamples: audioTrack.sampleSizes.length, audioStsdBytes: audioTrack.stsdBox.length });
+      assert.ok(rYes >= rNo && rYes % 4096 === 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

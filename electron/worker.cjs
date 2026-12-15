@@ -746,32 +746,44 @@ async function runWorkerSlot(slotId) {
     })()`);
   };
 
-  const resetCompositorForNextSegment = async () => {
+  // Seek the DOM to the incoming segment start time t0 BEFORE tearing down and rebuilding
+  // compositor layers (display:none -> display:prev). Otherwise Chromium re-creates GPU layers
+  // using stale transforms from the end of the previous segment, snapping subpixel tile/text
+  // rasterization differently between warm run 1 (segSeq===0) and warm run 2+ (segSeq>=1).
+  const resetCompositorForNextSegment = async (t0) => {
+    const hasT0 = t0 !== undefined;
+    const seekArg = !hasT0 ? '' : (Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0)));
+    const preSeek = hasT0 ? `if (typeof window.seek === 'function') await Promise.resolve(window.seek(${seekArg}));` : '';
     if (atlas) {
-      // Same reset as below, for the host page and every cell.
-      await wc.executeJavaScript(`(() => new Promise((res) => {
-        const bodies = [document.body, ...window.__atlasCells.map((f) => f.contentDocument && f.contentDocument.body)]
-          .filter(Boolean);
+      await wc.executeJavaScript(`(async () => {
         if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
-        const prev = bodies.map((b) => b.style.display);
-        for (const b of bodies) { b.style.display = 'none'; void b.offsetHeight; }
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          bodies.forEach((b, i) => { b.style.display = prev[i]; void b.offsetHeight; });
-          res(1);
-        }));
-      }))()`);
+        ${preSeek}
+        await new Promise((res) => {
+          const bodies = [document.body, ...window.__atlasCells.map((f) => f.contentDocument && f.contentDocument.body)]
+            .filter(Boolean);
+          const prev = bodies.map((b) => b.style.display);
+          for (const b of bodies) { b.style.display = 'none'; void b.offsetHeight; }
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            bodies.forEach((b, i) => { b.style.display = prev[i]; void b.offsetHeight; });
+            res(1);
+          }));
+        });
+      })()`);
       return;
     }
-    await wc.executeJavaScript(`(() => new Promise((res) => {
-      const body = document.body;
+    await wc.executeJavaScript(`(async () => {
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
-      const prev = body ? body.style.display : '';
-      if (body) { body.style.display = 'none'; void body.offsetHeight; }
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (body) { body.style.display = prev; void body.offsetHeight; }
-        res(1);
-      }));
-    }))()`);
+      ${preSeek}
+      await new Promise((res) => {
+        const body = document.body;
+        const prev = body ? body.style.display : '';
+        if (body) { body.style.display = 'none'; void body.offsetHeight; }
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (body) { body.style.display = prev; void body.offsetHeight; }
+          res(1);
+        }));
+      });
+    })()`);
   };
 
   const wantMemMetrics = process.env.SEEK2MP4_MEM_METRICS === '1';
@@ -948,12 +960,6 @@ async function runWorkerSlot(slotId) {
       throw new Error('seek2mp4 accumulator __beginSegment failed: ' + (beginRes?.error || 'unknown error'));
     }
 
-    const firstSegment = segSeq === 0;
-    if (!firstSegment) {
-      await withFrameTimeout(resetCompositorForNextSegment(), 'segment reset');
-    }
-    segSeq++;
-
     // Atlas: step i shows cells consecutive timestamps (subframes or temporal frames).
     // For Temporal Frame Atlas, pad the final paint with the last valid timestamp when not divisible by cells.
     let runTimes = segTimes;
@@ -966,6 +972,12 @@ async function runWorkerSlot(slotId) {
         return g;
       });
     }
+
+    const firstSegment = segSeq === 0;
+    if (runTimes.length > 0) {
+      await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
+    }
+    segSeq++;
     if (segTimes.length > 0 && firstSegment) {
       const prevTurn = firstWarmupTurn;
       let endTurn = null;

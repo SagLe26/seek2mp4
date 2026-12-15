@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { render, renderStream, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
+import { render, renderStream, type AudioOption, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
@@ -43,8 +43,9 @@ Render options:
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
                               frames (Temporal Frame Atlas with --subframes 1 / --nvof) per paint
                               (local files only; slower on <video> pages)
-  --encoder <mode>            auto | nvenc | x264 (default: auto)
-  --preset <mode>             NVENC preset: fast | balanced | quality (default: balanced)
+  --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
+  --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
+  --audio [auto|none|<path>]  Pass-through mux AAC/MP4 audio without FFmpeg (default: none; bare --audio = auto)
   --qp <n>                    NVENC constqp value (default: 14)
   --crf <n>                   x264 CRF value (default: 16)
   --ffmpeg <path>             Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
@@ -98,6 +99,7 @@ function parseArgs(argv: string[]) {
   let encoder: EncoderChoice | undefined;
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
+  let audio: AudioOption | undefined;
   let qp: number | undefined;
   let crf: number | undefined;
   let ffmpegPath: string | undefined;
@@ -130,6 +132,15 @@ function parseArgs(argv: string[]) {
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
+    else if (a === '--audio') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-') && (next === 'auto' || next === 'none' || Boolean(entry) || /\.(?:mp4|m4a|mov|aac)$/i.test(next))) {
+        audio = argv[++i];
+      } else {
+        audio = 'auto';
+      }
+    }
+    else if (a.startsWith('--audio=')) { audio = a.slice('--audio='.length); }
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
@@ -146,7 +157,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas, daemon, chunkFrames };
+  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, daemon, chunkFrames };
 }
 
 function printStats(res: RenderResult): void {
@@ -233,9 +244,10 @@ async function main(): Promise<void> {
     const kb = (res.outputBytes / 1024).toFixed(1);
     const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
     const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';
+    const audioInfo = res.audio ? `, audio=${res.audioTrack?.codec ?? 'mp4a'}` : '';
     console.log(
       `Rendered ${res.frames} frames (${res.segments} segment${res.segments === 1 ? '' : 's'}, `
-      + `${res.workers} worker${res.workers === 1 ? '' : 's'}, ${res.encoder}${nvInfo}${blurInfo}) -> ${opts.output} `
+      + `${res.workers} worker${res.workers === 1 ? '' : 's'}, ${res.encoder}${nvInfo}${blurInfo}${audioInfo}) -> ${opts.output} `
       + `(${kb} KB in ${(res.wallMs / 1000).toFixed(2)}s)`
     );
     if (opts.stats) printStats(res);

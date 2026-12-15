@@ -20,11 +20,13 @@ import {
   buildFmp4MediaSegment,
   buildFmp4MediaSegmentParts,
   computeFaststartReserve,
+  extractMp4AudioTrack,
   patchFaststartHeader,
   resolveMp4Timescale,
   writeFaststartMp4,
   type AvccSegment,
-  type AvccSegmentMeta
+  type AvccSegmentMeta,
+  type ExtractedAudioTrack
 } from './mp4-muxer.js';
 import {
   createPersistentPool,
@@ -37,11 +39,21 @@ import {
   type SegmentStats
 } from './pool.js';
 
-export type EncoderChoice = 'auto' | 'nvenc' | 'x264';
+export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes';
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
-export type ResolvedEncoder = 'nvenc' | 'x264';
+export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'x264';
+export type AudioOption = 'none' | 'auto' | (string & {});
+
+export interface AudioTrackSummary {
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  samples: number;
+  bytes: number;
+  sourcePath?: string;
+}
 export type OutputFormat = 'mp4' | 'fmp4';
 /**
  * Segment length in seconds, or "auto": one segment per worker for MP4 file renders
@@ -95,8 +107,10 @@ export interface RenderOptions {
   encoder?: EncoderChoice;
   /** Output container format: "mp4" (+faststart, default) or "fmp4" (fragmented streaming MP4). */
   format?: OutputFormat;
-  /** NVENC speed/quality preset: "balanced" (P4 HQ+AQ, default), "fast" (P1 peak FPS), or "quality" (P6 HQ+AQ). */
+  /** Hardware speed/quality preset: "balanced" (default), "fast" (peak FPS), or "quality". */
   preset?: NvencPreset;
+  /** Audio pass-through muxing: "none" (default), "auto" (detect local <video>/<audio> MP4), or explicit .mp4/.m4a path. */
+  audio?: AudioOption;
   qp?: number;
   crf?: number;
   ffmpegPath?: string;
@@ -115,6 +129,10 @@ export interface RenderResult {
   nvencEngines: number;
   segments: number;
   workers: number;
+  /** True if an audio track was muxed into the output MP4. */
+  audio?: boolean;
+  /** Metadata of the muxed audio track, when present. */
+  audioTrack?: AudioTrackSummary;
   /** GPU renderer string of the device that captured the frames. */
   gpuRenderer: string;
   /** Per-segment timings and counters, in segment order. */
@@ -148,6 +166,7 @@ export interface RendererJobOptions {
   format?: OutputFormat;
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
+  audio?: AudioOption;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
 }
@@ -225,8 +244,11 @@ function validateOptions(opts: RenderOptions): void {
     throw new Error(`Invalid preset (${preset}): must be "fast", "balanced", or "quality".`);
   }
   const enc = opts.encoder ?? 'auto';
-  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'x264') {
-    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", or "x264".`);
+  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'qsv' && enc !== 'amf' && enc !== 'x264') {
+    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", or "x264".`);
+  }
+  if (opts.audio !== undefined && (typeof opts.audio !== 'string' || !opts.audio.trim())) {
+    throw new Error('Invalid audio option: expected "none", "auto", or a path to an MP4/M4A file.');
   }
 }
 
@@ -339,7 +361,81 @@ export function probeNvenc(ffmpegBin: string): boolean {
   }
 }
 
-function buildFfmpegArgs(
+export function probeQsv(ffmpegBin: string): boolean {
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.04',
+        '-frames:v', '1', '-pix_fmt', 'nv12', '-c:v', 'h264_qsv',
+        '-global_quality', '18', '-look_ahead', '0', '-bf', '0', '-f', 'null', '-'
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 10000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function probeAmf(ffmpegBin: string): boolean {
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.04',
+        '-frames:v', '1', '-pix_fmt', 'yuv420p', '-c:v', 'h264_amf',
+        '-rc', 'cqp', '-qp_i', '14', '-qp_p', '14', '-bf', '0', '-f', 'null', '-'
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 10000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface EncoderProbes {
+  hasNativeNvenc: () => boolean;
+  probeNvenc: () => boolean;
+  probeQsv: () => boolean;
+  probeAmf: () => boolean;
+}
+
+/**
+ * Resolves an EncoderChoice using the priority chain:
+ *   auto: native NVENC -> ffmpeg h264_nvenc -> Intel QuickSync (h264_qsv) -> AMD AMF (h264_amf) -> libx264.
+ */
+export function resolveEncoderChoice(
+  choice: EncoderChoice,
+  probes: EncoderProbes
+): { encoder: ResolvedEncoder; fallbackNote?: string } {
+  if (choice === 'auto') {
+    if (probes.hasNativeNvenc() || probes.probeNvenc()) return { encoder: 'nvenc' };
+    if (probes.probeQsv()) {
+      return { encoder: 'qsv', fallbackNote: 'seek2mp4: h264_nvenc unavailable, using Intel QuickSync (h264_qsv).' };
+    }
+    if (probes.probeAmf()) {
+      return { encoder: 'amf', fallbackNote: 'seek2mp4: h264_nvenc/h264_qsv unavailable, using AMD AMF (h264_amf).' };
+    }
+    return { encoder: 'x264', fallbackNote: 'seek2mp4: hardware H.264 encoders (nvenc/qsv/amf) unavailable, falling back to libx264.' };
+  }
+  if (choice === 'qsv') {
+    if (!probes.probeQsv()) {
+      throw new Error('Encoder "qsv" (h264_qsv) is unavailable on this machine (requires Intel GPU/iGPU with QuickSync driver).');
+    }
+    return { encoder: 'qsv' };
+  }
+  if (choice === 'amf') {
+    if (!probes.probeAmf()) {
+      throw new Error('Encoder "amf" (h264_amf) is unavailable on this machine (requires AMD GPU with Adrenalin/AMF runtime).');
+    }
+    return { encoder: 'amf' };
+  }
+  return { encoder: choice };
+}
+
+export function buildFfmpegArgs(
   ffmpegBin: string,
   width: number,
   height: number,
@@ -347,85 +443,127 @@ function buildFfmpegArgs(
   encoder: ResolvedEncoder,
   qp: number,
   crf: number,
-  outputPath: string
+  outputPath: string,
+  preset: NvencPreset = 'balanced'
 ): string[] {
   const inputArgs = [
     ffmpegBin,
-    '-v', 'error',
-    '-y',
-    '-f', 'rawvideo',
-    '-pix_fmt', 'yuv420p',
-    '-s:v', `${width}x${height}`,
-    '-r', String(fps),
-    '-color_range', 'tv',
-    '-colorspace', 'bt709',
-    '-color_primaries', 'bt709',
-    '-color_trc', 'bt709',
+    '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+    '-s:v', `${width}x${height}`, '-r', String(fps),
+    '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
     '-i', 'pipe:0'
   ];
 
-  const codecArgs = encoder === 'nvenc'
-    ? [
-        '-c:v', 'h264_nvenc',
-        '-preset', 'p4',
-        '-tune', 'hq',
-        '-rc', 'constqp',
-        '-qp', String(qp),
-        '-spatial-aq', '1',
-        '-aq-strength', '1'
-      ]
-    : [
-        '-c:v', 'libx264',
-        '-preset', 'medium',
-        '-crf', String(crf),
-        '-threads', '2'
-      ];
+  let codecArgs: string[];
+  let outPixFmt = 'yuv420p';
+  if (encoder === 'nvenc') {
+    codecArgs = [
+      '-c:v', 'h264_nvenc',
+      '-preset', preset === 'fast' ? 'p1' : preset === 'quality' ? 'p6' : 'p4',
+      '-tune', 'hq', '-rc', 'constqp', '-qp', String(qp),
+      '-spatial-aq', '1', '-aq-strength', '1'
+    ];
+  } else if (encoder === 'qsv') {
+    const qsvPreset = preset === 'fast' ? 'veryfast' : preset === 'quality' ? 'veryslow' : 'medium';
+    codecArgs = [
+      '-c:v', 'h264_qsv', '-preset', qsvPreset,
+      '-global_quality', String(qp), '-look_ahead', '0', '-bf', '0'
+    ];
+    outPixFmt = 'nv12';
+  } else if (encoder === 'amf') {
+    const amfQuality = preset === 'fast' ? 'speed' : preset === 'quality' ? 'quality' : 'balanced';
+    codecArgs = [
+      '-c:v', 'h264_amf', '-quality', amfQuality,
+      '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
+    ];
+  } else {
+    codecArgs = ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf), '-threads', '2'];
+  }
 
   return [
-    ...inputArgs,
-    ...codecArgs,
-    '-pix_fmt', 'yuv420p',
-    '-colorspace', 'bt709',
-    '-color_primaries', 'bt709',
-    '-color_trc', 'bt709',
-    '-color_range', 'tv',
-    '-movflags', '+faststart',
-    outputPath
+    ...inputArgs, ...codecArgs,
+    '-pix_fmt', outPixFmt, '-colorspace', 'bt709', '-color_primaries', 'bt709',
+    '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', outputPath
   ];
 }
 
-async function concatRawH264ToMp4(ffmpegBin: string, h264Paths: string[], outputPath: string, fps: number): Promise<void> {
+function summarizeAudioTrack(track: ExtractedAudioTrack | null): AudioTrackSummary | undefined {
+  if (!track) return undefined;
+  return {
+    codec: track.codec, sampleRate: track.sampleRate, channels: track.channels,
+    samples: track.sampleSizes.length, bytes: track.mdat.length,
+    ...(track.sourcePath ? { sourcePath: track.sourcePath } : {})
+  };
+}
+
+export function resolveAudioTrackForEntry(
+  audio: AudioOption | undefined,
+  entry: string,
+  durationSec: number
+): ExtractedAudioTrack | null {
+  if (!audio || audio === 'none') return null;
+  if (audio === 'auto') {
+    let htmlPath: string | null = null;
+    if (/^file:\/\//i.test(entry)) {
+      try { htmlPath = fileURLToPath(entry); } catch { htmlPath = null; }
+    } else if (!/^https?:\/\//i.test(entry)) {
+      htmlPath = path.resolve(entry);
+    }
+    if (!htmlPath || !fs.existsSync(htmlPath)) return null;
+    const st = fs.statSync(htmlPath);
+    if (!st.isFile() || st.size > 2 * 1024 * 1024) return null;
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    const dir = path.dirname(htmlPath);
+    const re = /<(?:video|audio|source)\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+    const seen = new Set<string>();
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      const rawSrc = (m[1] || m[2] || m[3] || '').trim();
+      if (!rawSrc || /^(?:https?:|data:|blob:|#)/i.test(rawSrc)) continue;
+      const clean = rawSrc.split(/[?#]/)[0];
+      let decoded = clean;
+      try { decoded = decodeURIComponent(clean); } catch {}
+      const candidate = path.resolve(dir, decoded);
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      const track = extractMp4AudioTrack(candidate, durationSec);
+      if (track) return track;
+    }
+    return null;
+  }
+  const abs = path.resolve(audio);
+  if (!fs.existsSync(abs)) throw new Error(`Audio file not found: "${abs}".`);
+  const track = extractMp4AudioTrack(abs, durationSec);
+  if (!track) throw new Error(`No supported ISO-BMFF audio track (MP4/M4A/MOV) found in "${abs}".`);
+  return track;
+}
+
+async function concatRawH264ToMp4(
+  ffmpegBin: string,
+  h264Paths: string[],
+  outputPath: string,
+  fps: number,
+  audioSourcePath?: string,
+  durationSec?: number
+): Promise<void> {
+  const audioArgs = audioSourcePath
+    ? [
+        '-i', audioSourcePath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy',
+        ...(durationSec && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : ['-shortest'])
+      ]
+    : ['-c:v', 'copy'];
   if (h264Paths.length === 1) {
     execFileSync(
       ffmpegBin,
-      [
-        '-v', 'error',
-        '-y',
-        '-f', 'h264',
-        '-r', String(fps),
-        '-i', h264Paths[0],
-        '-c:v', 'copy',
-        '-movflags', '+faststart',
-        outputPath
-      ],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, '-movflags', '+faststart', outputPath],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
     return;
   }
-  // Stream raw Annex-B .h264 segments directly into ffmpeg stdin (avoids writing a merged all.h264 temp copy).
   await new Promise<void>((resolve, reject) => {
     const proc = spawn(
       ffmpegBin,
-      [
-        '-v', 'error',
-        '-y',
-        '-f', 'h264',
-        '-r', String(fps),
-        '-i', 'pipe:0',
-        '-c:v', 'copy',
-        '-movflags', '+faststart',
-        outputPath
-      ],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, '-movflags', '+faststart', outputPath],
       { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
     );
     let stderr = '';
@@ -470,12 +608,14 @@ async function concatSegments(
   segmentStats: SegmentStats[],
   outputPath: string,
   tmpDir: string,
-  fps: number
+  fps: number,
+  audioSourcePath?: string,
+  durationSec?: number
 ): Promise<void> {
   fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
   const allRawH264 = segments.length > 0 && segments.every((s, idx) => Boolean(segmentStats[idx]?.rawH264 && s.rawH264Path));
   if (allRawH264) {
-    await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps);
+    await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps, audioSourcePath, durationSec);
     return;
   }
   const segmentPaths: string[] = [];
@@ -486,8 +626,22 @@ async function concatSegments(
     }
     segmentPaths.push(s.outputPath);
   }
+  const audioMuxArgs = audioSourcePath
+    ? [
+        '-i', audioSourcePath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy',
+        ...(durationSec && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : ['-shortest'])
+      ]
+    : ['-c', 'copy'];
   if (segmentPaths.length === 1) {
-    fs.copyFileSync(segmentPaths[0], outputPath);
+    if (!audioSourcePath) {
+      fs.copyFileSync(segmentPaths[0], outputPath);
+      return;
+    }
+    execFileSync(
+      ffmpegBin,
+      ['-v', 'error', '-y', '-i', segmentPaths[0], ...audioMuxArgs, '-movflags', '+faststart', outputPath],
+      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+    );
     return;
   }
   const listPath = path.join(tmpDir, 'concat.txt');
@@ -495,16 +649,7 @@ async function concatSegments(
   fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf8');
   execFileSync(
     ffmpegBin,
-    [
-      '-v', 'error',
-      '-y',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', listPath,
-      '-c', 'copy',
-      '-movflags', '+faststart',
-      outputPath
-    ],
+    ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, ...audioMuxArgs, '-movflags', '+faststart', outputPath],
     { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
   );
 }
@@ -560,6 +705,7 @@ function finalizeDirectMp4(params: {
   height: number;
   fps: number;
   outputPath: string;
+  audioTrack?: ExtractedAudioTrack | null;
 }): { muxer: 'direct-stream'; muxMs: number; outputBytes: number } {
   const tMux = performance.now();
   const addon = getNativeDirectAddon();
@@ -591,12 +737,30 @@ function finalizeDirectMp4(params: {
       cursor += addon.appendFilesToFile(params.outputPath, cursor, fileBatch);
     }
   }
+  let audioMdatOffset: bigint | undefined;
+  const audioTrack = params.audioTrack ?? undefined;
+  if (audioTrack && audioTrack.mdat.length > 0 && audioTrack.sampleSizes.length > 0) {
+    audioMdatOffset = BigInt(cursor);
+    const fd = fs.openSync(params.outputPath, 'r+');
+    try {
+      let off = 0;
+      while (off < audioTrack.mdat.length) {
+        const n = fs.writeSync(fd, audioTrack.mdat, off, audioTrack.mdat.length - off, cursor + off);
+        if (n <= 0) throw new Error('Short write while appending audio samples to direct MP4');
+        off += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    cursor += audioTrack.mdat.length;
+  }
   const metaList: AvccSegmentMeta[] = segs.map((s) => ({
     sps: s.sps, pps: s.pps, sampleSizes: s.sampleSizes, syncSamples: s.syncSamples, mdatBytes: s.mdatBytes
   }));
   const patched = patchFaststartHeader({
     outputPath: params.outputPath, reserveBytes: params.reserveBytes,
-    width: params.width, height: params.height, fps: params.fps, segments: metaList
+    width: params.width, height: params.height, fps: params.fps, segments: metaList,
+    ...(audioTrack ? { audioTrack, audioMdatOffset } : {})
   });
   return { muxer: 'direct-stream', muxMs: Math.round(performance.now() - tMux), outputBytes: patched.totalBytes };
 }
@@ -699,6 +863,7 @@ function buildSegments(params: {
   width: number;
   height: number;
   encoder: ResolvedEncoder;
+  preset: NvencPreset;
   qp: number;
   crf: number;
   ffmpegBin: string;
@@ -733,7 +898,7 @@ function buildSegments(params: {
       outputPath: segOut,
       ...(segH264 ? { rawH264Path: segH264 } : {}),
       ffmpegArgs: params.ffmpegBin
-        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf, segOut)
+        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf, segOut, params.preset)
         : []
     });
   }
@@ -747,6 +912,8 @@ async function muxOutput(params: {
   width: number;
   height: number;
   fps: number;
+  durationSec?: number;
+  audioTrack?: ExtractedAudioTrack | null;
   outputPath: string;
   tmpDir: string;
   ffmpegBin: string;
@@ -759,16 +926,17 @@ async function muxOutput(params: {
     && params.avccSegments.every((s) => Boolean(s && s.sps.length > 0 && s.pps.length > 0 && s.sampleSizes.length > 0));
   if (allInMemoryAvcc) {
     const outputBytes = writeFaststartMp4({
-      width: params.width,
-      height: params.height,
-      fps: params.fps,
-      segments: params.avccSegments as AvccSegment[],
-      outputPath: params.outputPath
+      width: params.width, height: params.height, fps: params.fps,
+      segments: params.avccSegments as AvccSegment[], outputPath: params.outputPath,
+      ...(params.audioTrack ? { audioTrack: params.audioTrack } : {})
     });
     return { muxer: 'native-mp4', muxMs: Math.round(performance.now() - tMux), outputBytes };
   }
   const ff = params.ffmpegBin || resolveFfmpeg(params.ffmpegPathOpt);
-  await concatSegments(ff, params.segments, params.segmentStats, params.outputPath, params.tmpDir, params.fps);
+  await concatSegments(
+    ff, params.segments, params.segmentStats, params.outputPath, params.tmpDir, params.fps,
+    params.audioTrack?.sourcePath, params.durationSec
+  );
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
@@ -806,23 +974,19 @@ function resolveRuntimeConfig(opts: {
     }
   }
 
-  let encoder: ResolvedEncoder;
   const encChoice = opts.encoder ?? 'auto';
-  if (encChoice === 'auto') {
-    if (hasNativeNvencFast()) {
-      encoder = 'nvenc';
-    } else {
-      if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
-      if (probeNvenc(ffmpegBin)) {
-        encoder = 'nvenc';
-      } else {
-        process.stderr.write('seek2mp4: h264_nvenc unavailable, falling back to libx264.\n');
-        encoder = 'x264';
-      }
-    }
-  } else {
-    encoder = encChoice;
-  }
+  const ensureFfmpeg = () => {
+    if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
+    return ffmpegBin;
+  };
+  const resolvedEnc = resolveEncoderChoice(encChoice, {
+    hasNativeNvenc: () => hasNativeNvencFast(),
+    probeNvenc: () => probeNvenc(ensureFfmpeg()),
+    probeQsv: () => probeQsv(ensureFfmpeg()),
+    probeAmf: () => probeAmf(ensureFfmpeg())
+  });
+  if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
+  const encoder: ResolvedEncoder = resolvedEnc.encoder;
 
   const estFrames = opts.estimatedFrames ?? Math.round(opts.fps * 15);
   const canMemoryMux = shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames);
@@ -845,6 +1009,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   validateOptions(options);
   const format: OutputFormat = options.format ?? 'mp4';
   if (format === 'fmp4') {
+    if (options.audio && options.audio !== 'none' && options.audio !== 'auto') {
+      throw new Error('Audio pass-through is not yet supported with format "fmp4".');
+    }
     const outPath = path.resolve(options.output);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const { stream, done } = renderStream(options);
@@ -876,6 +1043,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const electronBin = resolveElectronBinary();
   const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers);
   const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
+  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration);
 
   const outPath = path.resolve(options.output);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
@@ -884,7 +1052,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       duration: options.duration, fps: options.fps, segmentSeconds,
       blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
       width: options.width, height: options.height, encoder: rc.encoder,
-      qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
+      preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
     });
 
     const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
@@ -893,7 +1061,12 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     let directStream: DirectStreamConfig | undefined;
 
     if (useDirect) {
-      reserveBytes = computeFaststartReserve({ totalFrames, segmentCount: segments.length });
+      reserveBytes = computeFaststartReserve({
+        totalFrames, segmentCount: segments.length,
+        audioSamples: audioTrack?.sampleSizes.length,
+        audioStsdBytes: audioTrack?.stsdBox.length,
+        audioSttsEntries: audioTrack?.sttsEntries.length
+      });
       prepareDirectMp4File(outPath, reserveBytes);
       const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
       const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
@@ -933,12 +1106,13 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           headEndOffset: poolResult.headEndOffset,
           reserveBytes,
           width: options.width, height: options.height, fps: options.fps,
-          outputPath: outPath
+          outputPath: outPath, audioTrack
         });
       } else {
         muxRes = await muxOutput({
           avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
           width: options.width, height: options.height, fps: options.fps,
+          durationSec: totalFrames / options.fps, audioTrack,
           outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
         });
       }
@@ -959,6 +1133,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       nvencEngines: rc.detectedNvencEngines,
       segments: segments.length,
       workers: effectiveWorkers,
+      audio: Boolean(audioTrack),
+      ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
       gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
       segmentStats: poolResult.stats
     };
@@ -992,7 +1168,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         duration: options.duration, fps: options.fps, segmentSeconds,
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
-        qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir, useMemoryMux: true
+        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir, useMemoryMux: true
       });
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
@@ -1113,6 +1289,10 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.');
       const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
+      if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
+        throw new Error('Audio pass-through is not yet supported with format "fmp4".');
+      }
+      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       const outPath = path.resolve(job.output);
@@ -1122,7 +1302,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           duration: job.duration, fps: options.fps, segmentSeconds,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
           width: options.width, height: options.height, encoder: rc.encoder,
-          qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux
+          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
         let reserveBytes = 0;
@@ -1138,7 +1318,12 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             releaseShm: (names) => pool.releaseShm(names)
           });
         } else if (useDirect) {
-          reserveBytes = computeFaststartReserve({ totalFrames, segmentCount: segments.length });
+          reserveBytes = computeFaststartReserve({
+            totalFrames, segmentCount: segments.length,
+            audioSamples: audioTrack?.sampleSizes.length,
+            audioStsdBytes: audioTrack?.stsdBox.length,
+            audioSttsEntries: audioTrack?.sttsEntries.length
+          });
           prepareDirectMp4File(outPath, reserveBytes);
           const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
           const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
@@ -1162,12 +1347,13 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             muxRes = finalizeDirectMp4({
               directSegments: res.directSegments, headLastSegIndex: res.headLastSegIndex,
               headEndOffset: res.headEndOffset, reserveBytes,
-              width: options.width, height: options.height, fps: options.fps, outputPath: outPath
+              width: options.width, height: options.height, fps: options.fps, outputPath: outPath, audioTrack
             });
           } else {
             muxRes = await muxOutput({
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
               width: options.width, height: options.height, fps: options.fps,
+              durationSec: totalFrames / options.fps, audioTrack,
               outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath
             });
           }
@@ -1186,6 +1372,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           nvencEngines: rc.detectedNvencEngines,
           segments: segments.length,
           workers: Math.min(pool.workerCount, segments.length),
+          audio: Boolean(audioTrack),
+          ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
           gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
           segmentStats: res.stats
         };
@@ -1218,7 +1406,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             duration: job.duration, fps: options.fps, segmentSeconds,
             blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
             width: options.width, height: options.height, encoder: rc.encoder,
-            qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir: jobTmpDir, useMemoryMux: true
+            preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: '', tmpDir: jobTmpDir, useMemoryMux: true
           });
           const jobTag = crypto.randomBytes(6).toString('hex');
           const emitter = createFmp4LiveEmitter({
@@ -1290,3 +1478,5 @@ export {
 } from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';
 export { startDaemon, stopDaemon, getDaemonStatus, renderViaDaemon, type DaemonStatus } from './daemon.js';
+
+export { extractMp4AudioTrack, type ExtractedAudioTrack } from './mp4-muxer.js';
