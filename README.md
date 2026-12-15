@@ -281,6 +281,8 @@ try {
 
 ## Benchmarks
 
+How these numbers were reached (every bottleneck, the probe that exposed it, the fix, refuted hypotheses and the current silicon/software ceilings) is documented in [docs/PERFORMANCE-RESEARCH.md](docs/PERFORMANCE-RESEARCH.md) (Vietnamese).
+
 ### Self-benchmark (default workload)
 
 Run the built-in real-world benchmark (`examples/motion-reel/index.html`: 15 s of `1920x1080 @ 60 fps` = 900 frames combining an embedded H.264 `<video>`, synced scene-timeline DOM animations, and web fonts — rendered directly with zero changes to the page):

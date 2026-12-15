@@ -1,0 +1,657 @@
+# Nhật ký nghiên cứu hiệu năng seek2mp4: từ baseline tới Core v4.3
+
+Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
+
+Cách làm việc trong đợt này là một vòng lặp giữa người và agent: người dùng đưa trực giác ("chưa phải đáy", "core chưa direct", "dữ liệu còn bị chuyển qua lại"), agent biến trực giác đó thành giả thuyết đo được, dựng công cụ đo, rồi sửa. Gần như mọi bước nhảy lớn đều bắt đầu từ một lần người dùng không chịu tin kết luận "đã chạm trần".
+
+> Mọi số liệu đo trên **RTX 3060 Laptop 6 GB** (1 NVENC, 1 NVDEC, 1 OFA, GDDR6 336 GB/s, driver 610.74), **Ryzen 5 5600H** (6 nhân/12 luồng, 1 CCX), Windows 11, Electron 45.0.0. Một số lượt đo chạy khi GPU đang bị app khác dùng; những chỗ đó có ghi chú. Khi so trước/sau, hai bản luôn được chạy nối tiếp nhau trên cùng máy.
+
+---
+
+## Mục lục
+
+1. [Tóm tắt kết quả](#1-tóm-tắt-kết-quả)
+2. [Quy trình tìm bottleneck](#2-quy-trình-tìm-bottleneck) (phần quan trọng nhất)
+3. [Bộ công cụ đo](#3-bộ-công-cụ-đo)
+4. [Nhật ký từng vòng](#4-nhật-ký-từng-vòng)
+5. [Các giả thuyết đã bị bác bỏ](#5-các-giả-thuyết-đã-bị-bác-bỏ)
+6. [Các thay đổi không làm nhanh hơn](#6-các-thay-đổi-không-làm-nhanh-hơn)
+7. [Ranh giới hiện tại](#7-ranh-giới-hiện-tại)
+8. [Việc còn bỏ ngỏ](#8-việc-còn-bỏ-ngỏ)
+9. [Checklist khi phát triển tiếp](#9-checklist-khi-phát-triển-tiếp)
+10. [Phụ lục](#10-phụ-lục)
+
+---
+
+## 1. Tóm tắt kết quả
+
+### 1.1. Trước và sau
+
+| Workload | Đầu đợt | Hiện tại (tốt nhất) | Ghi chú |
+| --- | ---: | ---: | --- |
+| `dom-motion` 2 s, 1080×1920@60, `sub=8`, 1 worker | 12,08 s wall (10,66 ms/subframe)¹ | **1,37–1,41 s** (warm, 720 Hz) | Cùng cấu hình, blur thật 8 subframe |
+| Như trên, thêm `--atlas` | — | **0,58 s** (warm) | |
+| `dom-motion` 8 s, `sub=8`, 4 worker | 16,59 s wall¹ | 2,51 s (warm) / **0,72 s** với `--nvof` | NVOF là blur xấp xỉ, PSNR 47 dB so với `sub=8` |
+| `motion-reel` 15 s, 1920×1080@60, có `<video>` | không render được (trang không có `window.seek`); seek `<video>` thường ≈ 100 ms/frame ⇒ ~90 s | **1,455 s** (618,6 fps, warm, `--segment-seconds auto`) | NVENC đạt 100% trần D3D11 |
+| `dom-motion` 6 s không blur (360 frame) | Playwright 1 trình duyệt PNG: 79,18 s · 6 trình duyệt JPEG: 7,84 s | **0,54 s** (664 fps, warm) | Nhanh hơn 14,5–146,6× |
+| `dom-motion` 6 s có blur | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps) | Nhanh hơn 84× và chất lượng cao hơn |
+| Live fMP4, `motion-reel` 15 s | không có | 1,49 s, **TTFB 68 ms** | `--stream --chunk-frames 8` |
+
+¹ Đo lúc máy đang có app khác chiếm ~2,3 GB VRAM. Khi máy rảnh hơn, cùng workload đầu đợt mất 7,4–8,1 s wall.
+
+### 1.2. Giới hạn hiện tại (chi tiết ở [mục 7](#7-ranh-giới-hiện-tại))
+
+- `motion-reel` không blur: **NVENC 100%** trần thật. Muốn nhanh hơn phải có GPU nhiều nhân NVENC.
+- `dom-motion` không blur: **94,4%** trần NVENC; thêm worker không đổi wall time.
+- `dom-motion --nvof --preset fast`: **90–91%** trần NVENC, OFA 67–74%.
+- `dom-motion --nvof` preset `balanced`: **OFA 93%**, tức OFA là nút thắt.
+- Phần mềm còn lại: `VizCompositorThread` của Chromium đốt ~30% một nhân cho nhịp BeginFrame rỗng. Muốn bỏ phải vá Electron/Chromium.
+
+### 1.3. Các commit
+
+| Commit | Tên | Nội dung chính |
+| --- | --- | --- |
+| `a39fc17` | (gộp vòng 1–4) | Pipeline rAF, WebCodecs `<video>`, adapter, native D3D11 + Direct NVENC, NVOF, multi-NVENC, atlas |
+| `1b06540` | Direct HTML→MP4 | Muxer MP4 native, warm renderer, temporal atlas, preset NVENC |
+| `73f10e1` | TRUE Direct (Core v2) | Ghi thẳng ra file, SHM, fMP4 stream, device riêng mỗi engine, `gpuThread` |
+| `f89326f` | Core v3 | Bỏ IPC thừa, paint không chặn main thread, SHM ghi trực tiếp, CMAF, daemon, NVDEC native |
+| `d122901` | Core v4 | Đồng bộ GPU-GPU không chờ CPU, paint rate thích ứng, test determinism CI |
+| `536a663` | Core v4.1 | NVOF `fast` cho `--preset fast`, shader blur 517 → 105 µs, `--segment-seconds auto` |
+| `40b862f` | Core v4.2 | Dọn copy/khoá/syscall thừa (gần như không nhanh hơn, xem [mục 6](#6-các-thay-đổi-không-làm-nhanh-hơn)) |
+| `bd20270` | | Sửa lệch hash cold/warm, audio không cần FFmpeg, QSV/AMF |
+| `3342e55` | Core v4.3 | rAF theo nhu cầu, paint 720 Hz, bỏ `devMtx` trên đường nóng, đặt tên thread |
+
+---
+
+## 2. Quy trình tìm bottleneck
+
+Đây là phần khó nhất và dễ mất nhất. Mọi bước nhảy trong đợt này đều đi qua cùng một vòng lặp.
+
+### 2.1. Vòng lặp
+
+```
+ ┌─► 1. Nghi ngờ kết luận hiện tại ("đã chạm trần" thường là sai)
+ │   2. Biến nghi ngờ thành giả thuyết cụ thể, mỗi cái kèm:
+ │        - đo bằng gì
+ │        - nếu đúng thì số sẽ trông thế nào
+ │   3. Đo trước, sửa sau. Dựng công cụ đo nếu chưa có.
+ │   4. Phân loại từng giả thuyết: bác bỏ / đã ổn / mỏ vàng thật
+ │   5. Sửa mỏ vàng, có biến môi trường để bật lại đường cũ (A/B)
+ │   6. Kiểm chứng: SHA-256 trùng từng bit (w=1 với w=N, cold với warm),
+ │      npm test, PSNR nếu là thuật toán xấp xỉ
+ │   7. Đo lại bằng chính công cụ đã phát hiện ra vấn đề
+ │   8. Phản biện kết luận mới: chuỗi bằng chứng còn lỗ nào?
+ └───────────────────────────────────────────────────────────┘
+```
+
+Bước 8 quan trọng ngang bước 3. Ở vòng cuối, việc phản biện câu "đã đo đủ từ silicon tới Blink" tìm ra 4 chỗ sai trong báo cáo trước (xem [vòng 14](#vòng-14--khép-kín-chuỗi-bằng-chứng)).
+
+### 2.2. Mười hai mẫu suy luận đã tìm ra bottleneck
+
+Mỗi mẫu dưới đây đã thực sự tìm ra ít nhất một bottleneck trong đợt này.
+
+| # | Mẫu | Câu hỏi | Ví dụ trong đợt |
+| --- | --- | --- | --- |
+| 1 | **Thu nhỏ bài toán** | Giảm khối lượng việc 500 lần mà thời gian không đổi? Vậy đó là độ trễ đồng bộ, không phải thông lượng. | Trang 64×64 vẫn mất 5,39 ms/subframe, y như 1080×1920. Vậy 5–6 ms không phải raster mà là vòng chờ giữa các process. |
+| 2 | **Chạy tự do để tìm trần** | Bỏ hết cơ chế chờ thì thành phần này chạy nhanh tới đâu? Khoảng chênh với thực tế là phần do mình điều phối. | 1 cửa sổ chạy rAF tự do đạt 2,75 ms/subframe, trong khi vòng capture mất 6,5 ms. Khoảng chênh đó là do vòng stop-and-wait. |
+| 3 | **Đo trần silicon riêng** | Từng khối phần cứng một mình chạy được bao nhiêu? | NVENC trong VRAM: 373 fps (P4) / 499 fps (P1) ở vòng 3. Đo lại kỹ hơn ở vòng 14: 669–674 fps (D3D11), 746–749 fps (CUDA). |
+| 4 | **Chèn trễ để xem ai trên đường găng** | Cố ý thêm X ms vào một luồng, tổng thời gian có tăng không? | Thêm 0,3 ms vào main thread thì mỗi paint chậm thêm 0,16 ms ⇒ main thread quyết định ~½ tốc độ. Ở chế độ atlas thêm 1 ms không chậm đi ⇒ GPU mới là nút thắt. |
+| 5 | **Thêm worker xem có phẳng không** | Tăng nguồn cấp mà wall time không đổi ⇒ bên tiêu thụ đã bão hoà, không phải thiếu đầu vào. | `dom24` w=2/3/4: 2043/2044/2044 ms ⇒ NVENC bão hoà, không có "15% bị đói". |
+| 6 | **Đếm sự kiện so với số cần thiết** | Cần 960 paint mà Chromium chạy bao nhiêu `BeginMainFrame`? | 1.400 BMF cho 960 paint; atlas NVOF cần ~30 nhưng chạy 300. Có 1.800–4.320 IPC không ai đọc. |
+| 7 | **Đi theo một byte** | Từ lúc ra khỏi NVENC tới khi nằm trong file, byte đó bị copy mấy lần, qua mấy process? | 5 lần copy + TCP loopback + giữ toàn bộ video trong RAM ⇒ Core v2. |
+| 8 | **Đi theo một frame qua các luồng** | Ở đâu CPU đứng chờ GPU? | `Map()` đọc 8 pixel marker, spin `GetData`, `Map(1×1)` chờ OFA ⇒ Core v3/v4. |
+| 9 | **Gán CPU tới từng luồng rồi tới từng DLL** | "Browser 227% CPU" gồm những gì? | Driver NVIDIA `nvwgf2umx.dll` 35–59%, `msmpeg2vdec.dll` 16,5%, JS/IPC chỉ 17–21%. |
+| 10 | **Đo trong điều kiện production** | Micro-benchmark có cùng điều kiện với đường chạy thật không? | `Map()` trên texture nội bộ ở P0: 22 µs. Trên shared texture thật của Chromium: **375–636 µs**. |
+| 11 | **Cùng hệ quy chiếu khi so trần** | Trần đo bằng công cụ nào, nội dung nào? | "Chỉ đạt 85% trần" là sai vì trần lấy từ ffmpeg raw NV12. Đo đúng đường D3D11 thì đạt 100%. Nội dung có blur còn encode nhanh hơn nội dung sắc nét 29%. |
+| 12 | **Quét tham số thay vì đoán** | Giá trị tối ưu là bao nhiêu? | Đề xuất paint rate 72 Hz sẽ làm chậm 5,9×. Quét thực tế thì 720 Hz nhanh hơn 960 Hz 8,6% vì nhịp 960 Hz bị phách với thời gian paint 1,35 ms. |
+
+### 2.3. Thang các tầng đo
+
+Trực giác "vẫn còn gì đó" của người dùng thường có nghĩa là đang có một tầng chưa đo. Đợt này đi lần lượt từ trên xuống:
+
+| Tầng | Công cụ đã dùng | Trạng thái |
+| --- | --- | --- |
+| Application (wall time từng chặng) | Mốc thời gian gắn tạm, `--stats` | Đã đo |
+| Engine (worker, pool, SHM, mux) | Counter trong native, log segment | Đã đo |
+| Chromium compositor / IPC | Perfetto trace, `app.getGPUFeatureStatus()`, CDP | Đã đo |
+| D3D11 driver call | Micro-benchmark C++ (`cl /O2`), timer quanh từng lệnh | Đã đo |
+| Shader | `D3D11_QUERY_TIMESTAMP`, `fxc /O3 /Fc` | Đã đo |
+| Xung nhịp / nhiệt / điện | `nvidia-smi --query-gpu ... -l` | Đã đo (0% throttle) |
+| DPC/ISR, HAGS | Counter PDH của kernel, registry `HwSchMode` | Đã đo |
+| Silicon NVENC/OFA/NVDEC | `nvidia-smi dmon` (cột `enc`, `dec`, `ofa`), benchmark NVENC/OFA thuần | Đã đo |
+| Luồng / DLL | `GetThreadTimes`, `NtQueryInformationThread` (địa chỉ bắt đầu → DLL), `GetThreadDescription` | Đã đo |
+| WDDM kernel driver, firmware NVIDIA | — | Không đo được (độc quyền) |
+
+Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được thay bằng GPU timestamp và đọc DXBC; tầng DPC thay bằng counter PDH. Nếu có Nsight thì đó là bước tiếp theo để xác nhận các kết luận ở tầng shader và OFA.
+
+### 2.4. Quy tắc rút ra
+
+1. **"Đã chạm trần" phải đi kèm con số trần và cách đo trần.** Câu "Chromium giới hạn ~5 ms/subframe" ở đầu đợt sai, và sai nhiều lần sau đó.
+2. **Busy % không phải là thông lượng.** `ENC 99%` chỉ có nghĩa là engine đang bận; phải so fps thực tế với trần đo cùng đường đi.
+3. **Micro-benchmark phải tái tạo đúng điều kiện production** (texture chia sẻ giữa process, mức xung GPU P0 hay P8, có Chromium đang raster hay không).
+4. **`nvidia-smi utilization.memory = 100%` là % thời gian bộ điều khiển bộ nhớ có giao dịch, không phải % băng thông.** "96,4% GDDR6" chỉ đúng trong 35 µs shader chạy; cả frame chỉ dùng 6–12% băng thông đỉnh.
+5. **Tổng cộng dồn khác trung vị.** `devMtx` chờ 172,7 ms là tổng của 2 engine × 3 lần chạy, nên mức giảm trung vị 43 ms là khớp, không có "129 ms bị mất".
+6. **Một tối ưu không làm nhanh hơn vẫn là thông tin có giá trị**: nó chứng minh phần đó không nằm trên đường găng (xem v4.2).
+7. **Mọi thay đổi phải có SHA-256 trùng từng bit** giữa số worker khác nhau và giữa cold/warm. Không có điều này thì không biết tối ưu có làm sai output không.
+8. **Kiểm tra GPU sạch trước khi đo** (`nvidia-smi pmon -c 1`). Đã có lượt đo bị UnrealEditor (20% SM) hoặc Firefox (44% DEC) làm sai số.
+9. **Đề xuất từ bên ngoài (kể cả từ một AI khác) phải đo trước khi làm.** Đề xuất 72 Hz và "LDS dilate" đều sẽ gây hại hoặc vô ích nếu làm luôn.
+
+---
+
+## 3. Bộ công cụ đo
+
+Code đo luôn là code tạm: thêm vào, đo, rồi gỡ ra và đối chiếu hash file native với bản sao lưu. Riêng các test determinism thì được giữ lại trong `test/render.test.mjs`.
+
+### 3.1. Đo wall time từng chặng
+
+- **Cách làm:** gắn mốc thời gian tạm ở từng chặng (khởi động Electron, tạo cửa sổ/tải trang/khởi tạo GPU, warm-up, vòng render, xả NVENC, chuyển segment, mux, chờ Electron thoát). Chạy 3 lần, lấy trung vị.
+- **Tìm ra:** vòng render chiếm ~63%, khởi tạo ~21%, mỗi khoản khác dưới 5%. Phần cố định ngoài vòng render là 0,64–1,15 s (29–55% tổng). Từ đó có warm renderer và daemon.
+- Hiện tại một phần có sẵn qua `--stats` (overhead, run ms, mux ms theo segment).
+
+### 3.2. Probe thu nhỏ bài toán và probe chạy tự do
+
+- **Thu nhỏ:** trang trống đổi màu nền ở 64×64 so với 1080×1920.
+- **Chạy tự do:** gọi `window.seek` trong mỗi `requestAnimationFrame` mà không chờ `captured`, đo subframe/s.
+- **Tìm ra:** bottleneck đầu tiên (stop-and-wait) và chứng minh 1 cửa sổ Chromium tự nó đạt 350–360 subframe/s.
+
+### 3.3. Đo trần silicon riêng từng khối
+
+| Khối | Cách đo | Kết quả chính |
+| --- | --- | --- |
+| NVENC thuần, VRAM | Gọi thẳng `nvEncodeAPI64.dll` (`NV_ENC_DEVICE_TYPE_DIRECTX`), 0 Chromium, 0 FFmpeg, NV12 1080×1920, QP 14 | P1 HQ 873,5 fps · P4 HQ 419,3 fps · P6 HQ 250,6 fps (khung tĩnh lặp lại, nên lạc quan) |
+| NVENC với nội dung thật | `ffmpeg` raw NV12 → `h264_nvenc` QP 14, 1.200 frame | P1: sắc nét 599 fps · blur 8 subframe 664 fps · blur NVOF 775 fps · motion-reel 712 fps |
+| NVENC đúng đường production | `benchNvencD3D11()` gọi đúng `Engine::initNvencSession()`; đối chứng `ffmpeg -hwaccel cuda -hwaccel_output_format cuda` trên frame liên tục | reel 661–674 fps (EOS/reconfigure giữa segment: 0% phạt) · dom 746–749 fps |
+| OFA thuần | `nvOFExecute` riêng, 0 Chromium, 0 shader blur | slow 212 fps · medium 478 fps · fast 713 fps |
+| Shader | `D3D11_QUERY_TIMESTAMP`, 200 vòng, 1080×1920 | Xem [vòng 10](#vòng-10--đo-tầng-silicon) |
+
+**Bài học:** mỗi cách đo cho một trần khác nhau. Luôn ghi rõ trần nào, đo bằng gì, nội dung gì.
+
+### 3.4. `nvidia-smi`
+
+```powershell
+# Mức dùng từng khối (sm, mem, enc, dec, ofa), PCIe, xung, điện
+nvidia-smi dmon -s pucvmet
+# Xung / nhiệt / điện / lý do throttle, mỗi 1 s (hoặc -lms 50)
+nvidia-smi --query-gpu=clocks.sm,clocks.mem,clocks.video,temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active --format=csv -l 1
+# Kiểm tra GPU có sạch không trước khi đo
+nvidia-smi pmon -c 1
+```
+
+- Driver 610.74 có cột `ofa`, `pviol`, `tviol`, `rxpci`, `txpci` trong `dmon`.
+- `dmon` lấy mẫu mỗi 1 s nên chỉ có 4–6 mẫu cho một lượt chạy ngắn. Dùng `-lms 50`/`100` với `--query-gpu` khi cần mịn hơn.
+
+### 3.5. CPU theo process, theo luồng, theo DLL
+
+1. **Theo loại process:** `psutil` trên cây process con của `bench.mjs` (lọc bỏ app ngoài), chia ra `browser`/`main`, `gpu-process`, `renderer`.
+2. **Theo luồng (user/kernel):** Win32 `GetThreadTimes`. Đặt tên luồng native bằng `SetThreadDescription` (`seek2mp4-gpuThread`, `seek2mp4-nvThread`, `seek2mp4-ioThread`, có từ v4.3) để đọc được bằng `GetThreadDescription`.
+3. **Theo DLL:** `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` rồi ánh xạ địa chỉ bắt đầu sang module.
+
+Ba bước này đã giải thích được 99,4% CPU của browser process, điều mà nhìn tổng % không làm được.
+
+### 3.6. Perfetto trace của Chromium
+
+- Thu trace từ cửa sổ OSR (`--trace-startup=<file> --trace-startup-duration=<s>`), đọc protobuf.
+- Các chỉ số đã dùng:
+  - `PipelineReporter`: thời gian từng chặng của một frame (BeginMainFrame → Commit, raster, activate → submit, Viz draw).
+  - Số lượng `cc::Scheduler::SendDidNotProduceFrame`, `LayerTreeHostImpl::DidNotProduceFrame`, `BeginMainFrame`, so với số paint thật.
+- **Tìm ra:** bão BeginFrame rỗng (1.628 `DidNotProduceFrame` / 100 paint) ⇒ v4 và v4.3.
+
+Công việc thật của Chromium mỗi frame 1080×1920 (100 frame): BeginMainFrame→Commit 1,19 ms, raster 0,33 ms, activate→submit 0,30 ms, Viz draw 1,31 ms; tổng trung bình 3,13 ms (p50 2,35 ms).
+
+### 3.7. Micro-benchmark D3D11 bằng C++
+
+- Chương trình C++ riêng biên dịch bằng `cl /O2`, lặp 300–1.000 lần từng thao tác trong `native/seek2mp4_gpu.cpp`, đo avg/p50/p90/p99.
+- **Lưu ý quan trọng:** benchmark độc lập chỉ đo texture nội bộ. Để đo đúng production phải gắn timer **bên trong** `seek2mp4_gpu.cpp`, trên shared texture thật từ Chromium (xem [vòng 14](#vòng-14--khép-kín-chuỗi-bằng-chứng)).
+
+### 3.8. Shader: GPU timestamp và DXBC
+
+```powershell
+fxc /T cs_5_0 /E main /O3 /Fc out.asm shader.hlsl   # đọc dcl_temps, số lệnh, số sample/ld
+```
+
+- Thời gian GPU đo bằng `D3D11_QUERY_TIMESTAMP` + `TIMESTAMP_DISJOINT`, 200 vòng, rồi quy ra băng thông hiệu dụng để biết shader bị giới hạn bởi bộ nhớ hay tính toán.
+
+### 3.9. Counter instrument trong native
+
+Đặt counter tạm trong `seek2mp4_gpu.cpp` để trả lời câu hỏi có/không:
+
+| Counter | Trả lời |
+| --- | --- |
+| Số `CopySubresourceRegion` mỗi paint | Có copy ẩn không |
+| Số `CreateTexture2D` khi đang render | Có cấp phát động không |
+| Thời gian chờ `devMtx`, số lần spin `ofSlotDoneQuery` | Có tranh chấp khoá không |
+| `mfRead`, `vidUpload` | NVDEC decode 1× hay 8× khi `sub=8` |
+| Số lần `nvOFInit` mỗi engine | Session NVOF có được giữ lại giữa segment không |
+| `nvWorkerLoop`: `activeMs`, `activeFps`, `emptyStarveMs`, `partialWaitMs`, `eosMs`, `reconfMs` | NVENC có bị đói đầu vào không |
+
+(`nvEncGetEncodeStats(NV_ENC_STAT_INPUT_QUEUE_SIZE)` không tồn tại trong NVENC SDK, nên phải instrument `nvWorkerLoop` như trên.)
+
+### 3.10. Kiểm tra đúng/sai của output
+
+- **SHA-256 file output:** `w=1` với `w=N`, cold với warm run 1..3, đường mới với đường cũ (qua biến môi trường).
+- **Khớp từng frame với video gốc:** so luma vùng `<video>` của cả 900 frame với `reel.mp4` (MAD trung bình/tối đa). Phát hiện đường WebCodecs cũ lệch 24/900 frame; NVDEC native lệch 0/900.
+- **PSNR:** `ffmpeg -lavfi psnr` khi dùng thuật toán xấp xỉ (NVOF, atlas, NVDEC native so với WebCodecs).
+- **Kiểm tra bằng mắt:** trích PNG ở vài mốc thời gian, xem timecode, font, viền, màu.
+- **Cố tình làm hỏng code để chắc test bắt được lỗi** (đã làm với test seek giữa GOP).
+
+### 3.11. Các phép đo khác đã dùng
+
+- `--trace-gc` của V8: kiểm tra GC pause (kết quả: 1,51 ms tổng, không đáng kể).
+- Probe CDP qua `webContents.debugger`: kiểm tra `HeadlessExperimental.beginFrame` có dùng được không (không).
+- `app.getGPUFeatureStatus()`: kiểm tra Canvas2D có được tăng tốc phần cứng không (có).
+- Mở đồng thời 3/5/8/10 session `h264_nvenc`: kiểm tra giới hạn session của driver (không giới hạn).
+- Counter PDH `% DPC Time`, `DPCs Queued/sec`, `% Interrupt Time`; registry `HwSchMode` (HAGS).
+- Ghim luồng bằng `SetThreadAffinityMask` để thử ảnh hưởng của vị trí nhân.
+
+---
+
+## 4. Nhật ký từng vòng
+
+Mỗi vòng ghi theo khung: **khởi nguồn → đo → phát hiện → sửa → kết quả**.
+
+### Vòng 0 — Baseline và kết luận sai đầu tiên
+
+- **Đo (trước đợt này):** 1 worker, 1080×1920, 960 subframe, ~8 ms/subframe. Chromium tạo frame 6,5–6,8 ms (trung vị 5,2, p90 11–14), gửi texture sang accumulator 0,7 ms, báo lại trang + `window.seek` 0,4 ms.
+- **Kết luận lúc đó:** code mình chỉ chiếm 14%, phần còn lại là "giới hạn của Chromium", và không thể seek chồng các subframe vì Chromium sẽ gộp/bỏ frame. Tối ưu được tối đa 10–25%.
+- **Thực tế:** kết luận này sai. Vòng 1 nhanh hơn 2–3×.
+
+### Vòng 1 — Pipeline stop-and-wait
+
+- **Khởi nguồn:** yêu cầu "fix this bottleneck" dù báo cáo nói không fix được.
+- **Đo:** probe thu nhỏ (64×64 vẫn 5,39 ms/subframe, kể cả `paintRate=5000` vẫn 5,08 ms) và probe chạy tự do (2,75 ms/subframe). Micro-profiler trong `preload.cjs`, `worker.cjs`, `acc.html`.
+- **Phát hiện 3 nút thắt chồng lên nhau** (sửa riêng từng cái chỉ được ~10%, đó là lý do kết luận cũ sai):
+  1. `awaitingPaint` trong `preload.cjs` cấm `window.seek(i+1)` cho tới khi cả vòng Blink → GPU → Viz → paint → gửi texture → IPC `captured` quay về. Ống của Chromium bị xả về 0 sau mỗi subframe. "Seek sớm thì Chromium gộp frame" chỉ đúng khi seek 2 lần **trong cùng một** BeginMainFrame. Gọi đúng 1 lần mỗi `requestAnimationFrame` thì mỗi seek rơi vào một BeginMainFrame riêng.
+  2. `maxInFlight = 2` quá nông: 232/960 subframe (24%) bị chặn vì hết slot. `acc.html` poll fence bằng `window.setTimeout(…, 4)`, bị Chromium kẹp tối thiểu 4 ms với timer lồng nhau.
+  3. `wc.on('paint')` chờ `await sendSharedTexture` (~0,5–0,7 ms) rồi mới báo `captured`; khởi động `acc` và `src` tuần tự (~250–350 ms).
+- **Sửa:** pipeline 1 seek mỗi rAF (`canPipelineRaf`), `maxInFlight` mặc định 5 (tối đa 8) với AIMD backoff khi có rewind, `node:timers` thay `window.setTimeout`, chuỗi gửi texture FIFO không chặn, khởi động song song. Thêm `SEEK2MP4_CHROMIUM_ARGS`.
+- **Kết quả** (SHA-256 trùng 100%, 0 rewind):
+
+| Workload | Trước | Sau | Nhanh hơn |
+| --- | ---: | ---: | ---: |
+| `dom-motion` 2 s, 1 worker | 12,08 s | 4,44 s | 2,72× wall / 3,14× capture |
+| `canvas` 2 s, 1 worker | 8,73 s | 4,28 s | 2,04× |
+| `dom-motion` 6 s, 3 worker | 15,76 s | 8,05 s | 1,96× |
+| `dom-motion` 8 s, 8 worker | 23,30 s | 13,67 s | 1,70× |
+
+- Với cờ Chromium bất ổn (`--enable-zero-copy --disable-gpu-vsync --disable-frame-rate-limit`), trước AIMD thì sập với `rewind limit exceeded (481)`, sau AIMD chỉ 17 rewind và ra đúng hash.
+
+### Vòng 2 — Trang `<video>` và cái giá O(GOP²) của seek
+
+- **Khởi nguồn:** người dùng muốn benchmark bằng file thật (trang có `<video>` + timeline DOM + Google Fonts, sau thành `examples/motion-reel`). Trang này không có `window.seek`.
+- **Đo:** seek kiểu thường (`v.currentTime = f/60` + chờ `seeked`) trên `reel.mp4` (1080p60, GOP ~126 frame): 49 ms/frame ở frame 0–29, tăng dần tới 160 ms/frame ở frame 90–119, trung bình **100,21 ms/frame**. Mỗi lần gán `currentTime`, Chromium giải mã lại từ keyframe ⇒ O(GOP²).
+- **Sửa:** `electron/media-seek.cjs` gồm demuxer MP4 tự viết + WebCodecs `VideoDecoder` giải mã tuần tự O(N) bằng phần cứng, vẽ lên canvas phủ đúng vị trí `<video>`. Thêm adapter `--seek auto|custom|media|remotion|hyperframes`.
+- **Kết quả:** seek còn 0,67–1,7 ms/frame (~100× nhanh hơn ở khâu seek). `motion-reel` 15 s: 9,24 s (w=2). `motion-reel` thành benchmark mặc định (`npm run bench`).
+
+### Vòng 3 — Bỏ WebGL2/IPC/PCIe/FFmpeg: native D3D11 + Direct NVENC
+
+- **Khởi nguồn:** "tối ưu phần cứng nhất có thể → x10".
+- **Đo:** probe trần capture thô của `motion-reel`; trần NVENC thuần trong VRAM (373 fps P4, 499 fps P1).
+- **Phát hiện:** mỗi frame đi đường vòng: GPU → `readPixels` 3,1 MB về RAM → pipe → FFmpeg → upload lại lên GPU; mỗi segment spawn một FFmpeg (~500 ms).
+- **Sửa** (vào `a39fc17`):
+  - Native addon `seek2mp4_gpu.node`: mở thẳng NT shared handle của Chromium bằng `OpenSharedResource1`, cộng subframe + dither + đổi màu bằng HLSL compute, ghi thẳng NV12 trong VRAM, gọi thẳng `nvEncodeAPI64.dll`. Giữa segment chỉ `nvEncReconfigureEncoder` (~4,5 ms).
+  - Biên dịch sẵn shader sang DXBC lúc build: khởi tạo lạnh 813 → 360–430 ms.
+  - Nhiều cửa sổ trong 1 process Electron, chia segment liên tiếp cho từng worker + work-stealing: overhead seek `<video>` mỗi segment 150–344 → 11–20 ms.
+- **Kết quả `motion-reel` 15 s:** WebGL2 9,90 s → D3D11 + FFmpeg 8,52 s → **Direct NVENC 3,88 s** (P4, w=2) / 3,62 s (P1). Vòng render đạt 87–100% trần NVENC lúc đó.
+
+### Vòng 4 — Dòng thời gian từng chặng và giả thuyết "x100"
+
+- **Khởi nguồn:** "project chưa perfect đâu", yêu cầu breakdown + giả thuyết x100, kể cả giả thuyết "mơ mộng".
+- **Đo (bảng của người dùng, trung vị 3 lần, 5 workload):** vòng render ~63%, mở trang + khởi tạo GPU ~21%, mỗi khoản khác < 5%. Trong vòng render:
+  - `motion-reel`: NVENC bận 100%, main thread chờ NVENC 0,92 ms/frame.
+  - `sub=8` 1 worker: giới hạn ở main thread Electron; đọc marker 0,41–1,76 ms/paint; GPU chỉ bận 34%. (Đây là phép chèn trễ ở [mẫu 4](#22-mười-hai-mẫu-suy-luận-đã-tìm-ra-bottleneck).)
+  - Atlas / nhiều worker: GPU bận 64–93%.
+- **Phân tích:** 10 giả thuyết x100 (daemon, muxer tự viết, NVDEC trực tiếp, atlas, replay display list, NVOF blur, ghép bitstream, P-skip frame trùng, renderer riêng, phân tán nhiều máy). Kết luận: với kiến trúc "Chromium raster từng subframe + 1 NVENC" thì không còn x2–x10; muốn nhảy phải **làm ít việc đi**.
+- **Sửa** (người dùng chọn, vào `a39fc17`):
+  - `--nvof` / `--blur-mode optical-flow`: chỉ render 1 frame/frame, dùng khối OFA tạo vector chuyển động rồi blur bằng shader. Mặc định `NV_OF_PERF_LEVEL_MEDIUM`, tắt temporal hints để giữ determinism.
+  - Tự đếm nhân NVENC (NVML + bảng SKU, ghi đè bằng `SEEK2MP4_NVENC_ENGINES`), mỗi engine một `nvThread`, tự tăng số worker. **Đính chính:** RTX 5060 chỉ có 1 NVENC; 2 NVENC từ 4070 Ti/4080/4090/5070 Ti/5080; 3 NVENC ở 5090 desktop.
+- **Kết quả:** `motion-reel` có blur 9,12 s (`sub=8`) → 3,67 s (`--nvof`). `dom-motion` 8 s có blur 4,42 s → 1,99 s.
+
+### Vòng 5 — Bỏ trung gian bề mặt: muxer, warm renderer, temporal atlas
+
+- **Khởi nguồn:** triết lý của người dùng: 1 máy NVIDIA, đi thẳng HTML → MP4, ít trung gian nhất. Người dùng nhấn mạnh việc giảm ghi ổ cứng.
+- **Phát hiện:** sau Direct NVENC vẫn ghi 45 MB `.h264` tạm, spawn FFmpeg đọc lại, ghi `.mp4`, rồi `+faststart` chép lại lần nữa (~136–181 MB ghi SSD, 80–200 ms). Khởi động/thoát chiếm tới 62% wall ở clip ngắn.
+- **Sửa** (`1b06540`): muxer MP4 tự viết (Annex-B → AVCC, `ftyp → moov → mdat`, ghi 1 lần); `createRenderer()` giữ Electron + D3D11 + NVENC/NVOF sống giữa các job; temporal atlas gom 4–8 frame đầu ra vào 1 paint; `--preset fast|balanced|quality`.
+- **Kết quả:** mux 201 → 26–28 ms, ghi SSD giảm 3–4× (còn đúng 1× kích thước file), không cần FFmpeg cho đường NVENC. Warm `motion-reel` 1,80–1,96 s; warm `dom-motion` 8 s `sub=1 --atlas --preset fast` 0,76 s (632 fps).
+- **Thử và bỏ:** `SEEK2MP4_MKDEV=1` (đọc marker trên device riêng) làm `--nvof` chậm thêm 13%, nên để opt-in.
+
+### Vòng 6 — "Core bên dưới chưa direct": đi theo từng byte
+
+- **Khởi nguồn:** "nhìn bề mặt thì ít trung gian, nhưng core bên dưới chưa direct, ví dụ stream thì lấy dữ liệu gửi thẳng lên luồng".
+- **Đo:** đọc mã lõi và vẽ đường đi thật của dữ liệu qua 4 process ([mẫu 7](#22-mười-hai-mẫu-suy-luận-đã-tìm-ra-bottleneck)).
+- **Phát hiện:**
+  - Sau NVENC: copy vào `nvMemBuf` → đợi hết segment → `napi_create_buffer_copy` sang V8 → TCP loopback mới mỗi segment → `Buffer.concat` ở Node → đợi **hết video** mới ghi file. Tức 4–5 lần copy và giữ toàn bộ video trong RAM.
+  - 3 lần CPU đứng chờ GPU mỗi frame ở `--nvof` (`Map` marker, spin `GetData`, `Map(1×1)` chờ OFA).
+  - Mutex toàn cục `gGpu.nvDevMtx` cho mọi NVENC, hàng đợi NVENC chỉ sâu 2.
+- **Sửa** (`73f10e1`): worker 0 ghi thẳng AVCC vào `output.mp4` từ C++ (vùng header `+faststart` đặt trước); worker sau ghi vào Named Shared Memory rồi nối vào cuối; `renderStream()`/`-o -` phát fMP4; mỗi engine một `ID3D11Device` riêng; hàng đợi NVENC 2 → 4; `gpuThread` riêng. Sửa luôn lỗi race NVOF có từ trước (bind flags sai đặc tả, trước đó lỗi 0/4 lần ở độ phân giải nhỏ).
+- **Kết quả:** mux 201 ms (FFmpeg) → **2 ms** (w=1) / 12–19 ms (w=2); 0 byte video qua TCP/V8. Warm `motion-reel` `--nvof` 2,40 → 2,13 s.
+
+### Vòng 7 — Soi từng dòng trên đường nóng
+
+- **Khởi nguồn:** "trực giác của tao vẫn còn gì đó".
+- **Phát hiện 8 chỗ, mỗi chỗ có số dòng code:**
+  1. 1.800–4.320 IPC Mojo mỗi lần render mà không ai đọc (`seek2mp4-painted-req`, gói `copied` gửi ngay trước `ack`).
+  2. Main thread Electron vẫn gọi `OpenSharedResource1` + `Map(marker)` đồng bộ; ở `--nvof` còn mở handle 2 lần.
+  3. SHM thực ra vẫn copy 3–4 lần (`nvMemBuf` → `memcpy` vào SHM → copy sang V8 → `Buffer.concat`).
+  4. `media-seek.cjs` gọi `getBoundingClientRect()` + `getComputedStyle()` mỗi frame (ép layout), `clearRect` 8,3 MB vô ích.
+  5. NVOF: huỷ và tạo lại session mỗi segment (27–39 ms/segment, ~7% wall); 3 lần CPU chờ GPU mỗi frame.
+  6. NVENC chạy chế độ đồng bộ, submit + lock + AVCC + ghi đĩa chung 1 luồng.
+  7. TTFB live stream ~507 ms vì fragment bằng cả segment 2 s.
+  8. Lãng phí ở biên segment: `display:none` + 2 rAF, `app.getAppMetrics()` mỗi segment, warm-up tuần tự, chia tải theo số segment chứ không theo số frame.
+- **Sửa** (`f89326f`, 4 gói):
+  - A: bỏ IPC thừa, bỏ `Buffer.concat`, cache layout trong `media-seek.cjs`, bỏ `getAppMetrics`.
+  - B: paint không chạm D3D11 trên main thread (chỉ `DuplicateHandle` rồi đẩy sang `gpuThread`, `OpenSharedResource1` đúng 1 lần, ack sớm); `nvThread` ghi thẳng vào trang SHM; `nvIoThread` ghi đĩa; giữ session NVOF giữa segment (27–39 → 6–9 ms/segment); flow trung gian `R16G16_FLOAT`.
+  - C: CMAF chunk mỗi 15 frame (TTFB 507 → 65–86 ms); daemon CLI tự thoát khi rảnh.
+  - D: giải mã `<video>` bằng Media Foundation/NVDEC ngay trong addon, ghép DOM + video bằng một compute shader; bỏ WebCodecs, Canvas2D và vòng đổi màu NV12 → BGRA → NV12. PSNR so với WebCodecs 51,76 dB; seek trung bình 0,66 → 0,20 ms.
+- **Kết quả:** warm `motion-reel` **1,48 s (605–609 fps)**; CLI `--daemon` 1,46 s; `dom-motion` 8 s `--nvof --atlas` 0,98 s.
+
+### Vòng 8 — So với Playwright
+
+- Đo Playwright trên cùng máy (cho dùng `h264_nvenc -qp 14` để công bằng) và tách thời gian bên trong:
+  - `page.screenshot()` chiếm 66–93% (GPU → CPU, nén PNG/JPEG, qua CDP): 204 ms/frame (PNG), 39,5 ms/frame (JPEG).
+  - `window.seek` + chờ 2 rAF: 10–25 ms/frame.
+- seek2mp4 không có bước nào trong số này: texture ở yên trong VRAM, marker đồng bộ, mux 1–2 ms. Bảng kết quả ở [mục 1.1](#11-trước-và-sau).
+
+### Vòng 9 — Khoảng trống đo lường (12 giả thuyết)
+
+- **Khởi nguồn:** người dùng đưa danh sách 12 điểm chưa được đo tách bạch, kết luận: "đang đứng trước một measurement gap, không phải một danh sách tối ưu chưa đủ dài".
+- **Đo:** `nvidia-smi` 50 ms, `psutil` theo loại process, probe CDP, thử `sharedTexturePixelFormat: 'nv12'`, micro-benchmark D3D11, Perfetto 7,4 MB, `--trace-gc`, khớp 900 frame với video gốc.
+- **Bác bỏ hoặc đã ổn:** Canvas2D bị software raster (không); `HeadlessExperimental.beginFrame` qua CDP (không có trong Electron 45); xuất NV12 từ Viz (chậm hơn BGRA 70%); giới hạn session NVENC (không có); V8 GC (1,51 ms tổng). Lệch frame `<video>` có thật ở đường WebCodecs (24/900) nhưng NVDEC native đã sửa (0/900).
+- **Mỏ vàng thật:**
+  1. `Map()` đọc 8 pixel marker: **713 µs/paint**, gấp 16 lần một compute shader cả frame (44 µs). Ở `sub=8` 1 worker chiếm ~49% thời gian render.
+  2. 5 vòng spin `GetData + SwitchToThread()` + spin của driver trong `Map`: main đốt 80–210% CPU, giành CPU của Chromium. Ở `w=8`, SM rơi 72 → 53%, ENC rơi 98,7 → 46,6%.
+  3. `setFrameRate(960)`: **1.628 `DidNotProduceFrame` cho 100 paint thật**, `gpu-process` 99,8% CPU.
+  4. Thiếu test determinism cho NVOF warm và độ khớp từng frame video.
+- **Sửa** (`d122901`): đồng bộ NVENC/NVOF bằng `Flush()` GPU-GPU thay vì CPU chờ; bỏ `Map` trong `syncNvofFlowOutput`; ring NVOF 4–16 slot, gom copy các ô atlas thành 1 batch; `ID3D11Fence` chỉ ở điểm drain; paint rate 480 Hz cho atlas/nhiều slot; daemon rảnh hạ về 30 fps sau 2 s; thêm 2 test CI.
+- **Kết quả:** `dom-motion` 8 s `--nvof --atlas` w=1 +41%, `--nvof` w=2 +48,6%; CPU main −28–46%, `gpu-process` −24%. SHA-256 trùng file golden.
+- **Bẫy gặp khi làm:**
+  - `ID3D11DeviceContext4::Signal()` tốn ~112 µs/lần (kernel escape). Dùng cho từng subframe làm `accumMs` 5 → 108 ms. `Flush()` nhanh hơn cả Fence lẫn Query.
+  - Hạ `setFrameRate(1)` sau 25 ms rảnh khiến BeginImplFrame kế tiếp hẹn sau 1 s (`seg0 overhead = 966 ms`). Sửa: chờ 2 s và hạ về 30 fps.
+  - `--enable-features=SkiaGraphite` chậm hơn (2,32 vs 1,52 s); bộ cờ zero-copy/vsync chậm thảm (15,52 s).
+
+### Vòng 10 — Đo tầng silicon
+
+- **Khởi nguồn:** người dùng vẽ thang tầng ([mục 2.3](#23-thang-các-tầng-đo)) và chỉ ra 5 tầng còn đo được; quan trọng nhất là throttle nhiệt có thể làm sai mọi số.
+- **Kết quả đo:**
+  - **Xung/nhiệt/điện** (58 s, 9 workload): 0% throttle, tối đa 59°C, 86,7 W / giới hạn 130 W. Ở `w=8` xung SM ghim 2.002 MHz mà SM% vẫn tụt ⇒ chậm ở `w=8` không phải do nhiệt.
+  - **DPC/ISR:** `% DPC` 0,6–2,5%, không có bão DPC. HAGS bật. Ghim luồng vào core 0 **tệ hơn** không ghim (core 0 gánh DPC; 5600H chỉ 1 CCX nên không lợi L3).
+  - **NVENC:** xem [3.3](#33-đo-trần-silicon-riêng-từng-khối). Nội dung có blur encode nhanh hơn sắc nét tới 29%.
+  - **OFA** (lần đầu đọc được counter `ofa`): ở `medium`, OFA 93% mới là nút thắt, không phải shader hay NVENC. `fast` cho 660 fps có blur, ENC 99%, PSNR so với `medium` 51,5 dB.
+  - **Shader:**
+
+| Shader | temps | Lệnh | Sample/ld | GPU time | Băng thông hiệu dụng |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `kPackNv12DirectCsHlsl` | 7 | 133 | 4 | 35,2 µs | 323,8 GB/s (96,4% đỉnh) |
+| `kAccumCsHlsl` | 5 | 33 | 2 | 97,3 µs | 426 GB/s (có L2 hit) |
+| `kPackNv12SumCsHlsl` | 8 | 153 | 4 | 69,5 µs | 283,6 GB/s |
+| `kCompositeVideoNv12CsHlsl` | 13 | 301 | 12 | 56,0 µs | 258,7 GB/s |
+| `kNvofDilateH + V` | 4 | 25+25 | 1+1 | 57,2 µs | 36 GB/s (không cần LDS) |
+| **`kNvofBlurNv12CsHlsl`** | **20** | **957** | **145** | **517,5 µs** | 69,6 GB/s |
+
+  Trạng thái đổi state D3D11 ≈ 0 µs. Chỉ có shader blur NVOF là đáng tối ưu.
+- **Sửa** (`536a663`, prompt do agent viết, worker khác thực hiện):
+  - `--preset fast` dùng `NV_OF_PERF_LEVEL_FAST` (vẫn ghi đè được bằng `SEEK2MP4_NVOF_PERF`).
+  - Shader blur: một vector flow chung cho khối 2×2, số tap thích ứng theo độ dài blur, cộng dồn `float4(Σw·fg, Σw)` thay `lerp` từng tap. temps 20 → 14, lệnh 957 → 239, **517 → 104–108 µs**. PSNR so với `sub=8` 47,06 dB (shader cũ 47,08 dB).
+  - `--segment-seconds auto`: mỗi worker một segment.
+- **Kết quả:** `dom-motion` 8 s `--nvof` 0,87 → **0,72 s (667 fps)**; `motion-reel` `--nvof` 1,82 → 1,56 s (1,49 s với `auto`). `auto` không có tác dụng khi không NVOF vì NVENC đã 98–99%.
+
+### Vòng 11 — Dữ liệu còn bị chuyển qua lại không? (Core v4.2)
+
+- **Khởi nguồn:** nghi dữ liệu còn trung chuyển thừa, hoặc có nhân xử lý bị giữ.
+- **Đo:** đọc mã thuần tuý, không chạy benchmark (để không tranh GPU với worker đang chạy vòng 10).
+- **Phát hiện 6 chỗ:** `seekVideoTo()` copy NV12 cho mọi frame bị bỏ qua khi tua; `gGpu.nvofMtx` toàn cục quanh `nvOFExecute`; copy thừa 8,3 MB `vidCompTex → ofFrameTex` ở `<video> + --nvof`; `findSC()` quét Annex-B từng byte; live fMP4 tạo/huỷ SHM 340 lần; worker đuôi đi qua SHM.
+- **Sửa** (`40b862f`): cả 5 mục, có biến môi trường để bật lại đường cũ.
+- **Kết quả: gần như không nhanh hơn gì** (chỉ mux live 49 → 38 ms). Xem [mục 6](#6-các-thay-đổi-không-làm-nhanh-hơn) để biết vì sao. Đây là bằng chứng rằng phần mềm đã mỏng tới sàn ở các đường này.
+
+### Vòng 12 — Lệch hash cold/warm, audio, encoder khác hãng (`bd20270`)
+
+- **Phát hiện khi làm v4.2:** cùng warm renderer, `renderStream()` lần 1 và lần 2 cho hash khác nhau.
+- **Nguyên nhân:** `resetCompositorForNextSegment()` chỉ chạy từ segment thứ 2 và chạy **trước** `window.seek(t0)`. Chromium dựng lại layer khi phần tử vẫn giữ transform cũ, gây lệch subpixel (thanh progress `scaleX` của `motion-reel`; `.card` đổi từ transform 2D sang 3D ở `dom-motion`).
+- **Sửa:** mọi segment, kể cả segment đầu, đều seek trước rồi mới reset compositor. Cold w=1 = cold w=2 = warm 1..3, cả với stream. Thêm test hồi quy.
+- **Cùng commit:** `--audio auto|<file>` ghép AAC từ MP4 nguồn mà không cần FFmpeg (mux thêm ~0–1 ms); `--encoder qsv|amf` qua FFmpeg (chưa benchmark vì máy không có Intel iGPU / AMD).
+
+### Vòng 13 — Lãng phí ở tầng điều phối (Core v4.3)
+
+- **Khởi nguồn:** người dùng chỉ ra bộ đo silicon đo từng lệnh, không đo tổng theo luồng/theo copy. Đưa 5 nghi vấn và 8 phép đo.
+- **Kết quả 8 phép đo:**
+
+| # | Đo | Kết quả | Kết luận |
+| --- | --- | --- | --- |
+| 1, 6 | CPU từng luồng (user/kernel) | AVCC + SHM chỉ 27 µs/frame (1,6% một nhân) | Giả thuyết "nvThread đốt 0,5 nhân" **sai** |
+| 2 | `BeginMainFrame` / `DidNotProduceFrame` | `sub=8`: 1.400 BMF cho 960 paint; atlas NVOF: 300 BMF cho ~30 paint/slot | **Lãng phí thật:** `preload.cjs` gọi rAF vô điều kiện |
+| 3 | `CopySubresourceRegion`/paint | Đúng 1 copy cần thiết mỗi đường | Đã tối ưu |
+| 4 | `CreateTexture2D` khi render | 0 | Đã tối ưu |
+| 5 | Chờ `devMtx` | Không NVOF: ~0; NVOF atlas w=2: 172,7 ms | **Lãng phí thật:** OFA và NVENC khoá nối tiếp |
+| 7 | Số lần NVDEC decode ở `sub=8` | 1,00×/frame | Đã tối ưu |
+| 8 | `nvOFInit` mỗi segment | 1 lần/engine | Đã tối ưu |
+
+- **Quét paint rate** thay vì nhận đề xuất 72 Hz (đề xuất đó sẽ chậm 5,9×, vì seek2mp4 paint 300–700 lần/giây chứ không phải 60):
+
+| `setFrameRate` | `dom2 sub=8 w=1` | `dom8 --nvof w=2` | `reel 6s w=2` | `dom8 --nvof --atlas w=2` |
+| ---: | ---: | ---: | ---: | ---: |
+| 120 Hz | 8.044 ms | 2.104 ms | 2.265 ms | 801 ms |
+| 240 Hz | 4.030 ms | 1.066 ms | 1.289 ms | 772 ms |
+| 480 Hz | 2.021 ms | 727 ms | 961 ms | **748 ms** |
+| **720 Hz** | **1.366 ms** | 716 ms | ~915 ms | — |
+| 960 Hz | 1.500–1.540 ms | 713 ms | 903 ms | 757 ms |
+
+  Một paint 1080p mất ~1,35 ms. Ở 960 Hz (chu kỳ 1,04 ms) paint hay trượt sang nhịp thứ hai; ở 720 Hz (1,39 ms) khớp từng nhịp.
+- **Sửa** (`3342e55`): rAF chỉ đăng ký khi còn slot (watchdog chuyển sang `setInterval` 250 ms); 720 Hz cho non-atlas, 480 Hz cho atlas; bỏ `devMtx` trên `nvOFExecute` và `nvEncMap/Encode/Unmap` (dựa vào `SetMultithreadProtected(TRUE)`, bật lại bằng `SEEK2MP4_DEV_LOCK=1`); đặt tên luồng.
+- **Kết quả:** BMF 1.400 → 960 (đúng 1,00×), atlas NVOF 300 → 29; `dom2 sub=8` −8,6% wall, −22% CPU; `dom8 --nvof --atlas` trung vị 819 → 776 ms và hết spike.
+
+### Vòng 14 — Khép kín chuỗi bằng chứng
+
+- **Khởi nguồn:** người dùng phản biện câu "đã đo đủ từ silicon tới Blink" bằng 10 điểm.
+- **Kết quả:**
+
+| # | Điểm phản biện | Đo được | Trạng thái |
+| --- | --- | --- | --- |
+| 1 | `ENC 99%` mà chỉ đạt 85% trần ⇒ 15% bị đói? | Trần cũ sai hệ quy chiếu. So với trần đúng đường: reel 100%, dom 94,4%, dom NVOF 90–91%. w=2/3/4 phẳng. | Đóng, đính chính trần cũ |
+| 2 | 61–188% CPU browser chưa biết là gì | 99,4% đã gán tới luồng/DLL: `nvwgf2umx.dll` 35–59%, `msmpeg2vdec.dll` 16,5%, `CrBrowserMain` 17–21,5% | Đóng |
+| 3 | "96,4% GDDR6" chỉ là trong 1 shader | Đúng. Cả frame chỉ dùng 6–12% băng thông | Đính chính |
+| 4 | `devMtx` 172,7 ms mà chỉ giảm 43 ms | 172,7 ms là tổng 2 engine × 3 lần chạy; sau v4.3 `calls=0` | Đóng |
+| 5 | Map 22 µs là texture nội bộ | Đúng. Shared texture thật của Chromium ở P0: **375–636 µs p50**, kể cả trên device riêng, vì phải chờ Chromium raster xong | Đính chính |
+| 6 | Trần 774,6 fps đo bằng FFmpeg raw | Đo lại đúng đường D3D11: đăng ký D3D11 + EOS/reconfigure tốn 0% | Đóng |
+| 7 | BMF 1,00× chưa đo lại sau 720 Hz | Vẫn 1,00× ở w=1/2/4 | Đóng |
+| 8 | `w=8` chậm do đâu chưa đo trực tiếp | reel w=8 tách process (1.941 ms) ≈ chung process (1.973 ms) ⇒ không phải GPU process mà là 8 session đè lên 1 NVENC + 1 NVDEC. `sub=8 w=4`: tách process 1.275 ms vs chung 2.045 ms ⇒ lý do `sub≥3` phải tách process | Đóng |
+| 9 | BeginImplFrame rỗng là giới hạn phần mềm | Đúng. `VizCompositorThread` đốt ~30% một nhân, 96–100% kernel time | Đính chính, đã lượng hoá |
+| 10 | "Bước tiếp = nhiều NVENC" sai cho NVOF | Đúng. NVOF `fast` trên GPU 2 NVENC/1 OFA chỉ tới ~950–1.000 fps; NVOF `medium` bị OFA chặn, nhiều NVENC không giúp | Đính chính |
+
+- **Phần chênh còn lại của `motion-reel`** (1.455 ms wall so với 1.335 ms trần): ~60 ms lệch tải giữa 2 worker (480 vs 420 frame), ~30 ms warm-up, ~30 ms đóng gói `moov`. Thử chia đều bằng `--segment-seconds 7.5` thì **chậm hơn** (1.493 ms) vì keyframe gần nhất ở 7,95 s nên phải giải mã bỏ cả GOP trước đó.
+- `SEEK2MP4_NVENC_TUNING=ll`/`ull` không nhanh hơn `hq`.
+
+---
+
+## 5. Các giả thuyết đã bị bác bỏ
+
+Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
+
+| Giả thuyết | Bằng chứng bác bỏ | Vòng |
+| --- | --- | --- |
+| ~5 ms/subframe là giới hạn cứng của Chromium | Chạy tự do đạt 2,75 ms; sửa pipeline nhanh hơn 2–3× | 1 |
+| Seek sớm hơn thì Chromium sẽ gộp frame | Chỉ đúng khi seek 2 lần trong cùng BeginMainFrame; 1 seek/rAF cho 0 rewind | 1 |
+| Canvas2D trong OSR bị software raster | `getGPUFeatureStatus()`: `2d_canvas: enabled`, ANGLE D3D11 | 9 |
+| `HeadlessExperimental.beginFrame` dùng được qua CDP | Electron 45 báo `'HeadlessExperimental.enable' wasn't found` | 9 |
+| Cho Viz xuất NV12 sẽ nhanh hơn | NV12 4,06–4,19 ms/paint so với BGRA 2,41 ms | 9 |
+| Driver giới hạn số session NVENC | Mở 10 session đồng thời: 10/10 OK | 9 |
+| V8 GC gây pause 10–30 ms | `--trace-gc`: 3 scavenge, tổng 1,51 ms, 0 mark-compact | 9 |
+| GPU bị throttle nhiệt/điện | 0% throttle, 59°C, 86,7/130 W | 10 |
+| DPC/ISR gây spike | `% DPC` 0,6–2,5%, không có bão | 10 |
+| Ghim luồng vào một nhân sẽ nhanh hơn | Ghim core 0 tệ hơn; 5600H chỉ 1 CCX | 10 |
+| Shader chậm hơn lý thuyết 55× | Các shader chính bị giới hạn bởi băng thông khi chạy (77–96%), không phải tính toán | 10 |
+| Cần LDS cho dilate | Dilate chỉ 57 µs | 10 |
+| `nvThread` (AVCC + SHM) đốt 0,5 nhân | 27 µs/frame, 1,6% một nhân | 13 |
+| Có copy hoặc cấp phát texture ẩn | 1 copy cần thiết/đường, 0 `CreateTexture2D` khi render | 13 |
+| NVDEC decode 8× khi `sub=8` | 1,00×/frame | 13 |
+| Paint rate nên là `fps × 1,2` (72 Hz) | 120 Hz đã chậm 5,9×; seek2mp4 paint 300–700 lần/s | 13 |
+| NVENC bị đói 15% | Trần cũ sai hệ quy chiếu; thêm worker không đổi wall | 14 |
+| Còn 129 ms tranh chấp khoá chưa giải thích | Nhầm tổng cộng dồn với trung vị; sau v4.3 `calls=0` | 14 |
+| `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
+
+---
+
+## 6. Các thay đổi không làm nhanh hơn
+
+Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi trên phần cứng khác. Lý do chúng không nhanh hơn là một phần của bản đồ bottleneck.
+
+| Thay đổi | Đo | Vì sao không nhanh hơn | Giữ? |
+| --- | --- | --- | --- |
+| `seekVideoTo()` chỉ upload frame cuối | seg 4: 413 → 410 ms | Keyframe trước 8,0 s của `reel.mp4` ở 7,95 s, chỉ bỏ ~3 frame. Kể cả 120 frame thì copy trong VRAM chỉ ~1 ms; thời gian nằm ở **decode**, không phải copy | Giữ |
+| Bỏ `gGpu.nvofMtx` khỏi `nvOFExecute` | Chênh 5–10 ms (nhiễu) | GPU chỉ có 1 OFA, nên các worker vẫn phải xếp hàng ở phần cứng | Giữ (`SEEK2MP4_NVOF_LOCK=1` để bật lại) |
+| Composite thẳng vào `ofFrameTex` (bỏ copy 8,3 MB) | Không đổi | Copy trong VRAM rất rẻ so với nút thắt NVENC/OFA | Giữ (`SEEK2MP4_NVOF_DIRECT_COMP=0` để tắt) |
+| `findSC()` dùng `memchr` | Không đổi | Không nằm trên đường găng | Giữ |
+| 1 SHM cho cả segment ở live fMP4 | mux 49 → 38 ms | ~32 ms còn lại do 113 lần `readShmBuffer` copy, chủ yếu tốn vì page fault | Giữ |
+| `--segment-seconds auto` khi không NVOF | 1,48 → 1,47 s | NVENC đã 98–99% | Giữ (tuỳ chọn) |
+| `SEEK2MP4_MKDEV=1` (device riêng đọc marker) | `--nvof` chậm thêm 13%, sau đó +27–95 ms | Mở NT handle 2 lần; chờ Chromium raster vẫn còn | Opt-in |
+| `--enable-features=SkiaGraphite` | 2,32 vs 1,52 s | Chậm hơn ANGLE D3D11 | Không dùng |
+| Cờ zero-copy + tắt vsync | 15,52 s | Chậm thảm | Không dùng |
+| `ID3D11Fence::Signal` cho từng subframe | `accumMs` 5 → 108 ms | ~112 µs kernel escape mỗi lần | Chỉ dùng ở điểm drain |
+| Hai `ofFlowTex` chạy song song | Chậm hơn | WDDM nghẽn giữa OFA và compute/NVENC | Bỏ |
+| Atlas cho trang có `<video>` | Chậm hơn | Mỗi iframe nhân bản một decoder video | Không dùng cho trang video |
+| `--segment-seconds 7.5` để chia đều reel | 1.493 vs 1.455 ms | Seek vào giữa GOP phải decode bỏ cả đoạn | Không dùng |
+
+---
+
+## 7. Ranh giới hiện tại
+
+### 7.1. Silicon (RTX 3060 Laptop: 1 NVENC, 1 OFA)
+
+| Workload | Khối bị chặn | Mức đạt | Muốn nhanh hơn |
+| --- | --- | --- | --- |
+| `motion-reel` không blur | NVENC | 100% trần D3D11 (670–677 / 669–674 fps active) | GPU nhiều NVENC (và nhiều NVDEC) |
+| `dom-motion` không blur | NVENC | 94,4% (705 / 746 fps) | GPU nhiều NVENC |
+| `dom-motion --nvof`, preset `fast` | NVENC (OFA 67–74%) | 90–91% (676–685 / 749 fps) | 2 NVENC + 1 OFA chỉ tới ~950–1.000 fps rồi chạm OFA |
+| `dom-motion --nvof`, preset `balanced` | OFA (93%) | — | Nhiều NVENC không giúp; cần OFA nhanh hơn hoặc preset `fast` |
+| `dom-motion` `sub=8` thật + atlas | Chromium GPU raster | ~2.526 subframe/s | Giảm số subframe (NVOF) |
+
+### 7.2. Phần mềm (Electron/Chromium OSR)
+
+- `ExternalBeginFrameSource` ở 720 Hz đốt ~30% một nhân trên `VizCompositorThread` (gần như toàn kernel time) và gây jitter 0–1,39 ms trên các workload `sub=8` không atlas. Không ảnh hưởng wall time của workload bị NVENC chặn.
+- `Map()` đọc marker trên shared texture mất 375–636 µs vì phải chờ Chromium raster xong. Ở workload nhiều worker, thời gian này được che bởi worker khác; ở `sub=8` 1 worker thì nằm thẳng trên đường găng.
+- Khởi động lạnh 0,7–1,1 s (Electron + D3D11). Đã có cách tránh: `createRenderer()` / `--daemon`.
+
+### 7.3. CPU (v4.3)
+
+| Workload | Browser | GPU process | Renderer |
+| --- | ---: | ---: | ---: |
+| `dom8 --nvof w=2` | 159% (trước v4.3: 227%) | 130% | 85% |
+| `reel15 w=2` | 130% | 97% | 71% |
+| `dom2 sub=8 w=1` | 79% | 117% | 61% |
+
+---
+
+## 8. Việc còn bỏ ngỏ
+
+| Việc | Lý do | Lợi ích dự kiến |
+| --- | --- | --- |
+| Vá Electron/Chromium để mở `SendExternalBeginFrame` / `beginFrame` đồng bộ cho OSR `useSharedTexture` | Bỏ được nhịp BeginFrame rỗng và marker hack | ~30% một nhân CPU; bỏ jitter ở `sub=8` |
+| Benchmark trên GPU nhiều NVENC (4070 Ti/4080/4090/5070 Ti/5080/5090) | Engine đã tự chia tải nhiều NVENC nhưng chưa đo trên máy thật | Không blur: gần ×2–×3 |
+| Benchmark QSV/AMF | Đã có code, máy hiện tại không có phần cứng | — |
+| Đọc SHM không copy (external Buffer trỏ vào view) | 32 ms mux live còn lại do page fault khi copy | Live mux 38 → ~10–20 ms; phải xử lý vòng đời SHM theo GC |
+| Nối SHM cuốn chiếu cho worker đuôi | Video dài (phút–giờ) vượt 512 MB phải spill ra đĩa (ghi 2 lần) | Video dài |
+| Chia segment theo vị trí keyframe của video nguồn | Lệch tải ~60 ms ở `motion-reel` | ~4% |
+| Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
+| Mở rộng adapter sang build Remotion/Hyperframes thật | Mới có hook cơ bản | Tương thích |
+
+Ngoài phạm vi "1 máy": phân tán segment qua nhiều GPU/máy (segment đã độc lập và cho kết quả trùng từng byte), replay display list trên GPU, ghép ở tầng bitstream.
+
+---
+
+## 9. Checklist khi phát triển tiếp
+
+### 9.1. Trước khi tối ưu
+
+1. Kiểm tra GPU sạch: `nvidia-smi pmon -c 1`. Cắm sạc.
+2. Đo baseline cùng phiên, cùng máy, chạy nối tiếp với bản sửa.
+3. Ghi lại giả thuyết theo dạng: "nếu X đúng thì phép đo Y sẽ cho Z". Kiểm tra [mục 5](#5-các-giả-thuyết-đã-bị-bác-bỏ) xem đã bị bác bỏ chưa.
+4. Xác định workload đang bị khối nào chặn (`nvidia-smi dmon`). Nếu NVENC/OFA đã ~100% thì tối ưu CPU/shader sẽ không đổi wall time.
+
+### 9.2. Bộ benchmark chuẩn
+
+```powershell
+npm run build:native
+npm run bench                                                    # motion-reel 15 s, mặc định
+npm run bench -- --preset fast --warm 3 --segment-seconds auto  # motion-reel warm tốt nhất
+npm run bench -- --entry examples/dom-motion.html --width 1080 --height 1920 --fps 60 --duration 2 --subframes 8 --workers 1 --warm 3
+npm run bench -- --entry examples/dom-motion.html --width 1080 --height 1920 --fps 60 --duration 8 --nvof --preset fast --workers 2 --warm 3
+npm run bench -- --entry examples/dom-motion.html --width 1080 --height 1920 --fps 60 --duration 8 --nvof --atlas --preset fast --workers 2 --warm 3
+npm run bench -- --preset fast --stream --chunk-frames 8 --warm 2   # TTFB live fMP4
+```
+
+Mốc tham chiếu (v4.3, warm, GPU sạch): reel 15 s ≈ 1,46–1,49 s; `dom-motion` 2 s `sub=8` w=1 ≈ 1,37–1,41 s; `dom-motion` 8 s `--nvof` w=2 ≈ 0,72 s; `--nvof --atlas` ≈ 0,78 s; TTFB live ≈ 68 ms.
+
+### 9.3. Sau khi sửa
+
+1. `npm test` phải pass hết (60 test ở `3342e55`). Các test giữ an toàn cho tối ưu:
+   - byte-identical giữa số worker, giữa cold/warm, giữa stream/file;
+   - NVOF warm reuse giữ hash qua nhiều lần chạy;
+   - khớp từng frame `<video>` với `reel.mp4` qua ranh giới segment và khi seek giữa GOP;
+   - PSNR của shader NVOF so với `sub=8` thật;
+   - parity bit-for-bit giữa HLSL native và WebGL2 fallback, giữa muxer native và FFmpeg.
+2. So SHA-256 output trước/sau. Nếu khác thì phải giải thích được (ví dụ thuật toán xấp xỉ) và có PSNR.
+3. Đo lại bằng chính công cụ đã phát hiện vấn đề (ví dụ đếm lại BMF bằng Perfetto).
+4. Gỡ code đo tạm, đối chiếu hash file native với bản sao lưu.
+5. Cập nhật tài liệu này: thêm vòng mới, thêm giả thuyết bác bỏ vào [mục 5](#5-các-giả-thuyết-đã-bị-bác-bỏ).
+
+---
+
+## 10. Phụ lục
+
+### 10.1. Biến môi trường để A/B
+
+| Biến | Tác dụng |
+| --- | --- |
+| `SEEK2MP4_CHROMIUM_ARGS` | Thêm cờ Chromium (cách nhau bằng dấu cách) |
+| `SEEK2MP4_PAINT_RATE` | Ghi đè paint rate OSR (mặc định 720 Hz non-atlas / 480 Hz atlas) |
+| `SEEK2MP4_MAX_IN_FLIGHT` | Số subframe đang trong ống |
+| `SEEK2MP4_BACKEND=webgl` | Ép dùng đường WebGL2 `acc.html` cũ |
+| `SEEK2MP4_NVENC=ffmpeg` | D3D11 YUV420p → FFmpeg thay vì Direct NVENC |
+| `SEEK2MP4_NVENC_PRESET=p1..p7` | Ghi đè preset NVENC |
+| `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | Tuning NVENC |
+| `SEEK2MP4_NVENC_ENGINES=<n>` | Ghi đè số nhân NVENC phát hiện được |
+| `SEEK2MP4_NVENC_SYNC=0\|1\|2` | Đồng bộ NVENC: `Flush` GPU-GPU (mặc định) / `ID3D11Fence` / Query cũ |
+| `SEEK2MP4_NVOF_PERF=slow\|medium\|fast` | Mức OFA (mặc định theo preset) |
+| `SEEK2MP4_NVOF_SYNC`, `SEEK2MP4_NVOF_IN_SYNC` | Cách đồng bộ đầu vào/đầu ra NVOF |
+| `SEEK2MP4_NVOF_LOCK=1` | Bật lại khoá toàn cục quanh `nvOFExecute` |
+| `SEEK2MP4_NVOF_DIRECT_COMP=0` | Tắt composite thẳng vào `ofFrameTex` |
+| `SEEK2MP4_DEV_LOCK=1` | Bật lại `devMtx` trên đường nóng OFA/NVENC |
+| `SEEK2MP4_MKDEV=1` | Đọc marker trên device D3D11 riêng |
+| `SEEK2MP4_PIPELINED_MARKERS=1` | Ring marker 8 slot + fence |
+| `SEEK2MP4_ASYNC_GPU=0\|1`, `SEEK2MP4_ASYNC_PAINT` | Bật/tắt `gpuThread` / paint bất đồng bộ |
+| `SEEK2MP4_NATIVE_VIDEO=0\|1` | Giải mã `<video>` bằng NVDEC native hay WebCodecs |
+| `SEEK2MP4_MUX=ffmpeg\|memory` | Ép đường mux cũ |
+| `SEEK2MP4_MUX_RAM_MB` | Ngưỡng RAM trước khi spill SHM ra đĩa (mặc định 512) |
+| `SEEK2MP4_CMAF_SEGMENT_SHM` | 1 SHM cho cả segment ở live fMP4 |
+| `SEEK2MP4_MULTI_PROCESS=1` | Mỗi worker một process Electron |
+| `SEEK2MP4_MEM_METRICS=1` | Bật lại `app.getAppMetrics()` mỗi segment |
+
+### 10.2. Đường đi của một frame hiện nay
+
+```
+Renderer (Blink)    window.seek(t) trong rAF (chỉ khi còn slot) + marker ở hàng y = H
+   │ Mojo
+GPU process (Viz)   raster + composite → NT shared texture (BGRA)
+   │ paint event
+Electron main       DuplicateHandle → đẩy sang gpuThread  (không gọi D3D11 trên main thread)
+   │
+gpuThread           OpenSharedResource1 (1 lần) → đọc marker 8 px → ack sớm
+                    → [NVDEC native + composite] → [OFA + blur] → pack NV12 trong VRAM
+   │ Flush (đồng bộ GPU-GPU, CPU không chờ)
+nvThread            nvEncEncodePicture → nvEncLockBitstream → Annex-B → AVCC
+   │
+ioThread / SHM      worker 0: WriteFile thẳng vào output.mp4
+                    worker khác: ghi thẳng vào trang SHM → nối vào cuối file
+                    live: chunk CMAF mỗi 8–15 frame → moof + mdat
+   │
+Node                vá header ftyp + moov (+faststart, + audio nếu có) vào đầu file
+```
+
+### 10.3. Thuật ngữ
+
+- **Subframe:** một lần render trong frame đầu ra, dùng để cộng lại thành motion blur (`--subframes 8`).
+- **Marker:** 8 pixel ở hàng `y = H` mã hoá số thứ tự subframe, để xác nhận paint nhận được đúng là frame đã yêu cầu.
+- **Rewind:** chụp lại khi marker không khớp.
+- **Atlas:** vẽ nhiều subframe (hoặc nhiều frame liên tiếp, gọi là temporal atlas) vào lưới trong một lần paint.
+- **Cold / warm:** chạy từ đầu (khởi động Electron) / dùng renderer đã khởi động sẵn (`createRenderer()`, `--daemon`).
+- **BMF:** `BeginMainFrame` của Chromium. **DidNotProduceFrame:** nhịp BeginFrame không tạo ra frame nào.
+- **OFA:** Optical Flow Accelerator, khối phần cứng tính vector chuyển động mà NVOF dùng.
+- **Trần (ceiling):** thông lượng tối đa của một khối khi chạy một mình. Luôn ghi kèm cách đo.
