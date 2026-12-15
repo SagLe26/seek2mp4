@@ -1,6 +1,6 @@
 # Nhật ký nghiên cứu hiệu năng seek2mp4: từ baseline tới Core v4.3
 
-Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
+Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
 
 Cách làm việc trong đợt này là một vòng lặp giữa người và agent: người dùng đưa trực giác ("chưa phải đáy", "core chưa direct", "dữ liệu còn bị chuyển qua lại"), agent biến trực giác đó thành giả thuyết đo được, dựng công cụ đo, rồi sửa. Gần như mọi bước nhảy lớn đều bắt đầu từ một lần người dùng không chịu tin kết luận "đã chạm trần".
 
@@ -32,7 +32,8 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | `dom-motion` 2 s, 1080×1920@60, `sub=8`, 1 worker | 12,08 s wall (10,66 ms/subframe)¹ | **1,37–1,41 s** (warm, 720 Hz) | Cùng cấu hình, blur thật 8 subframe |
 | Như trên, thêm `--atlas` | — | **0,58 s** (warm) | |
 | `dom-motion` 8 s, `sub=8`, 4 worker | 16,59 s wall¹ | 2,51 s (warm) / **0,72 s** với `--nvof` | NVOF là blur xấp xỉ, PSNR 47 dB so với `sub=8` |
-| `motion-reel` 15 s, 1920×1080@60, có `<video>` | không render được (trang không có `window.seek`); seek `<video>` thường ≈ 100 ms/frame ⇒ ~90 s | **1,455 s** (618,6 fps, warm, `--segment-seconds auto`) | NVENC đạt 100% trần D3D11 |
+| `motion-reel` 15 s, 1920×1080@60, có `<video>` | không render được (trang không có `window.seek`); seek `<video>` thường ≈ 100 ms/frame ⇒ ~90 s | 1,455 s ở QP 14 · **1,344–1,350 s** ở QP 11 (~668 fps, warm, `--preset fast --segment-seconds auto`) | QP 11 là mặc định từ vòng 15 |
+| `dom-motion` 24 s không blur (1.440 frame), 2 worker | — | 2,09 s ở QP 14 · **1,68 s** ở QP 11 (858 fps, warm) | Vòng 15 |
 | `dom-motion` 6 s không blur (360 frame) | Playwright 1 trình duyệt PNG: 79,18 s · 6 trình duyệt JPEG: 7,84 s | **0,54 s** (664 fps, warm) | Nhanh hơn 14,5–146,6× |
 | `dom-motion` 6 s có blur | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps) | Nhanh hơn 84× và chất lượng cao hơn |
 | Live fMP4, `motion-reel` 15 s | không có | 1,49 s, **TTFB 68 ms** | `--stream --chunk-frames 8` |
@@ -41,9 +42,10 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 
 ### 1.2. Giới hạn hiện tại (chi tiết ở [mục 7](#7-ranh-giới-hiện-tại))
 
-- `motion-reel` không blur: **NVENC 100%** trần thật. Muốn nhanh hơn phải có GPU nhiều nhân NVENC.
-- `dom-motion` không blur: **94,4%** trần NVENC; thêm worker không đổi wall time.
-- `dom-motion --nvof --preset fast`: **90–91%** trần NVENC, OFA 67–74%.
+- **Trần NVENC phụ thuộc QP** (vòng 15): ở QP ≤ 12, mỗi frame NVENC tốn ít thời gian hơn hẳn so với QP 13–14. Các con số "% trần" dưới đây và ở vòng 14 đều đo ở QP 14.
+- `motion-reel` không blur: **NVENC 100%** trần (ở QP 14). Với QP 11 mặc định nhanh thêm 8,6%.
+- `dom-motion` không blur: **94,4%** trần NVENC ở QP 14; với QP 11 đạt 858 fps (+24,6%). Thêm worker không đổi wall time.
+- `dom-motion --nvof --preset fast`: **90–91%** trần NVENC, OFA 67–74% (ở QP 14). Với QP 11 nhanh thêm 9,5%; chưa đo lại OFA% ở QP 11.
 - `dom-motion --nvof` preset `balanced`: **OFA 93%**, tức OFA là nút thắt.
 - Phần mềm còn lại: `VizCompositorThread` của Chromium đốt ~30% một nhân cho nhịp BeginFrame rỗng. Muốn bỏ phải vá Electron/Chromium.
 
@@ -60,6 +62,8 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | `40b862f` | Core v4.2 | Dọn copy/khoá/syscall thừa (gần như không nhanh hơn, xem [mục 6](#6-các-thay-đổi-không-làm-nhanh-hơn)) |
 | `bd20270` | | Sửa lệch hash cold/warm, audio không cần FFmpeg, QSV/AMF |
 | `3342e55` | Core v4.3 | rAF theo nhu cầu, paint 720 Hz, bỏ `devMtx` trên đường nóng, đặt tên thread |
+| `fc7cbb8` | docs | Tài liệu này |
+| (sau `fc7cbb8`) | QP mặc định 11 | Vòng 15: QP mặc định của NVENC 14 → 11 |
 
 ---
 
@@ -86,7 +90,7 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 
 Bước 8 quan trọng ngang bước 3. Ở vòng cuối, việc phản biện câu "đã đo đủ từ silicon tới Blink" tìm ra 4 chỗ sai trong báo cáo trước (xem [vòng 14](#vòng-14--khép-kín-chuỗi-bằng-chứng)).
 
-### 2.2. Mười hai mẫu suy luận đã tìm ra bottleneck
+### 2.2. Mười ba mẫu suy luận đã tìm ra bottleneck
 
 Mỗi mẫu dưới đây đã thực sự tìm ra ít nhất một bottleneck trong đợt này.
 
@@ -104,6 +108,7 @@ Mỗi mẫu dưới đây đã thực sự tìm ra ít nhất một bottleneck t
 | 10 | **Đo trong điều kiện production** | Micro-benchmark có cùng điều kiện với đường chạy thật không? | `Map()` trên texture nội bộ ở P0: 22 µs. Trên shared texture thật của Chromium: **375–636 µs**. |
 | 11 | **Cùng hệ quy chiếu khi so trần** | Trần đo bằng công cụ nào, nội dung nào? | "Chỉ đạt 85% trần" là sai vì trần lấy từ ffmpeg raw NV12. Đo đúng đường D3D11 thì đạt 100%. Nội dung có blur còn encode nhanh hơn nội dung sắc nét 29%. |
 | 12 | **Quét tham số thay vì đoán** | Giá trị tối ưu là bao nhiêu? | Đề xuất paint rate 72 Hz sẽ làm chậm 5,9×. Quét thực tế thì 720 Hz nhanh hơn 960 Hz 8,6% vì nhịp 960 Hz bị phách với thời gian paint 1,35 ms. |
+| 13 | **Hỏi "trần này đo ở cấu hình nào?" rồi quét chính cấu hình đó** | Khối đang chặn có tham số nào chưa ai quét, kể cả những tham số tưởng chỉ ảnh hưởng chất lượng? | Mọi trần NVENC đều đo ở QP 14. Quét QP 1–26 thì thấy QP 11 nhanh hơn 24,6% trên `dom-motion` (vòng 15). |
 
 ### 2.3. Thang các tầng đo
 
@@ -133,8 +138,9 @@ Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được
 5. **Tổng cộng dồn khác trung vị.** `devMtx` chờ 172,7 ms là tổng của 2 engine × 3 lần chạy, nên mức giảm trung vị 43 ms là khớp, không có "129 ms bị mất".
 6. **Một tối ưu không làm nhanh hơn vẫn là thông tin có giá trị**: nó chứng minh phần đó không nằm trên đường găng (xem v4.2).
 7. **Mọi thay đổi phải có SHA-256 trùng từng bit** giữa số worker khác nhau và giữa cold/warm. Không có điều này thì không biết tối ưu có làm sai output không.
-8. **Kiểm tra GPU sạch trước khi đo** (`nvidia-smi pmon -c 1`). Đã có lượt đo bị UnrealEditor (20% SM) hoặc Firefox (44% DEC) làm sai số.
-9. **Đề xuất từ bên ngoài (kể cả từ một AI khác) phải đo trước khi làm.** Đề xuất 72 Hz và "LDS dilate" đều sẽ gây hại hoặc vô ích nếu làm luôn.
+8. **Một trần chỉ đúng cho đúng cấu hình đã đo nó.** Trần NVENC "746 fps" là trần ở QP 14; ở QP 11 engine đạt 858 fps. Khi khối X bị chặn, hãy liệt kê mọi tham số của X và quét từng cái.
+9. **Kiểm tra GPU sạch trước khi đo** (`nvidia-smi pmon -c 1`). Đã có lượt đo bị UnrealEditor (20% SM) hoặc Firefox (44% DEC) làm sai số.
+10. **Đề xuất từ bên ngoài (kể cả từ một AI khác) phải đo trước khi làm.** Đề xuất 72 Hz và "LDS dilate" đều sẽ gây hại hoặc vô ích nếu làm luôn.
 
 ---
 
@@ -459,6 +465,43 @@ Mỗi vòng ghi theo khung: **khởi nguồn → đo → phát hiện → sửa 
 - **Phần chênh còn lại của `motion-reel`** (1.455 ms wall so với 1.335 ms trần): ~60 ms lệch tải giữa 2 worker (480 vs 420 frame), ~30 ms warm-up, ~30 ms đóng gói `moov`. Thử chia đều bằng `--segment-seconds 7.5` thì **chậm hơn** (1.493 ms) vì keyframe gần nhất ở 7,95 s nên phải giải mã bỏ cả GOP trước đó.
 - `SEEK2MP4_NVENC_TUNING=ll`/`ull` không nhanh hơn `hq`.
 
+### Vòng 15 — Trần NVENC phụ thuộc QP (QP mặc định 14 → 11)
+
+- **Khởi nguồn:** sau khi tài liệu ghi "đã hết mức", người dùng hỏi còn mỏ vàng không. Claude nhìn vào cấu hình của khối đang chặn: cả `motion-reel` lẫn `dom-motion` đều bị NVENC chặn, và NVENC chạy `constqp` 14 cố định. **Mọi trần NVENC trong vòng 10 và 14 đều đo ở QP 14**, chưa ai quét QP. Thêm một dấu hiệu: output `motion-reel` 24,8 Mbps, gấp đôi video nguồn (11,6 Mbps).
+- **Đo:** `.tmp/gold/qp-sweep.mjs` tạo warm renderer, chỉ đổi `qp`, chạy 3–5 lần lấy trung vị, có lượt đảo thứ tự QP để loại ảnh hưởng nhiệt/xung. Thêm `nvidia-smi dmon` và PSNR so với bản QP thấp nhất.
+- **Lần đo đầu bị nhiễu?** Lần quét đầu không đơn điệu (QP 8 nhanh hơn QP 14), nên chạy lại 5 lần với thứ tự đảo. Kết quả lặp lại trong khoảng ±10 ms, tức là hiệu ứng thật chứ không phải nhiễu.
+- **Đối chứng thất bại:** thử mã hoá lại bằng `ffmpeg -hwaccel cuda ... h264_nvenc` để kiểm tra ngoài engine. Không dùng được: riêng bước giải mã NVDEC đã chỉ ~744 fps nên ffmpeg bị chặn ở bước giải mã. Kết luận chỉ dựa trên engine thật + `nvidia-smi`.
+- **Kết quả `motion-reel` 15 s** (`--preset fast`, w=2, `--segment-seconds auto`, ms trung vị):
+
+```
+QP:   8    10   11   12   13   14   15   16   17   18   19   20   21   22   23   24   26
+ms: 1376 1350 1344 1384 1420 1460 1458 1359 1415 1440 1424 1419 1418 1290 1290 1299 1369
+```
+
+- **Kết quả `dom-motion` 24 s** (1.440 frame, `sub=1`, `--preset fast`, w=2):
+
+```
+QP:  1    4    6    8    9    10   11   12  | 13   | 14   16   18   22   24
+ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
+```
+
+- **Phát hiện:**
+  - Tốc độ NVENC **không tỉ lệ với lượng bit** (QP 8 nhiều bit hơn mà vẫn nhanh hơn QP 14) mà có dạng răng cưa, với một vách giữa QP 12 và 14. QP 14 mặc định nằm đúng chỗ chậm.
+  - `nvidia-smi dmon`: NVENC bận **99% ở cả QP 11 lẫn QP 14**, nhưng mỗi frame tốn 1,165 ms (QP 11) so với 1,452 ms (QP 14). Không có gì trong pipeline rẻ đi khi QP thấp hơn, nên đây là hành vi bên trong NVENC (nhiều khả năng do bộ quyết định chế độ mã hoá).
+  - Chất lượng: QP 11 có PSNR **cao hơn** QP 14 (`dom` 52,36 so với 52,06 dB; `reel` 52,09 so với 51,49 dB, so với bản QP 1/QP 8).
+- **Sửa:** QP mặc định của NVENC 14 → 11 (`src/qp.ts`, `DEFAULT_NVENC_QP`). QSV/AMF giữ 14 vì chưa đo vách QP trên các encoder đó. Sửa luôn khoá cache của daemon (trước đây `qp ?? 14`, sẽ làm request `--qp 14` tường minh dùng nhầm renderer QP 11) và fallback `Number(qp) || 14` (từng biến `--qp 0` thành 14).
+- **Kết quả (warm, QP 14 → QP 11):**
+
+| Workload | QP 14 | QP 11 | Nhanh hơn | File |
+| --- | ---: | ---: | ---: | ---: |
+| `dom-motion` 24 s không blur | 2.091 ms (689 fps) | **1.678 ms (858 fps)** | **+24,6%** | 4,29 → 6,47 MB (+51%) |
+| `dom-motion` 24 s `--nvof` fast | 2.094 ms | **1.913 ms** | **+9,5%** | 8,14 → 10,96 MB (+35%) |
+| `motion-reel` 15 s | 1.458–1.461 ms | **1.344–1.350 ms** | **+8,6%** | 46,4 → 58,8 MB (+27%) |
+| `dom-motion` 24 s `--nvof` balanced | 3.042 ms | 3.048 ms | 0% (OFA chặn, đúng như vòng 14 dự đoán) | +32% |
+
+- Render mặc định sau khi sửa trùng từng byte với `--qp 11`.
+- **Chưa biết:** vách QP này đo trên RTX 3060 Laptop (NVENC Ampere, driver 610.74). NVENC Ada/Blackwell có thể có vách ở QP khác; cần quét lại khi có máy khác.
+
 ---
 
 ## 5. Các giả thuyết đã bị bác bỏ
@@ -484,6 +527,8 @@ Mỗi vòng ghi theo khung: **khởi nguồn → đo → phát hiện → sửa 
 | NVDEC decode 8× khi `sub=8` | 1,00×/frame | 13 |
 | Paint rate nên là `fps × 1,2` (72 Hz) | 120 Hz đã chậm 5,9×; seek2mp4 paint 300–700 lần/s | 13 |
 | NVENC bị đói 15% | Trần cũ sai hệ quy chiếu; thêm worker không đổi wall | 14 |
+| Trần NVENC là hằng số của phần cứng; QP chỉ ảnh hưởng chất lượng và dung lượng | Ở QP 11 NVENC (99% bận) tốn 1,165 ms/frame so với 1,452 ms ở QP 14 | 15 |
+| QP thấp hơn (nhiều bit hơn) thì NVENC chậm hơn | QP 1–12 đều nhanh hơn QP 14 | 15 |
 | Còn 129 ms tranh chấp khoá chưa giải thích | Nhầm tổng cộng dồn với trung vị; sau v4.3 `calls=0` | 14 |
 | `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
 
@@ -517,8 +562,8 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Workload | Khối bị chặn | Mức đạt | Muốn nhanh hơn |
 | --- | --- | --- | --- |
-| `motion-reel` không blur | NVENC | 100% trần D3D11 (670–677 / 669–674 fps active) | GPU nhiều NVENC (và nhiều NVDEC) |
-| `dom-motion` không blur | NVENC | 94,4% (705 / 746 fps) | GPU nhiều NVENC |
+| `motion-reel` không blur | NVENC | 100% trần D3D11 ở QP 14 (670–677 / 669–674 fps active); QP 11: ~668 fps wall | GPU nhiều NVENC (và nhiều NVDEC) |
+| `dom-motion` không blur | NVENC | 94,4% ở QP 14 (705 / 746 fps); QP 11: 858 fps | GPU nhiều NVENC |
 | `dom-motion --nvof`, preset `fast` | NVENC (OFA 67–74%) | 90–91% (676–685 / 749 fps) | 2 NVENC + 1 OFA chỉ tới ~950–1.000 fps rồi chạm OFA |
 | `dom-motion --nvof`, preset `balanced` | OFA (93%) | — | Nhiều NVENC không giúp; cần OFA nhanh hơn hoặc preset `fast` |
 | `dom-motion` `sub=8` thật + atlas | Chromium GPU raster | ~2.526 subframe/s | Giảm số subframe (NVOF) |
@@ -543,6 +588,9 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Việc | Lý do | Lợi ích dự kiến |
 | --- | --- | --- |
+| Quét vách QP trên NVENC Ada/Blackwell và trên QSV/AMF | QP 11 chỉ được chứng minh trên RTX 3060 Laptop | Có thể cần QP mặc định theo từng đời GPU |
+| Đo lại OFA% và trần NVOF fast ở QP 11 | Sau vòng 15, NVOF fast có thể đã chuyển sang bị OFA chặn | Biết bước tiếp cho `--nvof` |
+| H.265/HEVC output | File nhỏ hơn ở cùng chất lượng; cần muxer `hvcC` và đo tốc độ NVENC HEVC | Dung lượng |
 | Vá Electron/Chromium để mở `SendExternalBeginFrame` / `beginFrame` đồng bộ cho OSR `useSharedTexture` | Bỏ được nhịp BeginFrame rỗng và marker hack | ~30% một nhân CPU; bỏ jitter ở `sub=8` |
 | Benchmark trên GPU nhiều NVENC (4070 Ti/4080/4090/5070 Ti/5080/5090) | Engine đã tự chia tải nhiều NVENC nhưng chưa đo trên máy thật | Không blur: gần ×2–×3 |
 | Benchmark QSV/AMF | Đã có code, máy hiện tại không có phần cứng | — |
@@ -577,7 +625,7 @@ npm run bench -- --entry examples/dom-motion.html --width 1080 --height 1920 --f
 npm run bench -- --preset fast --stream --chunk-frames 8 --warm 2   # TTFB live fMP4
 ```
 
-Mốc tham chiếu (v4.3, warm, GPU sạch): reel 15 s ≈ 1,46–1,49 s; `dom-motion` 2 s `sub=8` w=1 ≈ 1,37–1,41 s; `dom-motion` 8 s `--nvof` w=2 ≈ 0,72 s; `--nvof --atlas` ≈ 0,78 s; TTFB live ≈ 68 ms.
+Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi ghi khác): reel 15 s ≈ 1,46–1,49 s ở QP 14 / **1,34–1,35 s ở QP 11 mặc định** (`--preset fast --segment-seconds auto`); `dom-motion` 24 s không blur w=2 QP 11 ≈ 1,68 s; `dom-motion` 2 s `sub=8` w=1 ≈ 1,37–1,41 s; `dom-motion` 8 s `--nvof` w=2 ≈ 0,72 s; `--nvof --atlas` ≈ 0,78 s; TTFB live ≈ 68 ms.
 
 ### 9.3. Sau khi sửa
 

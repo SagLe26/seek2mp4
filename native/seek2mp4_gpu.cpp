@@ -1279,7 +1279,7 @@ static constexpr int NVENC_INFLIGHT_DEPTH = 4;
 static constexpr size_t DIRECT_FLUSH_THRESHOLD = 512 * 1024;
 
 struct Engine {
-  int W = 0, H = 0, sub = 1, fps = 60, qp = 14, presetMode = 0;
+  int W = 0, H = 0, sub = 1, fps = 60, qp = 11, presetMode = 0;
   int cols = 1, rows = 1, cells = 1, steps = 1;
 
   // Per-Engine isolated D3D11 device + shaders (zero global mutex contention across multi-NVENC workers!)
@@ -3486,7 +3486,7 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
   std::string err;
   if (!gGpu.ensureInit(err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
 
-  int32_t W = 0, H = 0, sub = 1, fps = 60, qp = 14, cols = 1, rows = 1, blurMode = 0, presetMode = 0;
+  int32_t W = 0, H = 0, sub = 1, fps = 60, qp = 11, cols = 1, rows = 1, blurMode = 0, presetMode = 0;
   uint32_t seed = 1701;
   bool wantNvenc = false;
   double shutterD = 0.5;

@@ -123,7 +123,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
   try {
     initRes = addon.init(
       W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
-      Number(fps) || 60, Number(qp) || 14,
+      Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
       atlasCols, atlasRows,
       wantNvof ? 1 : 0, shutterNum, presetMode
     );

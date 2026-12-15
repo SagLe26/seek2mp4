@@ -594,7 +594,7 @@ async function runWorkerSlot(slotId) {
       ditherSeed: cfg.ditherSeed,
       encoder: cfg.encoder || 'nvenc',
       fps: Number(cfg.fps) || 60,
-      qp: Number(cfg.qp) || 14,
+      qp: Number.isFinite(Number(cfg.qp)) ? Number(cfg.qp) : 11,
       preset: cfg.preset || 'balanced',
       atlasCols: atlas ? atlas.cols : 1,
       atlasRows: atlas ? atlas.rows : 1,

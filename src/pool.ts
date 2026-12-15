@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
 import { electronDir, killProcessTree } from './env.js';
+import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
@@ -739,7 +740,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     shutter: opts.shutter ?? 0.5,
     encoder: opts.encoder || 'nvenc',
     preset: opts.preset || 'balanced',
-    qp: opts.qp ?? 14,
+    qp: opts.qp ?? defaultQpFor(opts.encoder || 'nvenc'),
     ditherSeed: opts.ditherSeed,
     chromiumArgs: profile.chromiumArgs,
     persistentCache: profile.persistentCache,

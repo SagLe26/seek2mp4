@@ -117,7 +117,7 @@ function rendererConfigKey(opts: RenderOptions): string {
     atlas: Boolean(opts.atlas),
     encoder: opts.encoder ?? 'auto',
     preset: opts.preset ?? 'balanced',
-    qp: opts.qp ?? 14,
+    qp: opts.qp ?? null,
     crf: opts.crf ?? 16,
     workers: opts.workers ?? null,
     ffmpegPath: opts.ffmpegPath ?? ''

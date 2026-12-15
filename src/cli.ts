@@ -46,7 +46,7 @@ Render options:
   --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
   --audio [auto|none|<path>]  Pass-through mux AAC/MP4 audio without FFmpeg (default: none; bare --audio = auto)
-  --qp <n>                    NVENC constqp value (default: 14)
+  --qp <n>                    Constant QP (default: 11 for NVENC, 14 for QSV/AMF)
   --crf <n>                   x264 CRF value (default: 16)
   --ffmpeg <path>             Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
   --stats                     Print per-segment timings after rendering

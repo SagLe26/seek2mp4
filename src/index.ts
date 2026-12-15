@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { defaultQpFor } from './qp.js';
 import {
   assertSupportedPlatform,
   DITHER_SEED,
@@ -111,6 +112,11 @@ export interface RenderOptions {
   preset?: NvencPreset;
   /** Audio pass-through muxing: "none" (default), "auto" (detect local <video>/<audio> MP4), or explicit .mp4/.m4a path. */
   audio?: AudioOption;
+  /**
+   * Constant QP. Default: 11 for NVENC, 14 for QSV/AMF. On NVENC (measured on an RTX 3060
+   * Laptop) QP <= 12 encodes 9-25% faster than QP 14 at higher quality; see
+   * docs/PERFORMANCE-RESEARCH.md.
+   */
   qp?: number;
   crf?: number;
   ffmpegPath?: string;
@@ -959,7 +965,6 @@ function resolveRuntimeConfig(opts: {
   const subframes = blurMode === 'optical-flow' ? 1 : (opts.subframes ?? 1);
   const shutter = opts.shutter ?? 0.5;
   const preset: NvencPreset = opts.preset ?? 'balanced';
-  const qp = opts.qp ?? 14;
   const crf = opts.crf ?? 16;
 
   let ffmpegBin = opts.ffmpegPath ? resolveFfmpeg(opts.ffmpegPath) : '';
@@ -987,6 +992,7 @@ function resolveRuntimeConfig(opts: {
   });
   if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
   const encoder: ResolvedEncoder = resolvedEnc.encoder;
+  const qp = opts.qp ?? defaultQpFor(encoder);
 
   const estFrames = opts.estimatedFrames ?? Math.round(opts.fps * 15);
   const canMemoryMux = shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames);
@@ -1462,6 +1468,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
 }
 
 export { DITHER_SEED, shutterTimes, resolveFfmpeg } from './env.js';
+export { DEFAULT_NVENC_QP, DEFAULT_QP, defaultQpFor } from './qp.js';
 export {
   writeFaststartMp4,
   annexBToAvccSegment,
