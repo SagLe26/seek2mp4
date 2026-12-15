@@ -66,9 +66,10 @@ function assertReelVideoAlignment(outMp4, frames) {
     '-frames:v', String(frames), '-f', 'rawvideo', 'pipe:1'
   ], { maxBuffer: 64 * 1024 * 1024 });
 
-  // Inner video region (inset 16px from the 1200x675 <video> box at x=352, y=100 on 1920x1080)
-  const srcBuf = decodeCrop(reelSrcMp4, 'crop=1868:1028:26:26');
-  const outBuf = decodeCrop(outMp4, 'crop=1168:644:368:116');
+  // The page shows reel.mp4 full-frame at 1920x1080, so source and output share the same inner crop
+  const innerCrop = 'crop=1868:1028:26:26';
+  const srcBuf = decodeCrop(reelSrcMp4, innerCrop);
+  const outBuf = decodeCrop(outMp4, innerCrop);
   assert.equal(srcBuf.length, frames * fsz);
   assert.equal(outBuf.length, frames * fsz);
 

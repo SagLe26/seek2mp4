@@ -45,7 +45,7 @@ Chromium's HTTP, script code and GPU shader caches persist between renders in `%
 - `SEEK2MP4_CACHE_DIR=<dir>` moves the cache; `SEEK2MP4_CACHE_DIR=off` disables it.
 - Deleting the folder is safe when no render is running.
 
-Google Fonts can make renders differ. For the same CSS URL, Google sometimes returns a different font file. In about 1 in 20 renders of `examples/motion-reel` that downloaded the fonts, one worker got a different Archivo file, which moved a few glyphs by 1/64 px. The cache keeps repeated renders on one machine identical for 24 hours (and up to 7 more days while the CSS is revalidated). **For byte-identical output on every machine, serve fonts as files next to the page.**
+Google Fonts can make renders differ. For the same CSS URL, Google sometimes returns a different font file. In about 1 in 20 renders of an earlier version of `examples/motion-reel` (which loaded Archivo from Google Fonts) that downloaded the fonts, one worker got a different Archivo file, which moved a few glyphs by 1/64 px. The cache keeps repeated renders on one machine identical for 24 hours (and up to 7 more days while the CSS is revalidated). **For byte-identical output on every machine, serve fonts as files next to the page.**
 
 ## Layout caveats
 
@@ -56,6 +56,6 @@ Google Fonts can make renders differ. For the same CSS URL, Google sometimes ret
 
 `examples/` ships with seek2mp4:
 
-- `motion-reel/index.html`: a 15 s 1080p60 showcase with an embedded H.264 `<video>`, a live timeline UI and Google Fonts. It is the default `seek2mp4 bench` workload and renders without any change to the page.
+- `motion-reel/index.html`: a 15 s 1080p60 reel, `reel.mp4` played full-frame by a single `<video>` with no other page content. It has no `window.seek`; seek2mp4 drives the video itself through the native D3D11/NVDEC path. It is the default `seek2mp4 bench` workload.
 - `dom-motion.html`: synthetic DOM/CSS motion, good for testing motion blur.
 - `canvas.html`: synthetic Canvas 2D drawing.
