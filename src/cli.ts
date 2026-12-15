@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { render, renderStream, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
 import { setup } from './setup.js';
+import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
 // "node dist/cli.js" when run from a source checkout.
@@ -16,6 +17,7 @@ function printUsage(): void {
   console.log(`Usage:
   seek2mp4 setup [--ffmpeg <path>]
   seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> --fps <fps> --duration <sec> [options]
+  seek2mp4 daemon <start|status|stop> [--idle-ms <ms>]
 
 Commands:
   setup                       Download the Electron runtime (about 160 MB, once) and check
@@ -25,6 +27,8 @@ Commands:
 Render options:
   -o, --output <path>         Output MP4 file path, or "-" to stream live fMP4 to stdout (required)
   --format <fmt>              mp4 (+faststart, default) | fmp4 (fragmented live streaming MP4)
+  --chunk-frames <n>          CMAF live fMP4 chunk size in frames for -o - (default: 15; 0=per-segment)
+  --daemon                    Render via the persistent auto-idle warm background daemon
   --width <px>                Frame width, even integer (required)
   --height <px>               Frame height, even integer (required)
   --fps <n>                   Frames per second (required)
@@ -55,10 +59,19 @@ function parseArgs(argv: string[]) {
     process.exit(0);
   }
   const cmd = argv[0];
-  if (cmd !== 'render' && cmd !== 'setup') {
-    console.error(`Unknown command "${cmd}". Expected "render" or "setup".`);
+  if (cmd !== 'render' && cmd !== 'setup' && cmd !== 'daemon') {
+    console.error(`Unknown command "${cmd}". Expected "render", "setup", or "daemon".`);
     printUsage();
     process.exit(1);
+  }
+  if (cmd === 'daemon') {
+    const action = argv[1] || 'status';
+    let idleTimeoutMs: number | undefined;
+    for (let i = 2; i < argv.length; i++) {
+      if (argv[i] === '--idle-ms' && i + 1 < argv.length) idleTimeoutMs = Number(argv[++i]);
+      else throw new Error(`Unknown daemon option "${argv[i]}"`);
+    }
+    return { cmd: 'daemon', action, idleTimeoutMs } as const;
   }
 
   if (cmd === 'setup') {
@@ -90,6 +103,8 @@ function parseArgs(argv: string[]) {
   let ffmpegPath: string | undefined;
   let stats = false;
   let atlas = false;
+  let daemon = false;
+  let chunkFrames: number | undefined;
 
   const take = (i: number, flag: string): string => {
     if (i + 1 >= argv.length) {
@@ -120,6 +135,8 @@ function parseArgs(argv: string[]) {
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
     else if (a === '--stats') { stats = true; }
     else if (a === '--atlas') { atlas = true; }
+    else if (a === '--daemon') { daemon = true; }
+    else if (a === '--chunk-frames') { chunkFrames = Number(take(i++, a)); }
     else if (a.startsWith('-')) {
       throw new Error(`Unknown option: ${a}`);
     } else if (!entry) {
@@ -129,7 +146,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas };
+  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, encoder, preset, qp, crf, ffmpegPath, stats, atlas, daemon, chunkFrames };
 }
 
 function printStats(res: RenderResult): void {
@@ -174,6 +191,25 @@ async function main(): Promise<void> {
         : `\nNot ready: fix the FAIL items above, then run "${self} setup" again.`);
       process.exit(ok ? 0 : 1);
     }
+    if (opts.cmd === 'daemon') {
+      if (opts.action === '_serve') {
+        await runDaemonServer({ idleTimeoutMs: opts.idleTimeoutMs });
+        return;
+      }
+      if (opts.action === 'start') {
+        const st = await startDaemon({ idleTimeoutMs: opts.idleTimeoutMs });
+        console.log(`seek2mp4 daemon running (pid=${st.pid}, port=${st.port}, idleTimeoutMs=${st.idleTimeoutMs})`);
+        return;
+      }
+      if (opts.action === 'stop') {
+        const stopped = await stopDaemon();
+        console.log(stopped ? 'seek2mp4 daemon stopped.' : 'seek2mp4 daemon was not running.');
+        return;
+      }
+      const st = await getDaemonStatus();
+      console.log(st.running ? JSON.stringify(st) : 'seek2mp4 daemon is not running.');
+      return;
+    }
     if (opts.output === '-') {
       if (opts.format === 'mp4') {
         throw new Error('Streaming to stdout ("-o -") requires --format fmp4 (omit --format or pass --format fmp4).');
@@ -193,7 +229,7 @@ async function main(): Promise<void> {
       );
       return;
     }
-    const res = await render(opts);
+    const res = opts.daemon ? await renderViaDaemon(opts) : await render(opts);
     const kb = (res.outputBytes / 1024).toFixed(1);
     const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
     const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';

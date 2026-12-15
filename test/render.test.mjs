@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getGpuCapabilities, probeNvenc, render, renderStream, resolveFfmpeg } from '../dist/index.js';
+import { createRenderer, getDaemonStatus, getGpuCapabilities, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
 
 const W = 540;
 const H = 960;
@@ -702,7 +702,8 @@ describe('seek2mp4 render integration', () => {
       if (sz === 1) sz = Number(fmp4Buf.readBigUInt64BE(o + 8));
       fboxes.push(ty); o += sz;
     }
-    assert.deepEqual(fboxes, ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat']);
+    // Default CMAF chunkFrames=15 splits 2x30-frame segments into 4 moof+mdat live fragments!
+    assert.deepEqual(fboxes, ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat']);
 
     // 2. Warm renderer.renderStream() must match cold renderStream() byte-for-byte
     const renderer = await createRenderer({ entry: indexHtml, width: W, height: H, fps: FPS, workers: 2, encoder: 'nvenc' });
@@ -733,5 +734,30 @@ describe('seek2mp4 render integration', () => {
     ], { maxBuffer: 64 * 1024 * 1024 });
     fs.writeFileSync(outStdoutFmp4, stdoutBuf);
     assert.equal(sha256File(outStdoutFmp4), sha256File(outFmp4), 'CLI -o - stdout fMP4 must match renderStream() byte-for-byte');
+  });
+  it('renders via the auto-idle persistent CLI daemon with byte-identical output vs cold render', async () => {
+    const prevDaemonFile = process.env.SEEK2MP4_DAEMON_FILE;
+    process.env.SEEK2MP4_DAEMON_FILE = path.join(tmpDir, 'test-daemon.json');
+    const outCold = path.join(tmpDir, 'daemon-cold.mp4');
+    const outD1 = path.join(tmpDir, 'daemon-1.mp4');
+    const outD2 = path.join(tmpDir, 'daemon-2.mp4');
+    try {
+      const rCold = await render({ entry: indexHtml, output: outCold, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+      const st0 = await startDaemon({ idleTimeoutMs: 60000 });
+      assert.equal(st0.running, true);
+      const r1 = await renderViaDaemon({ entry: indexHtml, output: outD1, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+      const r2 = await renderViaDaemon({ entry: indexHtml, output: outD2, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+      const st1 = await getDaemonStatus();
+      assert.equal(st1.running, true);
+      assert.ok((st1.jobsServed ?? 0) >= 2, `expected daemon jobsServed >= 2, got ${st1.jobsServed}`);
+      assert.equal(r1.frames, rCold.frames);
+      assert.equal(r2.frames, rCold.frames);
+      assert.equal(sha256File(outD1), sha256File(outCold), 'daemon job 1 must match cold render byte-for-byte');
+      assert.equal(sha256File(outD2), sha256File(outCold), 'daemon job 2 must match cold render byte-for-byte');
+    } finally {
+      await stopDaemon().catch(() => {});
+      if (prevDaemonFile === undefined) delete process.env.SEEK2MP4_DAEMON_FILE;
+      else process.env.SEEK2MP4_DAEMON_FILE = prevDaemonFile;
+    }
   });
 });

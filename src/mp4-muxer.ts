@@ -478,7 +478,7 @@ export function buildFmp4InitSegment(opts: Fmp4InitOptions): Buffer {
  * Builds an ISO-BMFF Fragmented MP4 media segment (`moof[mfhd + traf(tfhd + tfdt + trun)] + mdat`).
  * Returns separate `[moof, mdatHdr, mdat]` buffers or concatenated fragment for zero-copy streaming.
  */
-export function buildFmp4MediaSegment(opts: Fmp4MediaSegmentOptions): Buffer {
+export function buildFmp4MediaSegmentParts(opts: Fmp4MediaSegmentOptions): Buffer[] {
   const { sequenceNumber, baseMediaDecodeTime, mdat, sampleSizes, syncSamples } = opts;
   const n = sampleSizes.length;
   if (n === 0) throw new Error('buildFmp4MediaSegment requires at least one sample');
@@ -533,7 +533,11 @@ export function buildFmp4MediaSegment(opts: Fmp4MediaSegmentOptions): Buffer {
     mdatHdr.writeUInt32BE((mdat.length + 8) >>> 0, 0);
     mdatHdr.write('mdat', 4, 4, 'ascii');
   }
-  return Buffer.concat([moof, mdatHdr, mdat]);
+  return mdat.length > 0 ? [moof, mdatHdr, mdat] : [moof, mdatHdr];
+}
+
+export function buildFmp4MediaSegment(opts: Fmp4MediaSegmentOptions): Buffer {
+  return Buffer.concat(buildFmp4MediaSegmentParts(opts));
 }
 
 /**

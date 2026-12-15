@@ -73,9 +73,20 @@ export interface PersistentPoolOptions {
   waitReady?: boolean;
 }
 
+export interface DirectChunkRecord {
+  segIndex: number;
+  chunkIdx: number;
+  shmName: string;
+  mdatBytes: number;
+  sps: Buffer;
+  pps: Buffer;
+  sampleSizes: Uint32Array;
+  syncSamples: Uint32Array;
+}
+
 export interface DirectSegmentRecord {
   segIndex: number;
-  outMode: 1 | 2;
+  outMode: 1 | 2 | 3;
   sps: Buffer;
   pps: Buffer;
   sampleSizes: Uint32Array;
@@ -84,6 +95,7 @@ export interface DirectSegmentRecord {
   directPath?: string;
   directEndOffset?: number;
   shmName?: string;
+  chunkCount?: number;
 }
 
 export type DirectStreamConfig =
@@ -99,6 +111,7 @@ export type DirectStreamConfig =
   | {
       mode: 'fmp4-shm';
       shmPrefix: string;
+      chunkFrames?: number;
     };
 
 export interface PoolJobOptions {
@@ -107,6 +120,7 @@ export interface PoolJobOptions {
   segments: SegmentJob[];
   directStream?: DirectStreamConfig;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
+  onLiveChunk?: (chunk: DirectChunkRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
   shutdownWhenIdle?: boolean;
@@ -227,6 +241,7 @@ interface ActiveJobState {
   completedSegs: number;
   shutdownWhenIdle: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
+  onLiveChunk?: (chunk: DirectChunkRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   resolve: (res: PoolJobResult) => void;
   reject: (err: Error) => void;
@@ -467,7 +482,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       }
       activeJob.segDirectTarget.set(seg.index, directTarget);
     } else if (ds?.mode === 'fmp4-shm') {
-      outMode = 2;
+      const cf = Number(ds.chunkFrames) || 0;
+      outMode = cf > 0 ? 3 : 2;
       directTarget = `${ds.shmPrefix}-s${seg.index}`;
       activeJob.segDirectTarget.set(seg.index, directTarget);
     }
@@ -479,7 +495,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         times: seg.times,
         ffmpegArgs: seg.ffmpegArgs,
         ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {}),
-        ...(outMode > 0 ? { outMode, directTarget, directOffset, closeDirect } : {})
+        ...(outMode > 0 ? { outMode, directTarget, directOffset, closeDirect, ...(outMode === 3 && ds?.mode === 'fmp4-shm' ? { chunkFrames: Number(ds.chunkFrames) || 15 } : {}) } : {})
       }) + '\n'
     );
   };
@@ -572,6 +588,20 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         } else if (ev.type === 'seg-captured') {
           slot.busy = false;
           dispatchNext(slot);
+        } else if (ev.type === 'seg-chunk' && activeJob && activeJob.onLiveChunk && ev.chunk) {
+          const c = ev.chunk;
+          const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+          const rec: DirectChunkRecord = {
+            segIndex: num(c.segIndex),
+            chunkIdx: num(c.chunkIdx),
+            shmName: String(c.shmName || ''),
+            mdatBytes: num(c.mdatBytes),
+            sps: Buffer.from(String(c.spsBase64 || ''), 'base64'),
+            pps: Buffer.from(String(c.ppsBase64 || ''), 'base64'),
+            sampleSizes: readUint32ArrayLE(Buffer.from(String(c.sampleSizesBase64 || ''), 'base64')),
+            syncSamples: readUint32ArrayLE(Buffer.from(String(c.syncSamplesBase64 || ''), 'base64'))
+          };
+          try { activeJob.onLiveChunk(rec); } catch (cbErr) { failPool(cbErr instanceof Error ? cbErr : new Error(String(cbErr))); }
         } else if (ev.type === 'seg-done' && activeJob && typeof ev.segIndex === 'number') {
           slot.pendingSegs.delete(ev.segIndex);
           const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
@@ -595,19 +625,30 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             ...(ev.rawH264 ? { rawH264: true } : {}),
             ...(ev.inMemoryAvcc ? { inMemoryAvcc: true } : {})
           };
-          if (ev.directMeta && (ev.directMeta.outMode === 1 || ev.directMeta.outMode === 2)) {
+          if (ev.directMeta && (ev.directMeta.outMode === 1 || ev.directMeta.outMode === 2 || ev.directMeta.outMode === 3)) {
             const dm = ev.directMeta;
-            const rec: DirectSegmentRecord = {
-              segIndex: ev.segIndex,
-              outMode: dm.outMode === 1 ? 1 : 2,
-              sps: Buffer.from(String(dm.spsBase64 || ''), 'base64'),
-              pps: Buffer.from(String(dm.ppsBase64 || ''), 'base64'),
-              sampleSizes: readUint32ArrayLE(Buffer.from(String(dm.sampleSizesBase64 || ''), 'base64')),
-              syncSamples: readUint32ArrayLE(Buffer.from(String(dm.syncSamplesBase64 || ''), 'base64')),
-              mdatBytes: num(dm.mdatBytes),
-              ...(dm.outMode === 1 ? { directPath: activeJob.segDirectTarget.get(ev.segIndex), directEndOffset: num(dm.directEndOffset) } : {}),
-              ...(dm.outMode === 2 ? { shmName: String(dm.shmName || '') } : {})
-            };
+            const rec: DirectSegmentRecord = dm.outMode === 3
+              ? {
+                  segIndex: ev.segIndex,
+                  outMode: 3,
+                  sps: Buffer.alloc(0),
+                  pps: Buffer.alloc(0),
+                  sampleSizes: new Uint32Array(0),
+                  syncSamples: new Uint32Array(0),
+                  mdatBytes: num(dm.mdatBytes),
+                  chunkCount: num(dm.chunkCount)
+                }
+              : {
+                  segIndex: ev.segIndex,
+                  outMode: dm.outMode === 1 ? 1 : 2,
+                  sps: Buffer.from(String(dm.spsBase64 || ''), 'base64'),
+                  pps: Buffer.from(String(dm.ppsBase64 || ''), 'base64'),
+                  sampleSizes: readUint32ArrayLE(Buffer.from(String(dm.sampleSizesBase64 || ''), 'base64')),
+                  syncSamples: readUint32ArrayLE(Buffer.from(String(dm.syncSamplesBase64 || ''), 'base64')),
+                  mdatBytes: num(dm.mdatBytes),
+                  ...(dm.outMode === 1 ? { directPath: activeJob.segDirectTarget.get(ev.segIndex), directEndOffset: num(dm.directEndOffset) } : {}),
+                  ...(dm.outMode === 2 ? { shmName: String(dm.shmName || '') } : {})
+                };
             activeJob.directSegments[ev.segIndex] = rec;
             if (ev.segIndex === activeJob.headLastSegIndex && rec.outMode === 1) {
               activeJob.headEndOffset = rec.directEndOffset ?? activeJob.headEndOffset;
@@ -833,6 +874,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         completedSegs: 0,
         shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
         onSegmentDone: jobOpts.onSegmentDone,
+        onLiveChunk: jobOpts.onLiveChunk,
         onProgress: jobOpts.onProgress,
         resolve,
         reject,

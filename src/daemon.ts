@@ -1,0 +1,376 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRenderer, type Renderer, type RenderOptions, type RenderResult } from './index.js';
+
+export interface DaemonStateFile {
+  pid: number;
+  port: number;
+  token: string;
+  startedAt: number;
+  idleTimeoutMs: number;
+}
+
+export interface DaemonStatus {
+  running: boolean;
+  pid?: number;
+  port?: number;
+  uptimeMs?: number;
+  idleTimeoutMs?: number;
+  jobsServed?: number;
+  activeKey?: string | null;
+}
+
+const DEFAULT_IDLE_MS = 5 * 60 * 1000;
+
+export function resolveDaemonStatePath(): string {
+  const envPath = String(process.env.SEEK2MP4_DAEMON_FILE || '').trim();
+  if (envPath) return path.resolve(envPath);
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'seek2mp4', 'daemon.json');
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function readStateFile(): DaemonStateFile | null {
+  const p = resolveDaemonStatePath();
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!raw || typeof raw.port !== 'number' || typeof raw.token !== 'string' || typeof raw.pid !== 'number') {
+      return null;
+    }
+    return raw as DaemonStateFile;
+  } catch {
+    return null;
+  }
+}
+
+function removeStateFile(): void {
+  try { fs.unlinkSync(resolveDaemonStatePath()); } catch {}
+}
+
+function sendRpc(port: number, payload: Record<string, unknown>, timeoutMs = 15000): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port });
+    sock.setNoDelay(true);
+    sock.setEncoding('utf8');
+    let buf = '';
+    let settled = false;
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      reject(new Error('seek2mp4 daemon RPC timed out'));
+    }, timeoutMs) : null;
+
+    const finish = (err: Error | null, res?: any) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(res);
+    };
+
+    sock.once('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    sock.once('connect', () => {
+      sock.write(JSON.stringify(payload) + '\n');
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        try {
+          finish(null, JSON.parse(line));
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error('Invalid daemon response'));
+        }
+      }
+    });
+    sock.once('close', () => {
+      if (!settled) finish(new Error('seek2mp4 daemon closed connection unexpectedly'));
+    });
+  });
+}
+
+function rendererConfigKey(opts: RenderOptions): string {
+  return JSON.stringify({
+    width: opts.width,
+    height: opts.height,
+    fps: opts.fps,
+    subframes: opts.subframes ?? 1,
+    shutter: opts.shutter ?? 0.5,
+    blurMode: opts.blurMode ?? 'subframe',
+    atlas: Boolean(opts.atlas),
+    encoder: opts.encoder ?? 'auto',
+    preset: opts.preset ?? 'balanced',
+    qp: opts.qp ?? 14,
+    crf: opts.crf ?? 16,
+    workers: opts.workers ?? null,
+    ffmpegPath: opts.ffmpegPath ?? ''
+  });
+}
+
+export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Promise<void> {
+  const idleTimeoutMs = Math.max(5000, Number(opts.idleTimeoutMs) || DEFAULT_IDLE_MS);
+  const token = crypto.randomBytes(16).toString('hex');
+  const startedAt = Date.now();
+
+  let renderer: Renderer | null = null;
+  let activeKey: string | null = null;
+  let jobsServed = 0;
+  let shuttingDown = false;
+  let idleTimer: NodeJS.Timeout | null = null;
+  let queue: Promise<void> = Promise.resolve();
+
+  const statePath = resolveDaemonStatePath();
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+
+  const server = net.createServer();
+
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    try { server.close(); } catch {}
+    removeStateFile();
+    if (renderer) {
+      const r = renderer;
+      renderer = null;
+      activeKey = null;
+      try { await r.close(); } catch {}
+    }
+    process.exit(0);
+  };
+
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { void shutdown(); }, idleTimeoutMs);
+  };
+
+  const executeRender = async (reqOpts: RenderOptions): Promise<RenderResult> => {
+    resetIdleTimer();
+    const key = rendererConfigKey(reqOpts);
+    if (!renderer || activeKey !== key) {
+      if (renderer) {
+        try { await renderer.close(); } catch {}
+        renderer = null;
+        activeKey = null;
+      }
+      renderer = await createRenderer({
+        entry: reqOpts.entry,
+        width: reqOpts.width,
+        height: reqOpts.height,
+        fps: reqOpts.fps,
+        subframes: reqOpts.subframes,
+        shutter: reqOpts.shutter,
+        blurMode: reqOpts.blurMode,
+        workers: reqOpts.workers,
+        seek: reqOpts.seek,
+        atlas: reqOpts.atlas,
+        encoder: reqOpts.encoder,
+        preset: reqOpts.preset,
+        qp: reqOpts.qp,
+        crf: reqOpts.crf,
+        ffmpegPath: reqOpts.ffmpegPath
+      });
+      activeKey = key;
+    }
+    const res = await renderer.render({
+      entry: reqOpts.entry,
+      seek: reqOpts.seek,
+      output: reqOpts.output,
+      format: reqOpts.format,
+      duration: reqOpts.duration,
+      segmentSeconds: reqOpts.segmentSeconds
+    });
+    jobsServed++;
+    resetIdleTimer();
+    return res;
+  };
+
+  server.on('connection', (sock) => {
+    sock.setNoDelay(true);
+    sock.setEncoding('utf8');
+    let buf = '';
+    const reply = (obj: Record<string, unknown>) => {
+      if (!sock.destroyed) {
+        try { sock.end(JSON.stringify(obj) + '\n'); } catch {}
+      }
+    };
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl).trim();
+      buf = '';
+      let msg: any;
+      try { msg = JSON.parse(line); } catch { reply({ ok: false, error: 'Malformed JSON' }); return; }
+      if (!msg || msg.token !== token) { reply({ ok: false, error: 'Unauthorized' }); return; }
+
+      if (msg.cmd === 'ping') {
+        resetIdleTimer();
+        reply({
+          ok: true,
+          pid: process.pid,
+          port: (server.address() as net.AddressInfo)?.port || 0,
+          uptimeMs: Date.now() - startedAt,
+          idleTimeoutMs,
+          jobsServed,
+          activeKey
+        });
+        return;
+      }
+
+      if (msg.cmd === 'stop') {
+        reply({ ok: true });
+        setTimeout(() => { void shutdown(); }, 20);
+        return;
+      }
+
+      if (msg.cmd === 'render' && msg.options) {
+        const job = async () => {
+          try {
+            const result = await executeRender(msg.options as RenderOptions);
+            reply({ ok: true, result });
+          } catch (err) {
+            reply({ ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+        };
+        queue = queue.then(job, job);
+        return;
+      }
+
+      reply({ ok: false, error: 'Unknown daemon command' });
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address() as net.AddressInfo;
+  const state: DaemonStateFile = {
+    pid: process.pid,
+    port: addr.port,
+    token,
+    startedAt,
+    idleTimeoutMs
+  };
+  fs.writeFileSync(statePath, JSON.stringify(state), 'utf8');
+  resetIdleTimer();
+
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
+}
+
+export async function getDaemonStatus(): Promise<DaemonStatus> {
+  const st = readStateFile();
+  if (!st || !isPidAlive(st.pid)) {
+    if (st) removeStateFile();
+    return { running: false };
+  }
+  try {
+    const res = await sendRpc(st.port, { token: st.token, cmd: 'ping' }, 2000);
+    if (res && res.ok) {
+      return {
+        running: true,
+        pid: res.pid,
+        port: res.port,
+        uptimeMs: res.uptimeMs,
+        idleTimeoutMs: res.idleTimeoutMs,
+        jobsServed: res.jobsServed,
+        activeKey: res.activeKey ?? null
+      };
+    }
+  } catch {}
+  return { running: false };
+}
+
+export async function startDaemon(opts: { idleTimeoutMs?: number } = {}): Promise<DaemonStatus> {
+  const existing = await getDaemonStatus();
+  if (existing.running) return existing;
+
+  const cliJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cli.js');
+  const args = [cliJs, 'daemon', '_serve'];
+  if (opts.idleTimeoutMs) args.push('--idle-ms', String(opts.idleTimeoutMs));
+
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env }
+  });
+  child.unref();
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const status = await getDaemonStatus();
+    if (status.running) return status;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error('seek2mp4 daemon failed to start within 8 s');
+}
+
+export async function stopDaemon(): Promise<boolean> {
+  const st = readStateFile();
+  if (!st) return false;
+  if (!isPidAlive(st.pid)) {
+    removeStateFile();
+    return false;
+  }
+  try {
+    await sendRpc(st.port, { token: st.token, cmd: 'stop' }, 3000);
+  } catch {}
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && isPidAlive(st.pid)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  removeStateFile();
+  return true;
+}
+
+export async function renderViaDaemon(
+  options: RenderOptions,
+  daemonOpts: { idleTimeoutMs?: number } = {}
+): Promise<RenderResult> {
+  await startDaemon(daemonOpts);
+  const st = readStateFile();
+  if (!st) throw new Error('seek2mp4 daemon state missing after start');
+  const resolvedEntry = /^https?:\/\//i.test(options.entry) || /^file:/i.test(options.entry)
+    ? options.entry
+    : path.resolve(options.entry);
+  const resolvedOutput = path.resolve(options.output);
+  const res = await sendRpc(st.port, {
+    token: st.token,
+    cmd: 'render',
+    options: {
+      ...options,
+      entry: resolvedEntry,
+      output: resolvedOutput,
+      onProgress: undefined,
+      signal: undefined
+    }
+  }, 0);
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || 'seek2mp4 daemon render failed');
+  }
+  return res.result as RenderResult;
+}

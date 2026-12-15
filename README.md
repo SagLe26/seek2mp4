@@ -132,6 +132,8 @@ console.log(result);
 | `entry` | `<entry>` | *(required)* | Local HTML file path or `http(s)://` URL |
 | `output` | `-o, --output` | *(required)* | Output `.mp4` path, or `-` (CLI) to stream live `fMP4` bytes to `stdout` |
 | `format` | `--format` | `'mp4'` | `'mp4'` (`+faststart` MP4) or `'fmp4'` (fragmented ISO-BMFF MP4) |
+| `chunkFrames` | `--chunk-frames` | `15` (`renderStream`) | CMAF live `fMP4` sub-segment chunk size in frames (`0` = per-segment) |
+| — | `--daemon` | off | Route CLI render through the persistent auto-idle warm background daemon |
 | `width` | `--width` | *(required)* | Frame width in pixels (even integer) |
 | `height` | `--height` | *(required)* | Frame height in pixels (even integer) |
 | `fps` | `--fps` | *(required)* | Frames per second (`> 0`) |
@@ -193,13 +195,13 @@ seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --durat
 - **Deterministic:** NVOF resets cleanly at canonical segment boundaries with `disableTemporalHints = 1`, producing byte-identical MP4s across `--workers 1` and `--workers N`.
 - **Multi-NVENC auto-scaling:** `getGpuCapabilities()` detects physical NVIDIA GPUs via `nvml.dll` and reports total hardware NVENC engines (e.g. 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090/L40/RTX 6000 Ada; override with `SEEK2MP4_NVENC_ENGINES=<n>`). Each native engine encodes on its own dedicated C++ background NVENC thread, and default worker counts automatically scale to saturate all detected NVENC engines.
 
-## TRUE Direct HTML → MP4 pipeline (zero-copy direct streaming, live fMP4 & warm renderer)
+## TRUE Direct HTML → MP4 pipeline (Core v3: zero-stall GPU, native NVDEC, sub-100ms CMAF & CLI daemon)
 
 - **Zero-Copy Direct-to-File Streaming (`direct-stream`, default on Direct NVENC):** eliminates `ffmpeg.exe`, temp `.h264` files, V8 video buffer copies, and TCP video loopback — supporting **unlimited video duration** with **1.0x disk writes**:
-  - Worker 0's C++ `nvThread` streams converted 4-byte AVCC frames directly into `output.mp4` at a deterministic 4096-byte-aligned reserved offset `[reserveBytes ..)` during render (`CreateFileW`/`WriteFile`, 512 KB flushes).
-  - Tail workers (`w >= 2`) write AVCC segments directly into Windows Named Shared Memory (`Local\seek2mp4-shm-...`, spilling seamlessly to `.avcc` files only past `SEEK2MP4_MUX_RAM_MB=512`), returning only ~750 bytes of JSON metadata.
-  - At finalize, native `appendShmToFile()` appends tail SHM segments straight into `output.mp4` and `patchFaststartHeader()` writes `ftyp + moov (+faststart) + free + mdat_hdr` into `[0 .. reserveBytes)` in **~1–2 ms (`w=1`)** or **~12–19 ms (`w=2`, 45 MB)** — up to **140x faster than `ffmpeg` muxing** and byte-identical across `--workers 1` and `--workers N`.
-- **Live Fragmented MP4 Streaming (`renderStream()`, `renderer.renderStream()`, `--format fmp4`, `-o -`):** streams valid ISO-BMFF `fMP4` (`ftyp+moov` then `moof+mdat` per canonical segment) in real time with zero temp disk writes and **~500 ms warm TTFB** — ready for HTTP responses, MediaSource Extensions (MSE), or direct pipe to `ffmpeg` / RTMP / HLS:
+  - Worker 0's `nvThread` writes converted 4-byte AVCC frames into double-buffered 512 KB slabs flushed asynchronously by a dedicated `nvIoThread` (`CreateFileW`/`WriteFile` at `[reserveBytes ..)` — zero SSD I/O bubbles on NVENC).
+  - Tail workers stream AVCC directly into `SEC_RESERVE` Windows Named Shared Memory (`Local\seek2mp4-shm-...`, **zero `memcpy` at segment finish**, spilling seamlessly to `.avcc` files only past `SEEK2MP4_MUX_RAM_MB=512`), returning only ~750 bytes of JSON metadata.
+  - At finalize, native `appendShmToFile()` + `patchFaststartHeader()` finishes `+faststart` MP4 in **1–2 ms (`w=1`)** or **10–15 ms (`w=2`, 45 MB)** — up to **143x faster than `ffmpeg` muxing** and byte-identical across `--workers 1` and `--workers N`.
+- **Sub-100ms CMAF Live Fragmented MP4 Streaming (`renderStream()`, `renderer.renderStream()`, `--format fmp4`, `-o -`):** streams valid ISO-BMFF CMAF `fMP4` fragments (`ftyp+moov` then `moof+mdat` every `chunkFrames` frames, default `15`, directly from `nvThread` while the segment is still rendering) with zero `Buffer.concat` copies, zero temp disk writes, and **65–86 ms warm TTFB** at **600+ fps (`10x` realtime)**:
 
 ```ts
 import { renderStream } from 'seek2mp4';
@@ -210,19 +212,28 @@ const { stream, done } = renderStream({
   height: 1080,
   fps: 60,
   duration: 15,
-  preset: 'fast'
+  preset: 'fast',
+  chunkFrames: 15 // ~86 ms warm TTFB (use 8 for ~65 ms TTFB)
 });
-stream.pipe(httpResponse); // emits init + moof/mdat fragments live as segments finish
+stream.pipe(httpResponse);
 const result = await done;
 ```
 
 ```powershell
-# Stream fragmented MP4 straight to stdout (stats go to stderr)
-seek2mp4 render page.html -o - --width 1920 --height 1080 --fps 60 --duration 10 --preset fast | ffmpeg -i pipe:0 -c copy out.mp4
+# Stream live CMAF fMP4 straight to stdout (stats go to stderr)
+seek2mp4 render page.html -o - --width 1920 --height 1080 --fps 60 --duration 10 --preset fast --chunk-frames 15 | ffmpeg -i pipe:0 -c copy out.mp4
 ```
 
-- **Per-Engine Isolated D3D11 + 4-Stage Async `gpuThread`:** each native engine owns an independent `ID3D11Device`/`ID3D11DeviceContext` (lock-free multi-NVENC scaling across 2–3 NVENC engines) with `NVENC_INFLIGHT_DEPTH = 4`, plus a dedicated per-engine C++ `gpuThread` (`Chromium Paint || C++ gpuThread NVOF/Compute || C++ nvThread NVENC || Direct File/SHM Stream`, auto-enabled for `--nvof`, overridable via `SEEK2MP4_ASYNC_GPU=0|1`).
-- **Warm Persistent Renderer (`createRenderer()`):** keeps Electron, D3D11, NVENC/NVOF, and the loaded page warm across multiple jobs for both `renderer.render()` and live `renderer.renderStream()`, eliminating ~450–650 ms of cold startup/teardown per job while staying byte-identical to cold `render()`:
+- **Native D3D11 Hardware Video Decode (`IMFSourceReader` DXVA/NVDEC) + Fused Compute Composite:** on eligible local `<video>` pages (such as `examples/motion-reel/index.html`), decodes H.264/HEVC directly into VRAM `NV12` on the engine's `ID3D11Device` and composites rounded corners + DOM in one fused HLSL compute pass (`csCompositeVideoNv12`) straight into NVENC — skipping WebCodecs, Canvas2D, and Chromium video compositing (`51.76 dB` 1:1 1080p PSNR vs WebCodecs, cuts `motion-reel` `seek avg` from `0.66 ms` to **`0.20 ms`**, disable via `SEEK2MP4_NATIVE_VIDEO=0`).
+- **Zero-Stall Async Paint (`gpuThread` + N-API TSFN) & 4-Slot Persistent NVOF:** moves `OpenSharedResource1` (opened once per paint) + 8-px marker readback completely off Electron's main thread with immediate non-final `ack` overlap, eliminates dead Mojo IPC messages, keeps the stateless NVOF session alive across segments (`R16G16_FLOAT` flow buffers + hoisted `2x2` blur shader), and isolates per-engine `ID3D11Device`s for lock-free multi-NVENC scaling.
+- **Warm Persistent Renderer (`createRenderer()`) & CLI Auto-Idle Daemon (`--daemon`):** keeps Electron, D3D11, NVENC/NVOF/NVDEC, and the loaded page warm across multiple renders — programmatically via `createRenderer()` or right from the CLI (`seek2mp4 render ... --daemon`, `seek2mp4 daemon start|status|stop`):
+
+```powershell
+# Render 15s 1080p60 motion-reel in ~1.46s (>10x realtime) straight from CLI via auto-idle daemon
+seek2mp4 render examples/motion-reel/index.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 15 --workers 2 --preset fast --daemon
+seek2mp4 daemon status
+seek2mp4 daemon stop
+```
 
 ```ts
 import { createRenderer } from 'seek2mp4';
@@ -237,7 +248,7 @@ const renderer = await createRenderer({
 });
 try {
   await renderer.render({ output: 'clip1.mp4', duration: 2 });
-  const { stream, done } = renderer.renderStream({ duration: 2 }); // ~500 ms TTFB
+  const { stream, done } = renderer.renderStream({ duration: 2, chunkFrames: 15 });
   stream.resume();
   await done;
 } finally {
@@ -274,25 +285,24 @@ Pass options after `--` to test different worker counts, motion blur, or save th
 npm run bench -- --workers 4 --subframes 4 -o motion-reel-out.mp4
 ```
 
-On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_GPU=0|1`, `SEEK2MP4_MKDEV=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`.
+On a laptop RTX 3060 (with Native D3D11 + Direct NVENC), `npm run bench` (`--workers 2`) renders all 15 s (900 frames @ 1080p60) in **~3.0–3.1 s** (**~4.9x realtime** at default P4 HQ QP 14 with a warm cache; ~3.3–3.5 s on a first render or with `SEEK2MP4_CACHE_DIR=off`), or **~2.6–2.7 s / 5.6x realtime** with `SEEK2MP4_NVENC_PRESET=p1` (3% larger file). `seek avg` is ~0.5–0.7 ms/frame via WebCodecs hardware sequential decoding, with 0 rewinds and byte-identical SHA-256 across `--workers 1`, `2`, `3`, and `4`. Optional environment overrides: `SEEK2MP4_BACKEND=webgl` (WebGL2 fallback), `SEEK2MP4_NVENC=ffmpeg` (pipe YUV420p to ffmpeg), `SEEK2MP4_NVENC_PRESET=p1..p7`, `SEEK2MP4_NVENC_TUNING=hq|ll|ull`, `SEEK2MP4_MUX=direct|memory|ffmpeg` (default `direct`), `SEEK2MP4_MUX_RAM_MB=512`, `SEEK2MP4_ASYNC_PAINT=0|1`, `SEEK2MP4_NATIVE_VIDEO=0|1`, `SEEK2MP4_NVENC_ENGINES=<n>`, `SEEK2MP4_MULTI_PROCESS=0|1`, `SEEK2MP4_CACHE_DIR=<dir>|off`, `SEEK2MP4_DAEMON_FILE=<path>`.
 
-Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, `direct-stream` zero-copy muxer unless noted):
+Measured on a laptop NVIDIA GeForce RTX 3060 (1 NVENC engine, warm cache, Core v3 `direct-stream` + Zero-Stall Async Paint + Native D3D11 NVDEC unless noted):
 
 | Workload | Mode | Wall time | Effective FPS | Realtime | Mux / TTFB |
 | --- | --- | --- | --- | --- | --- |
 | `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `balanced` (`SEEK2MP4_MUX=ffmpeg`) | 3.17 s | 284 fps | 4.7x | 201–286 ms (`ffmpeg`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=1`, `--preset fast` (`direct-stream`) | 3.69 s | 244 fps | 4.1x | **2 ms** (`direct-stream`, 143x faster) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `--preset fast` (`direct-stream`) | 2.90 s | 311 fps | 5.2x | **15 ms** (`direct-stream`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--preset fast` | **1.78–2.10 s** | **428–506 fps** | **7.1–8.4x** | **12–19 ms** (`direct-stream`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--preset fast` | **1.86 s** | **483 fps** | **8.0x** | **TTFB 507 ms** (`fmp4-stream`) |
-| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` | **2.13–2.19 s** | **410–422 fps** | **6.8–7.0x** | **12–13 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Cold, `w=2`, `--preset fast` (`direct-stream` + NVDEC) | **2.76 s** | **326 fps** | **5.4x** | **12 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | CLI `--daemon`, `w=2`, `--preset fast` | **1.46 s** | **616 fps** | **10.3x** | **11 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--preset fast` | **1.48–1.49 s** | **605–609 fps** | **10.1x** | **10–11 ms** (`direct-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--chunk-frames 15` | **1.50 s** | **601 fps** | **10.0x** | **TTFB 86 ms** (`fmp4-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `renderer.renderStream()`, `w=2`, `--chunk-frames 8` | **1.49 s** | **604 fps** | **10.1x** | **TTFB 65 ms** (`fmp4-stream`) |
+| `motion-reel` 15 s (1920x1080@60, 900f) | Warm `createRenderer()`, `w=2`, `--nvof --preset fast` | **2.03 s** | **443 fps** | **7.4x** | **12 ms** (`direct-stream`) |
 | `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `sub=8` (baseline blur) | 2.28 s | 53 fps | 0.9x | 5 ms |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Cold, `w=1`, `--nvof` | 1.07 s | 112 fps | 1.9x | 5 ms |
-| `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `--nvof` | **0.44 s** | **273 fps** | **4.5x** | **1 ms** (`direct-stream`) |
+| `dom-motion` 2 s (1080x1920@60, 120f) | Warm `createRenderer()`, `w=1`, `sub=8 --preset fast` | **1.42–1.45 s** | **83–85 fps** | **1.4x** | **1 ms** (`direct-stream`) |
 | `dom-motion` 8 s (1080x1920@60, 480f) | Cold, `w=4`, `sub=8` (baseline blur) | 4.29 s | 112 fps | 1.9x | 4 ms |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` | **1.16 s** | **412 fps** | **6.9x** | **2 ms** (`direct-stream`) |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `renderer.renderStream()`, `w=2`, `--nvof --atlas --preset fast` | **1.17 s** | **411 fps** | **6.8x** | **TTFB 531 ms** (`fmp4-stream`) |
-| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `sub=1 --atlas --preset fast` | **0.74 s** | **651 fps** | **10.9x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `--nvof --atlas --preset fast` | **0.98 s** | **491 fps** | **8.2x** | **2 ms** (`direct-stream`) |
+| `dom-motion` 8 s (1080x1920@60, 480f) | Warm `createRenderer()`, `w=2`, `sub=1 --atlas --preset fast` | **0.74 s** | **646 fps** | **10.8x** | **2 ms** (`direct-stream`) |
 
 ### Reference GPU numbers
 

@@ -109,7 +109,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
 }
 
-function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal }) {
+function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk }) {
   const addon = tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -156,6 +156,80 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
   let pendingYuvCount = 0;
   let fatalError = null;
   const heldTextureCallbacks = [];
+  const heldTokenMap = new Map();
+  let nextPaintTokenId = 0;
+  let activeSegGen = 0;
+  let asyncPaintActive = false;
+  const releasePaintToken = (tid) => {
+    const fn = heldTokenMap.get(tid);
+    if (fn) {
+      heldTokenMap.delete(tid);
+      try { fn(); } catch {}
+    }
+  };
+  const releaseAllPaintTokens = () => {
+    for (const [tid, fn] of Array.from(heldTokenMap.entries())) {
+      heldTokenMap.delete(tid);
+      try { fn(); } catch {}
+    }
+  };
+  let segChunksDelivered = 0;
+  let chunkWaitNeed = 0;
+  let chunkWaitResolve = null;
+  const waitForChunksDelivered = (needCount) => {
+    if (needCount <= 0 || segChunksDelivered >= needCount) return Promise.resolve();
+    chunkWaitNeed = needCount;
+    return new Promise((resolve) => {
+      chunkWaitResolve = resolve;
+      setTimeout(() => { if (chunkWaitResolve === resolve) { chunkWaitResolve = null; resolve(); } }, 5000);
+    });
+  };
+  if (nvencActive && typeof onLiveChunk === 'function' && typeof addon.setChunkCallback === 'function') {
+    addon.setChunkCallback(engineId, (ce) => {
+      if (!ce || ce.segGen !== activeSegGen) return;
+      onLiveChunk({
+        segIndex: ce.segIndex,
+        chunkIdx: ce.chunkIdx,
+        shmName: String(ce.shmName || ''),
+        mdatBytes: Number(ce.mdatBytes) || 0,
+        spsBase64: ce.sps ? ce.sps.toString('base64') : '',
+        ppsBase64: ce.pps ? ce.pps.toString('base64') : '',
+        sampleSizesBase64: ce.sampleSizes ? ce.sampleSizes.toString('base64') : '',
+        syncSamplesBase64: ce.syncSamples ? ce.syncSamples.toString('base64') : ''
+      });
+      segChunksDelivered++;
+      if (chunkWaitResolve && segChunksDelivered >= chunkWaitNeed) {
+        const r = chunkWaitResolve; chunkWaitResolve = null; r();
+      }
+    });
+  }
+  const wantAsyncPaint = nvencActive && typeof onPaintResult === 'function'
+    && typeof addon.setPaintCallback === 'function' && typeof addon.submitTextureAsync === 'function'
+    && String(process.env.SEEK2MP4_ASYNC_PAINT || '') !== '0';
+  if (wantAsyncPaint) {
+    // (chunk callback registered unconditionally below for all nvencActive engines)
+    asyncPaintActive = Boolean(addon.setPaintCallback(engineId, (ev) => {
+      if (!ev) return;
+      if (Array.isArray(ev.releasedTokens)) {
+        for (const tid of ev.releasedTokens) releasePaintToken(tid);
+      }
+      if (ev.tokenId) releasePaintToken(ev.tokenId);
+      if (ev.status === 'release') return;
+      if (ev.segGen !== activeSegGen) return;
+      if (ev.status === 'fatal') {
+        failFatal(ev.error || 'native D3D11 fatal error');
+        return;
+      }
+      if (ev.status === 'ok' && ev.emitted) {
+        const now = performance.now();
+        if (ev.frames === totalFrames || now - lastProgressSent >= 200) {
+          lastProgressSent = now;
+          if (onProgress) onProgress(ev.frames);
+        }
+      }
+      onPaintResult(ev);
+    }));
+  }
 
   const yuvRing = nvencActive ? null : createYuvRing({
     frameBytes: yuvBytes,
@@ -274,13 +348,18 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     });
   };
 
-  const beginSegment = ({ segIndex, segEpoch, frames, ffmpegArgs, rawH264Path, initialEpoch, outMode = 0, directTarget = '', directOffset = -1, closeDirect = true }) => {
+  const beginSegment = ({ segIndex, segEpoch, frames, ffmpegArgs, rawH264Path, initialEpoch, outMode = 0, directTarget = '', directOffset = -1, closeDirect = true, chunkFrames = 0, segTimes = null }) => {
     cancelPoll();
     drainTexReleases(true);
     while (heldTextureCallbacks.length > 0) {
       const fn = heldTextureCallbacks.shift();
       try { fn(); } catch {}
     }
+    releaseAllPaintTokens();
+    activeSegGen++;
+    segChunksDelivered = 0;
+    chunkWaitNeed = 0;
+    chunkWaitResolve = null;
     if (yuvRing) {
       yuvRing.abort();
       if (ff && !ffClosed) { try { ff.kill(); } catch {} }
@@ -289,6 +368,7 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
       ffClosed = false;
       yuvRing.reset();
     }
+    releaseAllPaintTokens();
     pendingFfmpegArgs = null;
     pendingFfmpegMeta = null;
     pendingYuvCount = 0;
@@ -301,6 +381,9 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
 
     currentCloseDirect = closeDirect !== false;
     const effOutMode = nvencActive ? (Number(outMode) || 0) : 0;
+    if (Array.isArray(segTimes) && typeof addon.setSegmentTimes === 'function') {
+      addon.setSegmentTimes(engineId, segTimes);
+    }
     const bRes = addon.beginSegment(
       engineId,
       totalFrames,
@@ -308,7 +391,9 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
       nvencActive ? String(rawH264Path || '') : '',
       effOutMode,
       effOutMode > 0 ? String(directTarget || '') : '',
-      effOutMode === 1 ? Number(directOffset ?? -1) : -1
+      effOutMode === 1 ? Number(directOffset ?? -1) : -1,
+      effOutMode === 3 ? (Number(chunkFrames) || 15) : 0,
+      Number(segIndex) || 0
     );
     if (!bRes || !bRes.ok) {
       return { ok: false, error: (bRes && bRes.error) || 'native beginSegment failed' };
@@ -329,6 +414,15 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     if (fatalError) {
       try { releaseTextureFn(); } catch {}
       return { status: 'ignore' };
+    }
+    if (asyncPaintActive) {
+      const tid = (++nextPaintTokenId) >>> 0 || 1;
+      heldTokenMap.set(tid, releaseTextureFn);
+      if (!addon.submitTextureAsync(engineId, ntHandleBuf, tid)) {
+        releasePaintToken(tid);
+        return { status: 'ignore' };
+      }
+      return { status: 'queued' };
     }
     drainTexReleases(false);
     if (!nvencActive) drainYuv(false);
@@ -378,20 +472,26 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
 
     if (nvencActive) {
       const fRes = addon.finishNvencSegment(engineId, currentCloseDirect);
+      releaseAllPaintTokens();
+      if (fRes && fRes.ok && fRes.outMode === 3 && Number(fRes.chunkCount) > 0) {
+        await waitForChunksDelivered(Number(fRes.chunkCount));
+      }
       const st = addon.getStats(engineId);
       const flushMs = performance.now() - t0;
       const outMode = (fRes && typeof fRes.outMode === 'number') ? fRes.outMode : 0;
-      const directMeta = (fRes && fRes.ok && (outMode === 1 || outMode === 2))
-        ? {
-            outMode,
-            spsBase64: fRes.sps ? fRes.sps.toString('base64') : '',
-            ppsBase64: fRes.pps ? fRes.pps.toString('base64') : '',
-            sampleSizesBase64: fRes.sampleSizes ? fRes.sampleSizes.toString('base64') : '',
-            syncSamplesBase64: fRes.syncSamples ? fRes.syncSamples.toString('base64') : '',
-            mdatBytes: Number(fRes.mdatBytes) || 0,
-            ...(outMode === 1 ? { directEndOffset: Number(fRes.directEndOffset) || 0 } : {}),
-            ...(outMode === 2 ? { shmName: String(fRes.shmName || '') } : {})
-          }
+      const directMeta = (fRes && fRes.ok && (outMode === 1 || outMode === 2 || outMode === 3))
+        ? (outMode === 3
+            ? { outMode: 3, chunkCount: Number(fRes.chunkCount) || 0, mdatBytes: Number(fRes.mdatBytes) || 0 }
+            : {
+                outMode,
+                spsBase64: fRes.sps ? fRes.sps.toString('base64') : '',
+                ppsBase64: fRes.pps ? fRes.pps.toString('base64') : '',
+                sampleSizesBase64: fRes.sampleSizes ? fRes.sampleSizes.toString('base64') : '',
+                syncSamplesBase64: fRes.syncSamples ? fRes.syncSamples.toString('base64') : '',
+                mdatBytes: Number(fRes.mdatBytes) || 0,
+                ...(outMode === 1 ? { directEndOffset: Number(fRes.directEndOffset) || 0 } : {}),
+                ...(outMode === 2 ? { shmName: String(fRes.shmName || '') } : {})
+              })
         : null;
       const avccSegment = (!directMeta && fRes && fRes.ok && fRes.inMemory)
         ? {
@@ -531,10 +631,33 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     try { addon.destroy(engineId); } catch {}
   };
 
+  const openNativeVideo = (p) => {
+    if (!nvencActive || typeof addon.openNativeVideo !== 'function') return { ok: false, error: 'unavailable' };
+    return addon.openNativeVideo(
+      engineId, String(p.path || ''),
+      Number(p.dstX) || 0, Number(p.dstY) || 0, Number(p.dstW) || 0, Number(p.dstH) || 0,
+      Number(p.radius) || 0, String(p.fit || 'contain'),
+      Number(p.alphaOverlay) || 0, Number(p.rate) || 1, Boolean(p.loop)
+    );
+  };
+  const updateNativeVideoRect = (p) => {
+    if (!nvencActive || typeof addon.updateNativeVideoRect !== 'function') return false;
+    return addon.updateNativeVideoRect(
+      engineId, Number(p.dstX) || 0, Number(p.dstY) || 0, Number(p.dstW) || 0, Number(p.dstH) || 0,
+      Number(p.radius) || 0, String(p.fit || 'contain'), Number(p.alphaOverlay) || 0
+    );
+  };
+  const closeNativeVideo = () => {
+    if (typeof addon.closeNativeVideo === 'function') addon.closeNativeVideo(engineId);
+  };
+
   return {
     gpuRenderer,
     nvencActive,
     nvofActive,
+    openNativeVideo,
+    updateNativeVideoRect,
+    closeNativeVideo,
     beginSegment,
     processPaint,
     finishAsyncDrain,

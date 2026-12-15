@@ -156,6 +156,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   const times = Array.isArray(segCfg.times) ? segCfg.times : [];
   const sub = Number(segCfg.sub) || 1;
   const maxInFlight = Number(segCfg.maxInFlight) || DEFAULT_MAX_IN_FLIGHT;
+  const nativeMode = Boolean(segCfg.nativeMode);
   if (times.length === 0) {
     resolve({ producerMs: 0, rewinds: 0, seekAvgMs: 0 });
     return;
@@ -198,12 +199,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     const id = idx + 1;
     ctrl.onSent({ id, frame: Math.floor(idx / sub), k: idx % sub }, true);
     pokeCount = 0;
-    ipcRenderer.send('seek2mp4-painted-req', {
-      id,
-      epoch: ctrl.epoch,
-      canEarlyUnblock: ctrl.canEarlyUnblock({ isBarrier: false }),
-      maxInFlight: ctrl.effectiveInFlight()
-    });
+    if (!nativeMode) {
+      ipcRenderer.send('seek2mp4-painted-req', {
+        id,
+        epoch: ctrl.epoch,
+        canEarlyUnblock: ctrl.canEarlyUnblock({ isBarrier: false }),
+        maxInFlight: ctrl.effectiveInFlight()
+      });
+    }
   };
 
   const paintIdx = (idx, fromRaf) => {
@@ -351,7 +354,16 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 if (typeof window !== 'undefined') {
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
   // frame drives the capture loop.
-  if (window === window.top) window.__runSegment = runSegmentImpl;
+  if (window === window.top) {
+    window.__runSegment = runSegmentImpl;
+    if (ipcRenderer) {
+      window.__seek2mp4NativeVideo = {
+        open: (req) => ipcRenderer.invoke('seek2mp4-native-video', { op: 'open', ...req }),
+        rect: (req) => ipcRenderer.invoke('seek2mp4-native-video', { op: 'rect', ...req }),
+        close: () => ipcRenderer.invoke('seek2mp4-native-video', { op: 'close' })
+      };
+    }
+  }
   let activeSeekAdapter = null;
   window.__seek2mp4InstallAdapter = async (opts) => {
     if (!mediaSeek) return { installed: typeof window.seek === 'function', driver: typeof window.seek === 'function' ? 'window.seek' : null };

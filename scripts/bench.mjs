@@ -33,6 +33,7 @@ Options:
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
   --warm <n>                 Benchmark n warm runs via createRenderer() persistent pool
   --stream                   Benchmark live Fragmented MP4 renderStream() with TTFB measurement
+  --chunk-frames <n>         CMAF chunk size in frames for --stream (default: 15; 0=per-segment)
   --format <mp4|fmp4>        Output container format (default: mp4)
   --ffmpeg <path>            Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
   -o, --output <path>        Keep rendered MP4 at this path (default: temp file deleted after)
@@ -55,6 +56,7 @@ function parseArgs(argv) {
   let preset = 'balanced';
   let warm = 0;
   let stream = false;
+  let chunkFrames;
   let format = 'mp4';
   let ffmpegPath;
   let output = '';
@@ -83,6 +85,7 @@ function parseArgs(argv) {
     else if (a === '--preset') preset = take(i++, a);
     else if (a === '--warm') warm = Number(take(i++, a));
     else if (a === '--stream') stream = true;
+    else if (a === '--chunk-frames') chunkFrames = Number(take(i++, a));
     else if (a === '--format') format = take(i++, a);
     else if (a === '--atlas') atlas = true;
     else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
@@ -90,7 +93,7 @@ function parseArgs(argv) {
     else throw new Error(`Unknown option: ${a}`);
   }
 
-  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, stream, format, ffmpegPath, output, atlas };
+  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, stream, chunkFrames, format, ffmpegPath, output, atlas };
 }
 
 function printStatsTable(res) {
@@ -147,7 +150,8 @@ async function main() {
         entry: opts.entry, width: opts.width, height: opts.height, fps: opts.fps,
         subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
         shutter: opts.shutter, blurMode: opts.blurMode, workers: effectiveWorkers,
-        encoder: opts.encoder, preset: opts.preset, atlas: opts.atlas, ffmpegPath: opts.ffmpegPath
+        encoder: opts.encoder, preset: opts.preset, atlas: opts.atlas, ffmpegPath: opts.ffmpegPath,
+        ...(opts.chunkFrames !== undefined ? { chunkFrames: opts.chunkFrames } : {})
       });
       console.log(`Warm stream renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
       try {
@@ -155,7 +159,7 @@ async function main() {
           const t0 = performance.now();
           let ttfb = 0, chunks = 0;
           const h = crypto.createHash('sha256');
-          const { stream, done } = renderer.renderStream({ duration: opts.duration, segmentSeconds: opts.segmentSeconds });
+          const { stream, done } = renderer.renderStream({ duration: opts.duration, segmentSeconds: opts.segmentSeconds, ...(opts.chunkFrames !== undefined ? { chunkFrames: opts.chunkFrames } : {}) });
           const consumeDone = new Promise((resolve, reject) => {
             stream.on('data', (chunk) => { if (!ttfb) ttfb = Math.round(performance.now() - t0); chunks++; h.update(chunk); });
             stream.once('end', resolve);

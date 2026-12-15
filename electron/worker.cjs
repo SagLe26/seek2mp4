@@ -71,6 +71,12 @@ const resolveEnvMaxInFlight = (fallback) => {
 
 let globalClosing = false;
 const activeCleanups = new Set();
+const nativeVideoHandlers = new Map();
+ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
+  const fn = nativeVideoHandlers.get(ev.sender.id);
+  if (!fn) return { ok: false, error: 'no handler' };
+  return await fn(req);
+});
 
 // Slots of one host take turns for their first warm-up. Twice, when two slots started their
 // first segment within ~30 ms of each other, one page's compositor stopped producing frames for
@@ -353,9 +359,6 @@ async function runWorkerSlot(slotId) {
       });
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
-          if (res.emitted) {
-            wc.send('ctrl', { type: 'copied', id: res.id, epoch: res.epoch });
-          }
           wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
@@ -532,7 +535,19 @@ async function runWorkerSlot(slotId) {
       const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
       return 1;
     })()`);
+    await wc.executeJavaScript(`(async () => { if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect(); return 1; })()`);
   };
+
+  let bootAccPromise = null;
+  nativeVideoHandlers.set(wc.id, async (req) => {
+    if (!req || typeof req !== 'object') return { ok: false };
+    if (bootAccPromise) { try { await bootAccPromise; } catch { return { ok: false }; } }
+    if (!nativeAcc || !nativeAcc.nvencActive || atlas) return { ok: false };
+    if (req.op === 'open') return nativeAcc.openNativeVideo(req);
+    if (req.op === 'rect') return { ok: nativeAcc.updateNativeVideoRect(req) };
+    if (req.op === 'close') { nativeAcc.closeNativeVideo(); return { ok: true }; }
+    return { ok: false };
+  });
 
   // Start page load FIRST, then yield one tick before initializing native D3D11/NVENC so
   // Chromium's network/renderer loadURL runs concurrently with D3D11/NVENC initialization.
@@ -567,7 +582,17 @@ async function runWorkerSlot(slotId) {
       },
       onProgress: (frame) => emit({ type: 'progress', segIndex: activeSegIndex, frame }),
       onDrainDone: (d) => { if (onNativeDrainDone) onNativeDrainDone(d); },
-      onFatal: (err) => { if (onNativeFatal) onNativeFatal(err); }
+      onLiveChunk: (chunk) => { emit({ type: 'seg-chunk', segIndex: chunk.segIndex, chunk }); },
+      onFatal: (err) => { if (onNativeFatal) onNativeFatal(err); },
+      onPaintResult: (res) => {
+        if (!res || slotClosing || globalClosing || wc.isDestroyed()) return;
+        if (res.status === 'ok') {
+          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+        } else if (res.status === 'rewind') {
+          pendingPaintReq = null;
+          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+        }
+      }
     });
     if (nativeAcc) {
       accReady = true;
@@ -665,7 +690,8 @@ async function runWorkerSlot(slotId) {
     return info;
   };
 
-  const [loadInfo] = await Promise.all([bootAcc(), pageReadyPromise]);
+  bootAccPromise = bootAcc();
+  const [loadInfo] = await Promise.all([bootAccPromise, pageReadyPromise]);
 
   const verifyFinish = (fin, expectedFrames) => {
     if (fin.fatalError) throw new Error(fin.fatalError);
@@ -719,7 +745,9 @@ async function runWorkerSlot(slotId) {
     }))()`);
   };
 
+  const wantMemMetrics = process.env.SEEK2MP4_MEM_METRICS === '1';
   const workerMemMB = () => {
+    if (!wantMemMetrics) return 0;
     try {
       const metrics = app.getAppMetrics();
       const totalKb = metrics.reduce((sum, m) => sum + (m?.memory?.workingSetSize || 0), 0);
@@ -851,6 +879,7 @@ async function runWorkerSlot(slotId) {
             ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
             : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
         } catch {}
+        if (nativeAcc && typeof nativeAcc.closeNativeVideo === 'function') nativeAcc.closeNativeVideo();
         await prepareSourcePage(nextUrl, nextSeekMode);
         segSeq = 0;
       }
@@ -877,7 +906,9 @@ async function runWorkerSlot(slotId) {
       outMode: typeof cmd.outMode === 'number' ? cmd.outMode : 0,
       directTarget: typeof cmd.directTarget === 'string' ? cmd.directTarget : '',
       directOffset: typeof cmd.directOffset === 'number' ? cmd.directOffset : -1,
-      closeDirect: cmd.closeDirect !== false
+      closeDirect: cmd.closeDirect !== false,
+      chunkFrames: typeof cmd.chunkFrames === 'number' ? cmd.chunkFrames : 0,
+      segTimes: !atlas ? segTimes : null
     };
     const beginRes = nativeAcc
       ? nativeAcc.beginSegment(beginPayload)
@@ -933,7 +964,8 @@ async function runWorkerSlot(slotId) {
             sub: atlas ? atlas.steps : sub,
             frames: segFrames,
             maxInFlight: segMaxInFlight,
-            initialEpoch: segEpoch
+            initialEpoch: segEpoch,
+            nativeMode: Boolean(nativeAcc)
           }) + ')'
         ),
         fatalPromise
@@ -1003,16 +1035,10 @@ async function runWorkerSlot(slotId) {
   try { sock.end(); } catch {}
   await waitActiveTexturesDrained(250);
   releaseAllActiveTextures('persistentShutdown');
-  try {
-    if (src && !src.isDestroyed()) {
-      await src.webContents.executeJavaScript(atlas
-        ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
-        : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
-      src.destroy();
-    }
-  } catch {}
   try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+  // Skip slow executeJavaScript + BrowserWindow teardown; app.exit(0) runs immediately after slots finish.
   try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
+  nativeVideoHandlers.delete(wc.id);
   activeCleanups.delete(cleanupSlot);
 }
 

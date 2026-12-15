@@ -18,6 +18,7 @@ import {
 import {
   buildFmp4InitSegment,
   buildFmp4MediaSegment,
+  buildFmp4MediaSegmentParts,
   computeFaststartReserve,
   patchFaststartHeader,
   resolveMp4Timescale,
@@ -28,6 +29,7 @@ import {
 import {
   createPersistentPool,
   runWorkerPool,
+  type DirectChunkRecord,
   type DirectSegmentRecord,
   type DirectStreamConfig,
   type PersistentPool,
@@ -145,7 +147,7 @@ export interface RendererJobOptions {
   signal?: AbortSignal;
 }
 
-export type RenderStreamOptions = Omit<RenderOptions, 'output' | 'format'>;
+export type RenderStreamOptions = Omit<RenderOptions, 'output' | 'format'> & { chunkFrames?: number };
 
 export interface RenderStreamHandle {
   /** Live Fragmented MP4 (fMP4) byte stream emitting fragments in real time as GPU segments complete. */
@@ -154,7 +156,7 @@ export interface RenderStreamHandle {
   done: Promise<RenderResult>;
 }
 
-export type RendererStreamJobOptions = Omit<RendererJobOptions, 'output' | 'format'>;
+export type RendererStreamJobOptions = Omit<RendererJobOptions, 'output' | 'format'> & { chunkFrames?: number };
 
 export interface Renderer {
   readonly workers: number;
@@ -581,39 +583,80 @@ function finalizeDirectMp4(params: {
 
 function createFmp4LiveEmitter(params: {
   width: number; height: number; fps: number;
-  onChunk: (buf: Buffer) => void; releaseShm: (names: string[]) => void;
+  onChunk?: (buf: Buffer) => void;
+  onParts?: (parts: Buffer[]) => void;
+  releaseShm: (names: string[]) => void;
 }) {
   const addon = getNativeDirectAddon();
   if (!addon) throw new Error('Live fMP4 streaming requires the native D3D11 Direct NVENC addon.');
   const { sampleDelta } = resolveMp4Timescale(params.fps);
-  const pending = new Map<number, DirectSegmentRecord>();
-  let nextSeg = 0, emittedInit = false, dts = 0n, totalBytes = 0, muxMs = 0, firstByteAt = 0;
-  const pushSegment = (rec: DirectSegmentRecord): void => {
-    pending.set(rec.segIndex, rec);
-    while (pending.has(nextSeg)) {
-      const seg = pending.get(nextSeg)!;
-      pending.delete(nextSeg);
-      const t0 = performance.now();
-      const mdat = seg.shmName ? addon.readShmBuffer(seg.shmName, seg.mdatBytes) : Buffer.alloc(0);
-      if (seg.shmName) params.releaseShm([seg.shmName]);
-      if (!emittedInit) {
-        const initBuf = buildFmp4InitSegment({ width: params.width, height: params.height, fps: params.fps, sps: seg.sps, pps: seg.pps });
-        emittedInit = true; totalBytes += initBuf.length;
-        if (!firstByteAt) firstByteAt = performance.now();
-        params.onChunk(initBuf);
+  const pendingSegs = new Map<number, DirectSegmentRecord>();
+  const pendingChunks = new Map<string, DirectChunkRecord>();
+  const segChunkCounts = new Map<number, number>();
+  let nextSeg = 0, nextChunk = 0, seqNum = 1, emittedInit = false, dts = 0n, totalBytes = 0, muxMs = 0, firstByteAt = 0;
+  const emitParts = (parts: Buffer[]) => {
+    if (!firstByteAt) firstByteAt = performance.now();
+    for (const p of parts) totalBytes += p.length;
+    if (params.onParts) params.onParts(parts);
+    else if (params.onChunk) params.onChunk(parts.length === 1 ? parts[0] : Buffer.concat(parts));
+  };
+  const emitFragment = (sps: Buffer, pps: Buffer, shmName: string | undefined, mdatBytes: number, sampleSizes: Uint32Array, syncSamples: Uint32Array) => {
+    const t0 = performance.now();
+    const mdat = shmName ? addon.readShmBuffer(shmName, mdatBytes) : Buffer.alloc(0);
+    if (shmName) params.releaseShm([shmName]);
+    if (!emittedInit) {
+      const initBuf = buildFmp4InitSegment({ width: params.width, height: params.height, fps: params.fps, sps, pps });
+      emittedInit = true;
+      emitParts([initBuf]);
+    }
+    const parts = buildFmp4MediaSegmentParts({
+      sequenceNumber: seqNum++, baseMediaDecodeTime: dts, sampleDelta,
+      mdat, sampleSizes, syncSamples
+    });
+    dts += BigInt(sampleSizes.length) * BigInt(sampleDelta);
+    muxMs += performance.now() - t0;
+    emitParts(parts);
+  };
+  const drain = () => {
+    while (true) {
+      const ckey = `${nextSeg}:${nextChunk}`;
+      if (pendingChunks.has(ckey)) {
+        const c = pendingChunks.get(ckey)!;
+        pendingChunks.delete(ckey);
+        emitFragment(c.sps, c.pps, c.shmName, c.mdatBytes, c.sampleSizes, c.syncSamples);
+        nextChunk++;
+        if (segChunkCounts.has(nextSeg) && nextChunk >= segChunkCounts.get(nextSeg)!) {
+          nextSeg++; nextChunk = 0;
+        }
+        continue;
       }
-      const fragBuf = buildFmp4MediaSegment({
-        sequenceNumber: nextSeg + 1, baseMediaDecodeTime: dts, sampleDelta,
-        mdat, sampleSizes: seg.sampleSizes, syncSamples: seg.syncSamples
-      });
-      dts += BigInt(seg.sampleSizes.length) * BigInt(sampleDelta);
-      totalBytes += fragBuf.length;
-      muxMs += performance.now() - t0;
-      params.onChunk(fragBuf);
-      nextSeg++;
+      if (segChunkCounts.has(nextSeg) && nextChunk >= segChunkCounts.get(nextSeg)!) {
+        nextSeg++; nextChunk = 0;
+        continue;
+      }
+      if (nextChunk === 0 && pendingSegs.has(nextSeg)) {
+        const seg = pendingSegs.get(nextSeg)!;
+        pendingSegs.delete(nextSeg);
+        emitFragment(seg.sps, seg.pps, seg.shmName, seg.mdatBytes, seg.sampleSizes, seg.syncSamples);
+        nextSeg++;
+        continue;
+      }
+      break;
     }
   };
-  return { pushSegment, get totalBytes() { return totalBytes; }, get muxMs() { return Math.round(muxMs); }, get firstByteAt() { return firstByteAt; } };
+  const pushChunk = (chunk: DirectChunkRecord): void => {
+    pendingChunks.set(`${chunk.segIndex}:${chunk.chunkIdx}`, chunk);
+    drain();
+  };
+  const pushSegment = (rec: DirectSegmentRecord): void => {
+    if (rec.outMode === 3) {
+      segChunkCounts.set(rec.segIndex, rec.chunkCount ?? 0);
+    } else {
+      pendingSegs.set(rec.segIndex, rec);
+    }
+    drain();
+  };
+  return { pushChunk, pushSegment, get totalBytes() { return totalBytes; }, get muxMs() { return Math.round(muxMs); }, get firstByteAt() { return firstByteAt; }, get fragmentsEmitted() { return seqNum - 1; } };
 }
 
 function buildSegments(params: {
@@ -932,12 +975,18 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const jobTag = crypto.randomBytes(6).toString('hex');
       const emitter = createFmp4LiveEmitter({
         width: options.width, height: options.height, fps: options.fps,
-        onChunk: (buf) => { if (!stream.destroyed) stream.write(buf); },
+        onParts: (parts) => {
+          if (stream.destroyed) return;
+          stream.cork();
+          for (const p of parts) stream.write(p);
+          stream.uncork();
+        },
         releaseShm: (names) => { pool?.releaseShm(names); }
       });
       const res = await pool.runJob({
         url, seekMode: options.seek ?? 'auto', segments,
-        directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` },
+        directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
+        onLiveChunk: (chunk) => emitter.pushChunk(chunk),
         onSegmentDone: (rec) => emitter.pushSegment(rec),
         onProgress: options.onProgress, signal: options.signal, shutdownWhenIdle: false
       });
@@ -1150,12 +1199,18 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           const jobTag = crypto.randomBytes(6).toString('hex');
           const emitter = createFmp4LiveEmitter({
             width: options.width, height: options.height, fps: options.fps,
-            onChunk: (buf) => { if (!stream.destroyed) stream.write(buf); },
+            onParts: (parts) => {
+          if (stream.destroyed) return;
+          stream.cork();
+          for (const p of parts) stream.write(p);
+          stream.uncork();
+        },
             releaseShm: (names) => pool.releaseShm(names)
           });
           const res = await pool.runJob({
             url: jobUrl, seekMode: job.seek ?? options.seek ?? 'auto', segments,
-            directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}` },
+            directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
+            onLiveChunk: (chunk) => emitter.pushChunk(chunk),
             onSegmentDone: (rec) => emitter.pushSegment(rec),
             onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
           });
@@ -1210,3 +1265,4 @@ export {
   type Fmp4MediaSegmentOptions
 } from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';
+export { startDaemon, stopDaemon, getDaemonStatus, renderViaDaemon, type DaemonStatus } from './daemon.js';

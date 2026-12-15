@@ -357,7 +357,27 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     }
   } catch {}
 
+  let boxDirty = true;
+  let cachedBox = null;
+  let resizeObs = null;
+  let mutObs = null;
+  const markBoxDirty = () => { boxDirty = true; };
+  try {
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObs = new ResizeObserver(markBoxDirty);
+      resizeObs.observe(videoEl);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      mutObs = new MutationObserver(markBoxDirty);
+      mutObs.observe(videoEl, { attributes: true, attributeFilter: ['style', 'class'] });
+    }
+    window.addEventListener('resize', markBoxDirty);
+  } catch {}
+
   const syncOverlayBox = () => {
+    const animated = typeof videoEl.getAnimations === 'function' && videoEl.getAnimations().length > 0;
+    if (!boxDirty && !animated && cachedBox) return cachedBox;
+    boxDirty = false;
     const r = videoEl.getBoundingClientRect();
     const cs = getComputedStyle(videoEl);
     const w = Math.max(1, Math.round(r.width));
@@ -376,11 +396,12 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     cv.style.clipPath = cs.clipPath;
     cv.style.backgroundColor = cs.backgroundColor;
     cv.style.zIndex = cs.zIndex === 'auto' ? '1' : cs.zIndex;
-    return { w, h, fit: cs.objectFit || 'contain' };
+    cachedBox = { w, h, fit: cs.objectFit || 'contain' };
+    return cachedBox;
   };
 
   // Bounded buffer (<= 4 unclosed VideoFrames) so D3D11/NVDEC never exhausts its hardware surface pool.
-  const MAX_IN_FLIGHT_DECODES = 4;
+  const MAX_IN_FLIGHT_DECODES = 8;
   let dec = null;
   let decErr = null;
   let decoded = [];
@@ -469,7 +490,8 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     if (!vf) return;
     if (vf.timestamp === lastDrawnPtsUs && w === lastBoxW && h === lastBoxH) return;
     const rect = computeObjectFitRect(fit, vf.displayWidth || track.codedWidth, vf.displayHeight || track.codedHeight, w, h);
-    ctx.clearRect(0, 0, w, h);
+    const fullCover = rect.dx <= 0 && rect.dy <= 0 && (rect.dx + rect.dw) >= w && (rect.dy + rect.dh) >= h;
+    if (!fullCover) ctx.clearRect(0, 0, w, h);
     ctx.drawImage(vf, rect.sx, rect.sy, rect.sw, rect.sh, rect.dx, rect.dy, rect.dw, rect.dh);
     lastDrawnPtsUs = vf.timestamp;
     lastBoxW = w;
@@ -523,6 +545,19 @@ async function createWebCodecsVideoDriver(videoEl, track) {
   // Synchronous when the target VideoFrame is already decoded in the lookahead buffer
   // (the steady-state case during sequential capture); only returns a Promise on cold
   // start, keyframe jumps, or when the hardware decoder hasn't caught up yet.
+  const syncRect = async () => {
+    const nr = videoEl.getBoundingClientRect();
+    const ncs = getComputedStyle(videoEl);
+    const nrad = parseFloat(ncs.borderTopLeftRadius) || 0;
+    if (window.__seek2mp4NativeVideo) {
+      await window.__seek2mp4NativeVideo.rect({
+        dstX: nr.left, dstY: nr.top, dstW: nr.width, dstH: nr.height,
+        radius: nrad, fit: ncs.objectFit || 'contain', alphaOverlay: 0
+      });
+    }
+  };
+  window.__seek2mp4SyncNativeVideoRect = syncRect;
+
   const seekTo = (tSec) => {
     const clamped = Math.max(0, Math.min(Math.max(0, track.durationSec - 1e-4), Number(tSec) || 0));
     virtualTime = clamped;
@@ -559,12 +594,104 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     for (const vf of decoded) { try { vf.close(); } catch {} }
     decoded = [];
     if (dec) { try { dec.close(); } catch {} dec = null; }
+    try { if (resizeObs) resizeObs.disconnect(); } catch {}
+    try { if (mutObs) mutObs.disconnect(); } catch {}
+    try { window.removeEventListener('resize', markBoxDirty); } catch {}
     try { cv.remove(); } catch {}
   };
 
   // Prime first frame so layout & decoder are validated up front.
   await seekTo(0);
   return { kind: 'webcodecs', seekTo, destroy };
+}
+
+function fileUrlToWinPath(urlStr) {
+  try {
+    const u = new URL(urlStr, window.location.href);
+    if (u.protocol !== 'file:') return null;
+    let p = decodeURIComponent(u.pathname);
+    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+    return p.replace(/\//g, '\\');
+  } catch {
+    return null;
+  }
+}
+
+function isNativeD3D11VideoEligible(videoEl, totalVideos) {
+  if (totalVideos !== 1) return false;
+  if (window !== window.top || !window.__seek2mp4NativeVideo) return false;
+  if (typeof process !== 'undefined' && process.env && process.env.SEEK2MP4_NATIVE_VIDEO === '0') return false;
+  const r = videoEl.getBoundingClientRect();
+  if (r.width < 16 || r.height < 16) return false;
+  const cs = getComputedStyle(videoEl);
+  if (cs.filter && cs.filter !== 'none') return false;
+  if (cs.clipPath && cs.clipPath !== 'none') return false;
+  if (cs.transform && cs.transform !== 'none') return false;
+  if (cs.mixBlendMode && cs.mixBlendMode !== 'normal') return false;
+  if (Number(cs.opacity) < 0.999) return false;
+  if (typeof videoEl.getAnimations === 'function' && videoEl.getAnimations().length > 0) return false;
+  const pts = [
+    [r.left + r.width * 0.5, r.top + r.height * 0.5],
+    [r.left + Math.min(12, r.width * 0.1), r.top + Math.min(12, r.height * 0.1)],
+    [r.right - Math.min(12, r.width * 0.1), r.top + Math.min(12, r.height * 0.1)],
+    [r.left + Math.min(12, r.width * 0.1), r.bottom - Math.min(12, r.height * 0.1)],
+    [r.right - Math.min(12, r.width * 0.1), r.bottom - Math.min(12, r.height * 0.1)]
+  ];
+  for (const [px, py] of pts) {
+    const topEl = document.elementFromPoint(px, py);
+    if (topEl && topEl !== videoEl && !videoEl.contains(topEl)) return false;
+  }
+  return true;
+}
+
+async function createNativeD3D11VideoDriver(videoEl, srcUrl, totalVideos) {
+  if (!isNativeD3D11VideoEligible(videoEl, totalVideos)) return null;
+  const winPath = fileUrlToWinPath(srcUrl);
+  if (!winPath || !/\.(mp4|m4v|mov)$/i.test(winPath)) return null;
+  const r = videoEl.getBoundingClientRect();
+  const cs = getComputedStyle(videoEl);
+  const radius = parseFloat(cs.borderTopLeftRadius) || 0;
+  const res = await window.__seek2mp4NativeVideo.open({
+    path: winPath,
+    dstX: r.left, dstY: r.top, dstW: r.width, dstH: r.height,
+    radius, fit: cs.objectFit || 'contain',
+    alphaOverlay: 0,
+    rate: Number(videoEl.playbackRate) || 1,
+    loop: Boolean(videoEl.loop)
+  }).catch(() => null);
+  if (!res || !res.ok || !res.hardware) return null;
+
+  videoEl.pause();
+  videoEl.removeAttribute('autoplay');
+  videoEl.style.visibility = 'hidden';
+  try { videoEl.play = () => Promise.resolve(); } catch {}
+
+  let virtualTime = 0;
+  const dur = Number(res.duration) || 0;
+  try {
+    Object.defineProperty(videoEl, 'currentTime', {
+      configurable: true,
+      get: () => virtualTime,
+      set: (v) => { virtualTime = Number(v) || 0; }
+    });
+    Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => true });
+    Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+    if (!Number.isFinite(videoEl.duration) && dur > 0) {
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => dur });
+    }
+  } catch {}
+
+  const seekTo = (tSec) => {
+    virtualTime = Math.max(0, Number(tSec) || 0);
+    videoEl.dispatchEvent(new Event('timeupdate'));
+    videoEl.dispatchEvent(new Event('seeked'));
+  };
+  const destroy = () => {
+    try { if (window.__seek2mp4SyncNativeVideoRect === syncRect) window.__seek2mp4SyncNativeVideoRect = null; } catch {}
+    try { window.__seek2mp4NativeVideo && window.__seek2mp4NativeVideo.close(); } catch {}
+  };
+  seekTo(0);
+  return { kind: 'native-d3d11-nvdec', seekTo, destroy };
 }
 
 async function createNativeVideoDriver(videoEl) {
@@ -649,6 +776,9 @@ async function installSeekAdapter(opts = {}) {
     const srcUrl = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
     let drv = null;
     if (srcUrl) {
+      drv = await createNativeD3D11VideoDriver(v, srcUrl, videos.length);
+    }
+    if (!drv && srcUrl) {
       const bytes = await readMediaBytes(srcUrl);
       if (bytes) {
         const track = parseMp4VideoTrack(bytes);

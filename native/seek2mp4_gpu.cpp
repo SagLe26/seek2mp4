@@ -27,6 +27,11 @@
 #include <chrono>
 #include <ctype.h>
 #include <d3d10.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <propvarutil.h>
 #include "nvenc_min.h"
 #include "nvof_min.h"
 #ifdef USE_PRECOMPILED_DXBC
@@ -35,6 +40,10 @@
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "ole32.lib")
 #ifndef USE_PRECOMPILED_DXBC
 #pragma comment(lib, "d3dcompiler.lib")
 #endif
@@ -67,6 +76,17 @@ typedef napi_status (*fn_napi_get_boolean)(napi_env, bool, napi_value*);
 typedef napi_status (*fn_napi_create_string_utf8)(napi_env, const char*, size_t, napi_value*);
 typedef napi_status (*fn_napi_create_object)(napi_env, napi_value*);
 typedef napi_status (*fn_napi_throw_error)(napi_env, const char*, const char*);
+typedef struct napi_threadsafe_function__* napi_threadsafe_function;
+typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback, void* context, void* data);
+typedef void (*napi_finalize)(napi_env env, void* finalize_data, void* finalize_hint);
+typedef enum { napi_tsfn_nonblocking = 0, napi_tsfn_blocking = 1 } napi_threadsafe_function_call_mode;
+typedef enum { napi_tsfn_release = 0, napi_tsfn_abort = 1 } napi_threadsafe_function_release_mode;
+typedef napi_status (*fn_napi_create_uint32)(napi_env, uint32_t, napi_value*);
+typedef napi_status (*fn_napi_get_undefined)(napi_env, napi_value*);
+typedef napi_status (*fn_napi_call_function)(napi_env, napi_value, napi_value, size_t, const napi_value*, napi_value*);
+typedef napi_status (*fn_napi_create_threadsafe_function)(napi_env, napi_value, napi_value, napi_value, size_t, size_t, void*, napi_finalize, void*, napi_threadsafe_function_call_js, napi_threadsafe_function*);
+typedef napi_status (*fn_napi_call_threadsafe_function)(napi_threadsafe_function, void*, napi_threadsafe_function_call_mode);
+typedef napi_status (*fn_napi_release_threadsafe_function)(napi_threadsafe_function, napi_threadsafe_function_release_mode);
 
 static fn_napi_create_function p_create_function;
 static fn_napi_set_named_property p_set_named_property;
@@ -89,6 +109,12 @@ static fn_napi_get_boolean p_get_boolean;
 static fn_napi_create_string_utf8 p_create_string_utf8;
 static fn_napi_create_object p_create_object;
 static fn_napi_throw_error p_throw_error;
+static fn_napi_create_uint32 p_create_uint32;
+static fn_napi_get_undefined p_get_undefined;
+static fn_napi_call_function p_call_function;
+static fn_napi_create_threadsafe_function p_create_tsfn;
+static fn_napi_call_threadsafe_function p_call_tsfn;
+static fn_napi_release_threadsafe_function p_release_tsfn;
 
 static double now_ms() {
   static LARGE_INTEGER freq = {};
@@ -450,38 +476,30 @@ uint3 pcg(uint3 v) {
   v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
   return v;
 }
-float3 sampleBlurredRgb(int2 p) {
-  int2 gp = int2(min(p.x >> 2, uFlowW - 1), min(p.y >> 2, uFlowH - 1));
-  float2 vDom = dilateFlow.Load(int3(gp, 0));
-  float domLen2 = dot(vDom, vDom);
-  float3 baseRgb = prevTex.Load(int3(p, 0)).rgb;
-  float3 rgb;
-  if (domLen2 < 0.25 || uShutter <= 0.0001) {
-    rgb = baseRgb;
-  } else {
-    float2 invTexSz = float2(1.0 / float(uFlowW * 4), 1.0 / float(uFlowH * 4));
-    float2 maxPt = float2(float(uW - 1), float(uH - 1));
-    float2 vLoc = cleanFlow.SampleLevel(linSamp, (float2(p) + 0.5) * invTexSz, 0.0);
-    float locLen2 = dot(vLoc, vLoc);
-    float2 vUse = (locLen2 > 0.25 && dot(vLoc, vDom) < 0.45 * domLen2) ? vLoc : vDom;
-    float useLen2 = dot(vUse, vUse);
-    float3 nextRgb = nextTex.Load(int3(p, 0)).rgb;
-    float3 bgRgb = (locLen2 > 0.25) ? nextRgb : baseRgb;
-    float3 acc = float3(0.0, 0.0, 0.0);
-    [unroll]
-    for (int i = 0; i < 16; i++) {
-      float dt = ((float(i) + 0.5) * (1.0 / 16.0)) * uShutter;
-      float2 q0 = clamp(float2(p) - dt * vUse, float2(0.0, 0.0), maxPt);
-      float2 vQ = cleanFlow.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0);
-      float wFg = saturate((dot(vQ, vUse) - 0.10 * useLen2) / max(0.20 * useLen2, 1e-4));
-      float3 fgRgb = prevTex.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0).rgb;
-      acc += lerp(bgRgb, fgRgb, wFg);
-    }
-    rgb = acc * (1.0 / 16.0);
-  }
+float3 ditherAndQuant(float3 rgb, int2 p) {
   float3 q = floor(rgb * 255.0 + 0.5);
   float3 n = float3(pcg(uint3(uint2(p), uSeed)) % 3u) - 1.0;
   return clamp(q + n, 0.0, 255.0);
+}
+float3 sampleBlurredRgb(int2 p, float2 vDom, float domLen2, float2 invTexSz, float2 maxPt) {
+  float3 baseRgb = prevTex.Load(int3(p, 0)).rgb;
+  float2 vLoc = cleanFlow.SampleLevel(linSamp, (float2(p) + 0.5) * invTexSz, 0.0);
+  float locLen2 = dot(vLoc, vLoc);
+  float2 vUse = (locLen2 > 0.25 && dot(vLoc, vDom) < 0.45 * domLen2) ? vLoc : vDom;
+  float useLen2 = dot(vUse, vUse);
+  float3 nextRgb = nextTex.Load(int3(p, 0)).rgb;
+  float3 bgRgb = (locLen2 > 0.25) ? nextRgb : baseRgb;
+  float3 acc = float3(0.0, 0.0, 0.0);
+  [unroll]
+  for (int i = 0; i < 16; i++) {
+    float dt = ((float(i) + 0.5) * (1.0 / 16.0)) * uShutter;
+    float2 q0 = clamp(float2(p) - dt * vUse, float2(0.0, 0.0), maxPt);
+    float2 vQ = cleanFlow.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0);
+    float wFg = saturate((dot(vQ, vUse) - 0.10 * useLen2) / max(0.20 * useLen2, 1e-4));
+    float3 fgRgb = prevTex.SampleLevel(linSamp, (q0 + 0.5) * invTexSz, 0.0).rgb;
+    acc += lerp(bgRgb, fgRgb, wFg);
+  }
+  return ditherAndQuant(acc * (1.0 / 16.0), p);
 }
 float rgbToY(float3 c) {
   return clamp(floor(16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b) + 0.5), 16.0, 235.0) / 255.0;
@@ -491,10 +509,23 @@ void main(uint3 dtid : SV_DispatchThreadID) {
   uint x2 = dtid.x * 2u, y2 = dtid.y * 2u;
   if (x2 >= (uint)uW || y2 >= (uint)uH) return;
   int2 p00 = int2(x2, y2);
-  float3 c00 = sampleBlurredRgb(p00);
-  float3 c10 = sampleBlurredRgb(p00 + int2(1, 0));
-  float3 c01 = sampleBlurredRgb(p00 + int2(0, 1));
-  float3 c11 = sampleBlurredRgb(p00 + int2(1, 1));
+  int2 gp = int2(min(p00.x >> 2, uFlowW - 1), min(p00.y >> 2, uFlowH - 1));
+  float2 vDom = dilateFlow.Load(int3(gp, 0));
+  float domLen2 = dot(vDom, vDom);
+  float3 c00, c10, c01, c11;
+  if (domLen2 < 0.25 || uShutter <= 0.0001) {
+    c00 = ditherAndQuant(prevTex.Load(int3(p00, 0)).rgb, p00);
+    c10 = ditherAndQuant(prevTex.Load(int3(p00 + int2(1, 0), 0)).rgb, p00 + int2(1, 0));
+    c01 = ditherAndQuant(prevTex.Load(int3(p00 + int2(0, 1), 0)).rgb, p00 + int2(0, 1));
+    c11 = ditherAndQuant(prevTex.Load(int3(p00 + int2(1, 1), 0)).rgb, p00 + int2(1, 1));
+  } else {
+    float2 invTexSz = float2(1.0 / float(uFlowW * 4), 1.0 / float(uFlowH * 4));
+    float2 maxPt = float2(float(uW - 1), float(uH - 1));
+    c00 = sampleBlurredRgb(p00, vDom, domLen2, invTexSz, maxPt);
+    c10 = sampleBlurredRgb(p00 + int2(1, 0), vDom, domLen2, invTexSz, maxPt);
+    c01 = sampleBlurredRgb(p00 + int2(0, 1), vDom, domLen2, invTexSz, maxPt);
+    c11 = sampleBlurredRgb(p00 + int2(1, 1), vDom, domLen2, invTexSz, maxPt);
+  }
   outY[uint2(x2, y2)] = rgbToY(c00);
   outY[uint2(x2 + 1u, y2)] = rgbToY(c10);
   outY[uint2(x2, y2 + 1u)] = rgbToY(c01);
@@ -587,6 +618,149 @@ static const int STAGING_SLOTS = 10;
 static const int NVENC_RING = 10;
 static const int TEX_QUERY_SLOTS = 32;
 
+static const char* kCompositeVideoNv12CsHlsl = R"HLSL(
+cbuffer VideoCompParams : register(b0) {
+  int uW; int uH; int uVidW; int uVidH;
+  float uDstX; float uDstY; float uDstW; float uDstH;
+  float uSrcX; float uSrcY; float uSrcW; float uSrcH;
+  float uRadius; uint uSeed; int uBt709; int uAlphaOverlay;
+};
+Texture2D<float4> domTex : register(t0);
+Texture2D<unorm float> vidY : register(t1);
+Texture2D<unorm float2> vidUV : register(t2);
+SamplerState linSamp : register(s0);
+RWTexture2D<unorm float> outY : register(u0);
+RWTexture2D<unorm float2> outUV : register(u1);
+uint3 pcg(uint3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+float roundedRectCov(float2 p) {
+  float2 halfSz = float2(uDstW, uDstH) * 0.5;
+  float2 center = float2(uDstX, uDstY) + halfSz;
+  float r = min(uRadius, min(halfSz.x, halfSz.y));
+  float2 q = abs(p - center) - (halfSz - r);
+  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  return saturate(0.5 - d);
+}
+float3 sampleVideoRgb(float2 p) {
+  float2 rel = (p - float2(uDstX, uDstY)) / max(float2(uDstW, uDstH), float2(1.0, 1.0));
+  float2 sp = float2(uSrcX, uSrcY) + rel * float2(uSrcW, uSrcH);
+  float2 uv = clamp(sp, float2(0.5, 0.5), float2(float(uVidW) - 0.5, float(uVidH) - 0.5)) / float2(float(uVidW), float(uVidH));
+  float y = (vidY.SampleLevel(linSamp, uv, 0.0) * 255.0 - 16.0) * (1.0 / 219.0);
+  float2 cbcr = (vidUV.SampleLevel(linSamp, uv, 0.0) * 255.0 - 128.0) * (1.0 / 224.0);
+  float3 rgb;
+  if (uBt709 != 0) {
+    rgb.r = y + 1.5748 * cbcr.y;
+    rgb.g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
+    rgb.b = y + 1.8556 * cbcr.x;
+  } else {
+    rgb.r = y + 1.402 * cbcr.y;
+    rgb.g = y - 0.344136 * cbcr.x - 0.714136 * cbcr.y;
+    rgb.b = y + 1.772 * cbcr.x;
+  }
+  return saturate(rgb);
+}
+float3 evalCompDither(int2 p) {
+  float4 dom = domTex.Load(int3(p, 0));
+  float cov = roundedRectCov(float2(p) + 0.5);
+  float3 rgb = dom.rgb;
+  if (cov > 0.0001) {
+    float3 vr = sampleVideoRgb(float2(p) + 0.5);
+    float3 mixed = (uAlphaOverlay != 0) ? saturate(dom.rgb + (1.0 - dom.a) * vr) : vr;
+    rgb = (cov >= 0.9999) ? mixed : lerp(dom.rgb, mixed, cov);
+  }
+  float3 q = floor(rgb * 255.0 + 0.5);
+  float3 n = float3(pcg(uint3(uint2(p), uSeed)) % 3u) - 1.0;
+  return clamp(q + n, 0.0, 255.0);
+}
+float rgbToY(float3 c) {
+  return clamp(floor(16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b) + 0.5), 16.0, 235.0) / 255.0;
+}
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  uint x2 = dtid.x * 2u, y2 = dtid.y * 2u;
+  if (x2 >= (uint)uW || y2 >= (uint)uH) return;
+  int2 p00 = int2(x2, y2);
+  float3 c00 = evalCompDither(p00);
+  float3 c10 = evalCompDither(p00 + int2(1, 0));
+  float3 c01 = evalCompDither(p00 + int2(0, 1));
+  float3 c11 = evalCompDither(p00 + int2(1, 1));
+  outY[uint2(x2, y2)] = rgbToY(c00);
+  outY[uint2(x2 + 1u, y2)] = rgbToY(c10);
+  outY[uint2(x2, y2 + 1u)] = rgbToY(c01);
+  outY[uint2(x2 + 1u, y2 + 1u)] = rgbToY(c11);
+  float3 ca = 0.25 * (c00 + c10 + c01 + c11);
+  float u = clamp(floor(128.0 + (-0.100644 * ca.r - 0.338572 * ca.g + 0.439216 * ca.b) + 0.5), 16.0, 240.0) / 255.0;
+  float v = clamp(floor(128.0 + (0.439216 * ca.r - 0.398942 * ca.g - 0.040274 * ca.b) + 0.5), 16.0, 240.0) / 255.0;
+  outUV[dtid.xy] = float2(u, v);
+}
+)HLSL";
+
+static const char* kCompositeVideoBgraCsHlsl = R"HLSL(
+cbuffer VideoCompParams : register(b0) {
+  int uW; int uH; int uVidW; int uVidH;
+  float uDstX; float uDstY; float uDstW; float uDstH;
+  float uSrcX; float uSrcY; float uSrcW; float uSrcH;
+  float uRadius; uint uSeed; int uBt709; int uAlphaOverlay;
+};
+Texture2D<float4> domTex : register(t0);
+Texture2D<unorm float> vidY : register(t1);
+Texture2D<unorm float2> vidUV : register(t2);
+SamplerState linSamp : register(s0);
+RWTexture2D<unorm float4> outRgba : register(u0);
+float roundedRectCov(float2 p) {
+  float2 halfSz = float2(uDstW, uDstH) * 0.5;
+  float2 center = float2(uDstX, uDstY) + halfSz;
+  float r = min(uRadius, min(halfSz.x, halfSz.y));
+  float2 q = abs(p - center) - (halfSz - r);
+  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  return saturate(0.5 - d);
+}
+float3 sampleVideoRgb(float2 p) {
+  float2 rel = (p - float2(uDstX, uDstY)) / max(float2(uDstW, uDstH), float2(1.0, 1.0));
+  float2 sp = float2(uSrcX, uSrcY) + rel * float2(uSrcW, uSrcH);
+  float2 uv = clamp(sp, float2(0.5, 0.5), float2(float(uVidW) - 0.5, float(uVidH) - 0.5)) / float2(float(uVidW), float(uVidH));
+  float y = (vidY.SampleLevel(linSamp, uv, 0.0) * 255.0 - 16.0) * (1.0 / 219.0);
+  float2 cbcr = (vidUV.SampleLevel(linSamp, uv, 0.0) * 255.0 - 128.0) * (1.0 / 224.0);
+  float3 rgb;
+  if (uBt709 != 0) {
+    rgb.r = y + 1.5748 * cbcr.y;
+    rgb.g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
+    rgb.b = y + 1.8556 * cbcr.x;
+  } else {
+    rgb.r = y + 1.402 * cbcr.y;
+    rgb.g = y - 0.344136 * cbcr.x - 0.714136 * cbcr.y;
+    rgb.b = y + 1.772 * cbcr.x;
+  }
+  return saturate(rgb);
+}
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  if (dtid.x >= (uint)uW || dtid.y >= (uint)uH) return;
+  int2 p = int2(dtid.xy);
+  float4 dom = domTex.Load(int3(p, 0));
+  float cov = roundedRectCov(float2(p) + 0.5);
+  float3 rgb = dom.rgb;
+  if (cov > 0.0001) {
+    float3 vr = sampleVideoRgb(float2(p) + 0.5);
+    float3 mixed = (uAlphaOverlay != 0) ? saturate(dom.rgb + (1.0 - dom.a) * vr) : vr;
+    rgb = (cov >= 0.9999) ? mixed : lerp(dom.rgb, mixed, cov);
+  }
+  outRgba[dtid.xy] = float4(rgb, 1.0);
+}
+)HLSL";
+
+struct VideoCompParams {
+  int32_t W, H, vidW, vidH;
+  float dstX, dstY, dstW, dstH;
+  float srcX, srcY, srcW, srcH;
+  float radius; uint32_t seed; int32_t bt709; int32_t alphaOverlay;
+};
+
 struct AccumParams { uint32_t W, H, first, pad; };
 struct PackParams { int32_t W, H, sub; uint32_t seed; int32_t yuvBytes, totalWords, pad0, pad1; };
 struct NvofParams { int32_t W, H, flowW, flowH; float shutter; uint32_t seed; int32_t yuvBytes, totalWords; };
@@ -632,6 +806,16 @@ static GUID resolve_nvenc_preset(int presetMode) {
   if (presetMode == 1) return NV_ENC_PRESET_P1_GUID;
   if (presetMode == 2) return NV_ENC_PRESET_P6_GUID;
   return NV_ENC_PRESET_P4_GUID;
+}
+
+static uint32_t resolve_nvenc_tuning() {
+  char buf[32] = {};
+  DWORD n = GetEnvironmentVariableA("SEEK2MP4_NVENC_TUNING", buf, sizeof(buf));
+  if (n > 0) {
+    if (_stricmp(buf, "ll") == 0 || _stricmp(buf, "low-latency") == 0) return NV_ENC_TUNING_INFO_LOW_LATENCY;
+    if (_stricmp(buf, "ull") == 0 || _stricmp(buf, "ultra-low-latency") == 0) return NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+  }
+  return NV_ENC_TUNING_INFO_HIGH_QUALITY;
 }
 
 static uint32_t resolve_nvof_perf() {
@@ -877,11 +1061,144 @@ static bool write_all_win32(HANDLE h, const uint8_t* ptr, size_t len) {
   return true;
 }
 
+static int decode_marker_px(const uint8_t* px, bool isBgra, int& disagreements) {
+  int rIdx = isBgra ? 2 : 0, gIdx = 1, bIdx = isBgra ? 0 : 2;
+  uint8_t r = px[rIdx], g = px[gIdx], b = px[bIdx];
+  for (int i = 1; i < MK; i++) {
+    const uint8_t* p = px + i * 4;
+    if (p[rIdx] != r || p[gIdx] != g || p[bIdx] != b) { disagreements++; return -1; }
+  }
+  return (int)((uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16));
+}
+
+static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID3D11Texture2D* tex,
+                              int W, int H, int cols, int cells, bool isBgra, int& disagreements) {
+  for (int k = 0; k < cells; k++) {
+    UINT x = (UINT)((k % cols) * W), y = (UINT)((k / cols) * (H + 1) + H);
+    D3D11_BOX box = { x, y, 0, x + (UINT)MK, y + 1, 1 };
+    ctx->CopySubresourceRegion(stg, 0, 0, (UINT)k, 0, tex, 0, &box);
+  }
+  D3D11_MAPPED_SUBRESOURCE mapped;
+  if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+  int raw = -1;
+  for (int k = 0; k < cells; k++) {
+    int v = decode_marker_px((const uint8_t*)mapped.pData + (size_t)k * mapped.RowPitch, isBgra, disagreements);
+    if (v < 0) { raw = -1; break; }
+    if (k > 0 && v != raw) { disagreements++; raw = -1; break; }
+    raw = v;
+  }
+  ctx->Unmap(stg, 0);
+  return raw;
+}
+
+struct PaintEvent {
+  int kind = 0; // 0 = ok, 1 = stale, 2 = rewind, 3 = fatal, 4 = release-only
+  uint32_t segGen = 0;
+  uint32_t tokenId = 0;
+  int id = 0; int epoch = 0;
+  bool emitted = false; bool done = false;
+  int frames = 0; int rewindId = 0;
+  std::string error;
+  std::vector<uint32_t> releasedTokens;
+};
+
+static void paint_tsfn_call_js(napi_env env, napi_value js_cb, void*, void* data) {
+  PaintEvent* ev = (PaintEvent*)data;
+  if (!ev) return;
+  if (env && js_cb && p_call_function && p_get_undefined) {
+    napi_value obj = nullptr; p_create_object(env, &obj);
+    const char* st = ev->kind == 0 ? "ok" : (ev->kind == 1 ? "stale" : (ev->kind == 2 ? "rewind" : (ev->kind == 3 ? "fatal" : "release")));
+    set_prop_str(env, obj, "status", st);
+    set_prop_double(env, obj, "segGen", (double)ev->segGen);
+    if (ev->tokenId) set_prop_double(env, obj, "tokenId", (double)ev->tokenId);
+    if (ev->kind == 0) {
+      set_prop_int(env, obj, "id", ev->id);
+      set_prop_int(env, obj, "epoch", ev->epoch);
+      set_prop_bool(env, obj, "emitted", ev->emitted);
+      set_prop_bool(env, obj, "done", ev->done);
+      set_prop_int(env, obj, "frames", ev->frames);
+    } else if (ev->kind == 2) {
+      set_prop_int(env, obj, "rewindId", ev->rewindId);
+      set_prop_int(env, obj, "epoch", ev->epoch);
+    } else if (ev->kind == 3) {
+      set_prop_str(env, obj, "error", ev->error.c_str());
+    }
+    if (!ev->releasedTokens.empty() && p_create_array_with_length && p_set_element && p_create_uint32) {
+      napi_value arr = nullptr;
+      p_create_array_with_length(env, ev->releasedTokens.size(), &arr);
+      for (size_t i = 0; i < ev->releasedTokens.size(); i++) {
+        napi_value v = nullptr; p_create_uint32(env, ev->releasedTokens[i], &v);
+        p_set_element(env, arr, (uint32_t)i, v);
+      }
+      p_set_named_property(env, obj, "releasedTokens", arr);
+    }
+    napi_value undef = nullptr; p_get_undefined(env, &undef);
+    napi_value ret = nullptr;
+    p_call_function(env, undef, js_cb, 1, &obj, &ret);
+  }
+  delete ev;
+}
+
+struct ChunkEvent {
+  uint32_t segGen = 0;
+  int segIndex = 0;
+  int chunkIdx = 0;
+  std::string shmName;
+  size_t mdatBytes = 0;
+  std::vector<uint8_t> sps;
+  std::vector<uint8_t> pps;
+  std::vector<uint32_t> sampleSizes;
+  std::vector<uint32_t> syncSamples;
+};
+
+static void chunk_tsfn_call_js(napi_env env, napi_value js_cb, void*, void* data) {
+  ChunkEvent* ce = (ChunkEvent*)data;
+  if (!ce) return;
+  if (env && js_cb && p_call_function && p_get_undefined && p_create_buffer_copy) {
+    napi_value obj = nullptr; p_create_object(env, &obj);
+    set_prop_double(env, obj, "segGen", (double)ce->segGen);
+    set_prop_int(env, obj, "segIndex", ce->segIndex);
+    set_prop_int(env, obj, "chunkIdx", ce->chunkIdx);
+    set_prop_str(env, obj, "shmName", ce->shmName.c_str());
+    set_prop_double(env, obj, "mdatBytes", (double)ce->mdatBytes);
+    auto mkB = [&](const void* p, size_t n) {
+      napi_value b = nullptr; uint8_t d = 0;
+      p_create_buffer_copy(env, n, n > 0 ? p : &d, nullptr, &b);
+      return b;
+    };
+    p_set_named_property(env, obj, "sps", mkB(ce->sps.data(), ce->sps.size()));
+    p_set_named_property(env, obj, "pps", mkB(ce->pps.data(), ce->pps.size()));
+    p_set_named_property(env, obj, "sampleSizes", mkB(ce->sampleSizes.data(), ce->sampleSizes.size() * sizeof(uint32_t)));
+    p_set_named_property(env, obj, "syncSamples", mkB(ce->syncSamples.data(), ce->syncSamples.size() * sizeof(uint32_t)));
+    napi_value undef = nullptr; p_get_undefined(env, &undef);
+    napi_value ret = nullptr;
+    p_call_function(env, undef, js_cb, 1, &obj, &ret);
+  }
+  delete ce;
+}
+
+static std::mutex gMfInitMtx;
+static bool gMfStarted = false;
+static bool ensure_mf_started() {
+  std::lock_guard<std::mutex> lk(gMfInitMtx);
+  if (gMfStarted) return true;
+  HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  if (FAILED(hrCo) && hrCo != RPC_E_CHANGED_MODE) return false;
+  if (FAILED(MFStartup(MF_VERSION))) return false;
+  gMfStarted = true;
+  return true;
+}
+
 struct GpuTask {
-  int kind = 0; // 0 = process texture, 1 = drain/barrier, 2 = stop
+  int kind = 0;
   ID3D11Texture2D* srcTex = nullptr;
   bool isBgra = true;
+  HANDLE dupHandle = nullptr;
+  uint32_t tokenId = 0;
+  uint32_t segGen = 0;
 };
+
+struct PendingTexQuery { int queryIdx = 0; uint32_t tokenId = 0; };
 
 static constexpr int MAX_GPU_QUEUE = 4;
 static constexpr int NVENC_INFLIGHT_DEPTH = 4;
@@ -916,6 +1233,8 @@ struct Engine {
   ID3D11ComputeShader* csNvofDilateV = nullptr;
   ID3D11ComputeShader* csNvofBlurNv12 = nullptr;
   ID3D11ComputeShader* csNvofBlurYuv = nullptr;
+  ID3D11ComputeShader* csCompositeVideoNv12 = nullptr;
+  ID3D11ComputeShader* csCompositeVideoBgra = nullptr;
 
   ID3D11Texture2D* atlasMkStg[2] = { nullptr, nullptr };
   ID3D11Texture2D* atlasFbStg[2] = { nullptr, nullptr };
@@ -947,6 +1266,38 @@ struct Engine {
   std::atomic<bool> gpuFatal{ false };
   std::string gpuErr;
   std::atomic<int> readyTexReleases{ 0 };
+  napi_threadsafe_function paintTsfn = nullptr;
+  napi_threadsafe_function chunkTsfn = nullptr;
+  std::atomic<uint32_t> segGen{ 0 };
+  int nvChunkFrames = 0;
+  int nvChunkSegIndex = 0;
+  int nvChunkCounter = 0;
+  std::vector<uint8_t> nvChunkBuf;
+  std::vector<uint32_t> nvChunkSizes;
+  std::vector<uint32_t> nvChunkSyncs;
+
+  // Native D3D11 Hardware Video Decode (Media Foundation IMFDXGIDeviceManager -> NVDEC -> VRAM NV12)
+  IMFDXGIDeviceManager* mfDxgiMgr = nullptr;
+  UINT mfResetToken = 0;
+  IMFSourceReader* mfReader = nullptr;
+  ID3D11Texture2D* vidTex = nullptr;
+  ID3D11ShaderResourceView* vidSrvY = nullptr;
+  ID3D11ShaderResourceView* vidSrvUV = nullptr;
+  ID3D11Texture2D* vidCompTex = nullptr;
+  ID3D11ShaderResourceView* vidCompSrv = nullptr;
+  ID3D11UnorderedAccessView* vidCompUav = nullptr;
+  ID3D11Buffer* cbVideoComp = nullptr;
+  bool vidActive = false;
+  bool vidHardware = false;
+  int vidW = 0, vidH = 0, vidBt709 = 1;
+  float vidDstX = 0, vidDstY = 0, vidDstW = 0, vidDstH = 0;
+  float vidSrcX = 0, vidSrcY = 0, vidSrcW = 0, vidSrcH = 0;
+  float vidRadius = 0; int vidAlphaOverlay = 0;
+  double vidRate = 1.0; bool vidLoop = false; double vidDuration = 0.0;
+  int64_t vidCurPts = -1; int64_t vidNextPts = -1; int64_t vidPtsOrigin = 0;
+  bool vidHasCur = false; bool vidHasNext = false; bool vidEof = false;
+  IMFSample* vidNextSample = nullptr;
+  std::vector<double> segTimes;
 
   // Per-Engine dedicated background NVENC thread
   bool nvencActive = false;
@@ -979,6 +1330,22 @@ struct Engine {
   std::string directPathOpen;
   uint64_t directPos = 0;
   std::vector<uint8_t> nvDirectBuf;
+  std::thread ioThread;
+  bool ioThreadStarted = false;
+  std::mutex ioMtx;
+  std::condition_variable ioCv;
+  std::condition_variable ioDoneCv;
+  std::deque<std::vector<uint8_t>> ioQueue;
+  std::vector<std::vector<uint8_t>> ioFreeSlabs;
+  int ioPending = 0;
+  bool ioStop = false;
+  std::string ioErr;
+  HANDLE shmHandle = nullptr;
+  uint8_t* shmView = nullptr;
+  size_t shmReserveBytes = 0;
+  size_t shmCommittedBytes = 0;
+  size_t shmWrittenBytes = 0;
+  bool shmDirectActive = false;
   std::string nvShmName;
   std::vector<uint8_t> nvSps;
   std::vector<uint8_t> nvPps;
@@ -988,17 +1355,21 @@ struct Engine {
   size_t nvBytesWritten = 0;
   double nvEncodeMs = 0.0;
 
-  // Hardware NVOF state & resources
+  // Hardware NVOF state & resources (4-slot frame ring + 2-slot double-buffered flow for OFA || Compute overlap!)
+  static constexpr int OF_FRAME_RING = 4;
   bool nvofActive = false;
   float shutter = 0.5f;
   int flowW = 0, flowH = 0;
   NvOFHandle nvOf = nullptr;
-  ID3D11Texture2D* ofFrameTex[2] = {};
-  ID3D11ShaderResourceView* ofFrameSrv[2] = {};
-  NvOFGPUBufferHandle ofFrameBuf[2] = {};
-  ID3D11Texture2D* ofFlowTex = nullptr;
-  ID3D11ShaderResourceView* ofFlowSrv = nullptr;
-  NvOFGPUBufferHandle ofFlowBuf = nullptr;
+  ID3D11Texture2D* ofFrameTex[OF_FRAME_RING] = {};
+  ID3D11ShaderResourceView* ofFrameSrv[OF_FRAME_RING] = {};
+  NvOFGPUBufferHandle ofFrameBuf[OF_FRAME_RING] = {};
+  ID3D11Query* ofSlotDoneQuery[OF_FRAME_RING] = {};
+  bool ofSlotBusy[OF_FRAME_RING] = {};
+  ID3D11Texture2D* ofFlowTex[2] = {};
+  ID3D11ShaderResourceView* ofFlowSrv[2] = {};
+  NvOFGPUBufferHandle ofFlowBuf[2] = {};
+  ID3D11Texture2D* ofFlowSyncStg[2] = {};
   ID3D11Texture2D* ofCleanFlowTex = nullptr;
   ID3D11ShaderResourceView* ofCleanFlowSrv = nullptr;
   ID3D11UnorderedAccessView* ofCleanFlowUav = nullptr;
@@ -1010,15 +1381,16 @@ struct Engine {
   ID3D11UnorderedAccessView* ofDilateFlowUav = nullptr;
   ID3D11Buffer* cbNvof = nullptr;
   ID3D11Query* ofDoneQuery = nullptr;
-  ID3D11Texture2D* ofFlowSyncStg = nullptr;
   bool ofDonePending = false;
+  bool ofPendingFlow = false;
+  int ofPendPrev = 0, ofPendCur = 0, ofPendFlowIdx = 0;
   bool nvofHasPrev = false;
   int nvofPrevSlot = 0;
   int nvofSegCount = 0;
 
   ID3D11Query* texQueries[TEX_QUERY_SLOTS] = {};
   int texQueryNext = 0;
-  std::deque<int> pendingTexQueries;
+  std::deque<PendingTexQuery> pendingTexQueries;
 
   int totalFrames = 0, framesEncoded = 0, framesAccepted = 0, nextExpected = 1;
   int subInFrame = 0, acceptedSubInFrame = 0, epoch = 0;
@@ -1036,13 +1408,133 @@ struct Engine {
     directPathOpen.clear();
   }
 
-  bool flushDirectBuf() {
+  void ioWorkerLoop() {
+    while (true) {
+      std::vector<uint8_t> slab;
+      {
+        std::unique_lock<std::mutex> lk(ioMtx);
+        ioCv.wait(lk, [&]() { return !ioQueue.empty() || ioStop; });
+        if (ioQueue.empty() && ioStop) break;
+        slab = std::move(ioQueue.front());
+        ioQueue.pop_front();
+      }
+      bool ok = true;
+      if (!slab.empty()) {
+        if (directHandle == INVALID_HANDLE_VALUE || !write_all_win32(directHandle, slab.data(), slab.size())) ok = false;
+      }
+      slab.clear();
+      {
+        std::lock_guard<std::mutex> lk(ioMtx);
+        if (!ok && ioErr.empty()) ioErr = "Direct MP4 async WriteFile failed";
+        if (ioFreeSlabs.size() < 4) ioFreeSlabs.push_back(std::move(slab));
+        ioPending--;
+      }
+      ioDoneCv.notify_all();
+    }
+  }
+
+  void startIoThread() {
+    if (ioThreadStarted) return;
+    { std::lock_guard<std::mutex> lk(ioMtx); ioStop = false; ioErr.clear(); ioPending = 0; }
+    ioThread = std::thread(&Engine::ioWorkerLoop, this);
+    ioThreadStarted = true;
+  }
+
+  bool drainIoThread(std::string& errOut) {
+    if (!ioThreadStarted) return true;
+    std::unique_lock<std::mutex> lk(ioMtx);
+    ioDoneCv.wait(lk, [&]() { return ioPending == 0; });
+    if (!ioErr.empty()) { errOut = ioErr; ioErr.clear(); return false; }
+    return true;
+  }
+
+  void stopIoThread() {
+    if (!ioThreadStarted) return;
+    { std::lock_guard<std::mutex> lk(ioMtx); ioStop = true; }
+    ioCv.notify_all();
+    if (ioThread.joinable()) ioThread.join();
+    ioThreadStarted = false;
+    ioQueue.clear(); ioFreeSlabs.clear(); ioPending = 0; ioErr.clear();
+  }
+
+  bool enqueueDirectBufAsync() {
     if (nvDirectBuf.empty()) return true;
     if (directHandle == INVALID_HANDLE_VALUE) return false;
-    bool ok = write_all_win32(directHandle, nvDirectBuf.data(), nvDirectBuf.size());
-    if (ok) directPos += (uint64_t)nvDirectBuf.size();
-    nvDirectBuf.clear();
-    return ok;
+    directPos += (uint64_t)nvDirectBuf.size();
+    if (!ioThreadStarted) startIoThread();
+    std::vector<uint8_t> nextSlab;
+    {
+      std::unique_lock<std::mutex> lk(ioMtx);
+      ioDoneCv.wait(lk, [&]() { return ioPending < 4; });
+      if (!ioErr.empty()) return false;
+      if (!ioFreeSlabs.empty()) { nextSlab = std::move(ioFreeSlabs.back()); ioFreeSlabs.pop_back(); }
+      ioQueue.push_back(std::move(nvDirectBuf));
+      ioPending++;
+    }
+    ioCv.notify_one();
+    nvDirectBuf = std::move(nextSlab);
+    if (nvDirectBuf.capacity() < DIRECT_FLUSH_THRESHOLD + 65536u) nvDirectBuf.reserve(DIRECT_FLUSH_THRESHOLD + 65536u);
+    return true;
+  }
+
+  bool flushDirectBuf() {
+    if (!enqueueDirectBufAsync()) return false;
+    std::string ierr;
+    return drainIoThread(ierr);
+  }
+
+  void abortSegmentShm() {
+    if (shmView) { UnmapViewOfFile(shmView); shmView = nullptr; }
+    if (shmHandle) { CloseHandle(shmHandle); shmHandle = nullptr; }
+    shmReserveBytes = 0; shmCommittedBytes = 0; shmWrittenBytes = 0; shmDirectActive = false;
+  }
+
+  void openSegmentShm(const std::string& name, int frames) {
+    abortSegmentShm();
+    if (name.empty()) return;
+    size_t est = std::max<size_t>(32ull * 1024ull * 1024ull, (size_t)std::max(1, frames) * 512ull * 1024ull);
+    est = std::min<size_t>(est, 512ull * 1024ull * 1024ull);
+    est = (est + (1024ull * 1024ull - 1ull)) & ~(1024ull * 1024ull - 1ull);
+    std::wstring wName = utf8_to_wide(name);
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
+                                  (DWORD)((uint64_t)est >> 32), (DWORD)((uint64_t)est & 0xFFFFFFFFull), wName.c_str());
+    if (!h) return;
+    void* view = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, est);
+    if (!view) { CloseHandle(h); return; }
+    const size_t initCommit = 1024ull * 1024ull;
+    if (!VirtualAlloc(view, initCommit, MEM_COMMIT, PAGE_READWRITE)) {
+      UnmapViewOfFile(view); CloseHandle(h); return;
+    }
+    shmHandle = h; shmView = (uint8_t*)view;
+    shmReserveBytes = est; shmCommittedBytes = initCommit; shmWrittenBytes = 0; shmDirectActive = true;
+  }
+
+  bool writeDirectShmNal(uint32_t nlen, const uint8_t* payload) {
+    size_t need = shmWrittenBytes + 4u + (size_t)nlen;
+    if (need > shmReserveBytes) {
+      nvMemBuf.assign(shmView, shmView + shmWrittenBytes);
+      abortSegmentShm();
+      return false;
+    }
+    if (need > shmCommittedBytes) {
+      const size_t step = 1024ull * 1024ull;
+      size_t target = (need + step - 1u) & ~(step - 1u);
+      if (target > shmReserveBytes) target = shmReserveBytes;
+      if (!VirtualAlloc(shmView + shmCommittedBytes, target - shmCommittedBytes, MEM_COMMIT, PAGE_READWRITE)) {
+        nvMemBuf.assign(shmView, shmView + shmWrittenBytes);
+        abortSegmentShm();
+        return false;
+      }
+      shmCommittedBytes = target;
+    }
+    uint8_t* dst = shmView + shmWrittenBytes;
+    dst[0] = (uint8_t)((nlen >> 24) & 0xFFu);
+    dst[1] = (uint8_t)((nlen >> 16) & 0xFFu);
+    dst[2] = (uint8_t)((nlen >> 8) & 0xFFu);
+    dst[3] = (uint8_t)(nlen & 0xFFu);
+    memcpy(dst + 4, payload, nlen);
+    shmWrittenBytes = need;
+    return true;
   }
 
   bool initEngineDevice(bool needMkDev, std::string& errOut) {
@@ -1110,7 +1602,9 @@ struct Engine {
         !create_cs_dxbc(dev, kNvofDilateHCsDxbc, sizeof(kNvofDilateHCsDxbc), &csNvofDilateH, errOut) ||
         !create_cs_dxbc(dev, kNvofDilateVCsDxbc, sizeof(kNvofDilateVCsDxbc), &csNvofDilateV, errOut) ||
         !create_cs_dxbc(dev, kNvofBlurNv12CsDxbc, sizeof(kNvofBlurNv12CsDxbc), &csNvofBlurNv12, errOut) ||
-        !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut)) return false;
+        !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut) ||
+        !create_cs_dxbc(dev, kCompositeVideoNv12CsDxbc, sizeof(kCompositeVideoNv12CsDxbc), &csCompositeVideoNv12, errOut) ||
+        !create_cs_dxbc(dev, kCompositeVideoBgraCsDxbc, sizeof(kCompositeVideoBgraCsDxbc), &csCompositeVideoBgra, errOut)) return false;
 #else
     if (!compile_cs(dev, kAccumCsHlsl, &csAccum, errOut) ||
         !compile_cs(dev, kPackYuvSumCsHlsl, &csPackYuvSum, errOut) ||
@@ -1121,13 +1615,288 @@ struct Engine {
         !compile_cs(dev, kNvofDilateHCsHlsl, &csNvofDilateH, errOut) ||
         !compile_cs(dev, kNvofDilateVCsHlsl, &csNvofDilateV, errOut) ||
         !compile_cs(dev, kNvofBlurNv12CsHlsl, &csNvofBlurNv12, errOut) ||
-        !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut)) return false;
+        !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut) ||
+        !compile_cs(dev, kCompositeVideoNv12CsHlsl, &csCompositeVideoNv12, errOut) ||
+        !compile_cs(dev, kCompositeVideoBgraCsHlsl, &csCompositeVideoBgra, errOut)) return false;
 #endif
+    return true;
+  }
+
+  void updateVideoCompCb() {
+    if (!cbVideoComp || !ctx) return;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx->Map(cbVideoComp, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+      VideoCompParams vp = {
+        W, H, vidW, vidH,
+        vidDstX, vidDstY, vidDstW, vidDstH,
+        vidSrcX, vidSrcY, vidSrcW, vidSrcH,
+        vidRadius, ditherSeed, vidBt709, vidAlphaOverlay
+      };
+      memcpy(m.pData, &vp, sizeof(vp));
+      ctx->Unmap(cbVideoComp, 0);
+    }
+  }
+
+  void computeVideoFitRect(const std::string& fit, float dstX, float dstY, float dstW, float dstH, float radius, int alphaOverlay) {
+    vidDstX = dstX; vidDstY = dstY; vidDstW = dstW; vidDstH = dstH; vidRadius = radius; vidAlphaOverlay = alphaOverlay;
+    vidSrcX = 0.0f; vidSrcY = 0.0f; vidSrcW = (float)vidW; vidSrcH = (float)vidH;
+    if (vidW <= 0 || vidH <= 0 || dstW <= 0.0f || dstH <= 0.0f) return;
+    float srcAR = (float)vidW / (float)vidH;
+    float dstAR = dstW / dstH;
+    if (fit == "cover") {
+      if (srcAR > dstAR) {
+        float sw = (float)vidH * dstAR;
+        vidSrcX = 0.5f * ((float)vidW - sw); vidSrcW = sw;
+      } else {
+        float sh = (float)vidW / dstAR;
+        vidSrcY = 0.5f * ((float)vidH - sh); vidSrcH = sh;
+      }
+    } else if (fit == "contain" || fit == "scale-down") {
+      if (srcAR > dstAR) {
+        float dh = dstW / srcAR;
+        vidDstY = dstY + 0.5f * (dstH - dh); vidDstH = dh;
+      } else {
+        float dw = dstH * srcAR;
+        vidDstX = dstX + 0.5f * (dstW - dw); vidDstW = dw;
+      }
+    }
+    updateVideoCompCb();
+  }
+
+  void closeNativeVideo() {
+    auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+    rel(vidNextSample);
+    rel(mfReader);
+    rel(vidSrvUV); rel(vidSrvY); rel(vidTex);
+    rel(vidCompUav); rel(vidCompSrv); rel(vidCompTex);
+    rel(cbVideoComp);
+    rel(mfDxgiMgr);
+    vidActive = false; vidHardware = false; vidW = 0; vidH = 0;
+    vidHasCur = false; vidHasNext = false; vidEof = false; vidCurPts = -1; vidNextPts = -1; vidPtsOrigin = 0;
+  }
+
+  bool uploadMfSampleToVidTex(IMFSample* sample) {
+    if (!sample || !vidTex || !ctx) return false;
+    IMFMediaBuffer* buf = nullptr;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
+    IMFDXGIBuffer* dxgiBuf = nullptr;
+    bool copied = false;
+    if (SUCCEEDED(buf->QueryInterface(__uuidof(IMFDXGIBuffer), (void**)&dxgiBuf)) && dxgiBuf) {
+      ID3D11Texture2D* decTex = nullptr;
+      UINT subIdx = 0;
+      if (SUCCEEDED(dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), (void**)&decTex)) && decTex) {
+        dxgiBuf->GetSubresourceIndex(&subIdx);
+        D3D11_BOX box = { 0, 0, 0, (UINT)vidW, (UINT)vidH, 1 };
+        ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+        decTex->Release();
+        copied = true;
+        vidHardware = true;
+      }
+      dxgiBuf->Release();
+    }
+    buf->Release();
+    return copied;
+  }
+
+  bool readNextMfSample(IMFSample** outSample, int64_t& outPts, bool& outEof) {
+    *outSample = nullptr; outPts = -1; outEof = false;
+    if (!mfReader) return false;
+    while (true) {
+      DWORD actualIdx = 0, flags = 0; LONGLONG ts = 0; IMFSample* samp = nullptr;
+      HRESULT hr = mfReader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actualIdx, &flags, &ts, &samp);
+      if (FAILED(hr)) { if (samp) samp->Release(); return false; }
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) { if (samp) samp->Release(); outEof = true; return true; }
+      if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !samp) {
+        continue;
+      }
+      if (!samp) continue;
+      *outSample = samp; outPts = (int64_t)ts;
+      return true;
+    }
+  }
+
+  bool seekVideoTo(double timeSec) {
+    if (!vidActive || !mfReader) return false;
+    double mt = timeSec * vidRate;
+    if (vidLoop && vidDuration > 0.0) { mt = fmod(mt, vidDuration); if (mt < 0.0) mt += vidDuration; }
+    else { if (mt < 0.0) mt = 0.0; if (vidDuration > 0.0 && mt > vidDuration) mt = vidDuration; }
+    const int64_t target = vidPtsOrigin + (int64_t)llround(mt * 10000000.0);
+    const int64_t tol = 15000LL; // 1.5 ms tolerance matching WebCodecs driver
+    if (vidHasCur && target >= vidCurPts - tol) {
+      if (vidHasNext && target + tol < vidNextPts) return true;
+      if (vidEof) return true;
+    }
+    const bool needSeek = !vidHasCur || (target < vidCurPts - tol) || (target > vidCurPts + 25000000LL);
+    if (needSeek) {
+      if (vidNextSample) { vidNextSample->Release(); vidNextSample = nullptr; }
+      vidHasCur = false; vidHasNext = false; vidEof = false; vidCurPts = -1; vidNextPts = -1;
+      PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_I8; pv.hVal.QuadPart = target;
+      HRESULT hr = mfReader->SetCurrentPosition(GUID_NULL, pv);
+      PropVariantClear(&pv);
+      if (FAILED(hr)) return false;
+    }
+    while (true) {
+      if (vidHasNext && vidNextSample) {
+        if (vidNextPts <= target + tol || !vidHasCur) {
+          if (!uploadMfSampleToVidTex(vidNextSample)) { vidNextSample->Release(); vidNextSample = nullptr; vidHasNext = false; return false; }
+          vidCurPts = vidNextPts; vidHasCur = true;
+          vidNextSample->Release(); vidNextSample = nullptr; vidHasNext = false;
+          continue;
+        }
+        return true;
+      }
+      if (vidEof) return vidHasCur;
+      IMFSample* samp = nullptr; int64_t pts = -1; bool eof = false;
+      if (!readNextMfSample(&samp, pts, eof)) return false;
+      if (eof) { vidEof = true; return vidHasCur; }
+      if (!vidHasCur || pts <= target + tol) {
+        if (!uploadMfSampleToVidTex(samp)) { samp->Release(); return false; }
+        vidCurPts = pts; vidHasCur = true;
+        samp->Release();
+      } else {
+        vidNextSample = samp; vidNextPts = pts; vidHasNext = true;
+        return true;
+      }
+    }
+  }
+
+  bool openNativeVideo(const std::string& path, float dstX, float dstY, float dstW, float dstH, float radius,
+                       const std::string& fit, int alphaOverlay, double rate, bool loop, std::string& errOut) {
+    closeNativeVideo();
+    if (!dev || !ctx || !ensure_mf_started()) { errOut = "Media Foundation unavailable"; return false; }
+    if (FAILED(MFCreateDXGIDeviceManager(&mfResetToken, &mfDxgiMgr)) || !mfDxgiMgr ||
+        FAILED(mfDxgiMgr->ResetDevice(dev, mfResetToken))) {
+      errOut = "MFCreateDXGIDeviceManager failed"; closeNativeVideo(); return false;
+    }
+    IMFAttributes* attrs = nullptr;
+    if (FAILED(MFCreateAttributes(&attrs, 4)) || !attrs) { errOut = "MFCreateAttributes failed"; closeNativeVideo(); return false; }
+    attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mfDxgiMgr);
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    attrs->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, FALSE);
+    std::wstring wPath = utf8_to_wide(path);
+    HRESULT hr = MFCreateSourceReaderFromURL(wPath.c_str(), attrs, &mfReader);
+    attrs->Release();
+    if (FAILED(hr) || !mfReader) { errOut = "MFCreateSourceReaderFromURL failed"; closeNativeVideo(); return false; }
+    mfReader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    mfReader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    IMFMediaType* outType = nullptr;
+    if (FAILED(MFCreateMediaType(&outType)) || !outType) { errOut = "MFCreateMediaType failed"; closeNativeVideo(); return false; }
+    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    hr = mfReader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
+    outType->Release();
+    if (FAILED(hr)) { errOut = "MF NV12 output type failed"; closeNativeVideo(); return false; }
+    IMFMediaType* curType = nullptr;
+    if (FAILED(mfReader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType) {
+      errOut = "MF GetCurrentMediaType failed"; closeNativeVideo(); return false;
+    }
+    UINT32 fw = 0, fh = 0;
+    MFGetAttributeSize(curType, MF_MT_FRAME_SIZE, &fw, &fh);
+    MFVideoArea ap = {}; UINT32 apSz = 0;
+    if (SUCCEEDED(curType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&ap, sizeof(ap), &apSz)) && apSz == sizeof(ap) && ap.Area.cx > 0 && ap.Area.cy > 0) {
+      fw = (UINT32)ap.Area.cx; fh = (UINT32)ap.Area.cy;
+    }
+    UINT32 yuvMat = 0;
+    if (SUCCEEDED(curType->GetUINT32(MF_MT_YUV_MATRIX, &yuvMat))) {
+      vidBt709 = (yuvMat == 2) ? 0 : 1;
+    } else {
+      vidBt709 = (fh >= 720) ? 1 : 0;
+    }
+    curType->Release();
+    if (fw < 16 || fh < 16 || (fw & 1) || (fh & 1)) { errOut = "Unsupported video dims"; closeNativeVideo(); return false; }
+    vidW = (int)fw; vidH = (int)fh;
+    PROPVARIANT durPv; PropVariantInit(&durPv);
+    if (SUCCEEDED(mfReader->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durPv))) {
+      if (durPv.vt == VT_UI8) vidDuration = (double)durPv.uhVal.QuadPart / 10000000.0;
+      else if (durPv.vt == VT_I8) vidDuration = (double)durPv.hVal.QuadPart / 10000000.0;
+    }
+    PropVariantClear(&durPv);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)vidW; td.Height = (UINT)vidH; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &vidTex))) { errOut = "vidTex create failed"; closeNativeVideo(); return false; }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {}; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+    sd.Format = DXGI_FORMAT_R8_UNORM;
+    if (FAILED(dev->CreateShaderResourceView(vidTex, &sd, &vidSrvY))) { errOut = "vidSrvY failed"; closeNativeVideo(); return false; }
+    sd.Format = DXGI_FORMAT_R8G8_UNORM;
+    if (FAILED(dev->CreateShaderResourceView(vidTex, &sd, &vidSrvUV))) { errOut = "vidSrvUV failed"; closeNativeVideo(); return false; }
+    D3D11_BUFFER_DESC cbd = {}; cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; cbd.ByteWidth = sizeof(VideoCompParams);
+    if (FAILED(dev->CreateBuffer(&cbd, nullptr, &cbVideoComp))) { errOut = "cbVideoComp failed"; closeNativeVideo(); return false; }
+    if (nvofActive || sub > 1) {
+      D3D11_TEXTURE2D_DESC cd = {}; cd.Width = (UINT)W; cd.Height = (UINT)H; cd.MipLevels = 1; cd.ArraySize = 1;
+      cd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; cd.SampleDesc.Count = 1; cd.Usage = D3D11_USAGE_DEFAULT; cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      if (FAILED(dev->CreateTexture2D(&cd, nullptr, &vidCompTex)) ||
+          FAILED(dev->CreateShaderResourceView(vidCompTex, nullptr, &vidCompSrv)) ||
+          FAILED(dev->CreateUnorderedAccessView(vidCompTex, nullptr, &vidCompUav))) {
+        errOut = "vidCompTex failed"; closeNativeVideo(); return false;
+      }
+    }
+    vidRate = (rate > 0.0) ? rate : 1.0; vidLoop = loop; vidActive = true;
+    computeVideoFitRect(fit, dstX, dstY, dstW, dstH, radius, alphaOverlay);
+    // Probe frame 0 to capture MP4 ctts/elst PTS origin and confirm hardware IMFDXGIBuffer VRAM decode!
+    vidPtsOrigin = 0;
+    {
+      IMFSample* s0 = nullptr; int64_t p0 = 0; bool eof0 = false;
+      if (!readNextMfSample(&s0, p0, eof0) || eof0 || !s0 || !uploadMfSampleToVidTex(s0) || !vidHardware) {
+        if (s0) s0->Release();
+        errOut = "MF decoder did not deliver hardware DXGI NV12 texture"; closeNativeVideo(); return false;
+      }
+      s0->Release();
+      vidPtsOrigin = (p0 > 0 && p0 < 10000000LL) ? p0 : 0;
+      vidCurPts = p0; vidHasCur = true; vidHasNext = false; vidEof = false;
+    }
+    if (false) {
+      errOut = "MF decoder did not deliver hardware DXGI NV12 texture"; closeNativeVideo(); return false;
+    }
     return true;
   }
 
   void nvWorkerLoop() {
     std::deque<PendingNvenc> inFlight;
+    auto flushCmafChunk = [&]() {
+      if (nvOutMode != 3 || nvChunkSizes.empty() || !chunkTsfn || !p_call_tsfn) return;
+      const size_t sz = nvChunkBuf.size();
+      const uint64_t mapSz = sz > 0 ? (uint64_t)sz : 16ull;
+      std::string cname = nvShmName + "-c" + std::to_string(nvChunkCounter);
+      std::wstring wName = utf8_to_wide(cname);
+      HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                       (DWORD)(mapSz >> 32), (DWORD)(mapSz & 0xFFFFFFFFull), wName.c_str());
+      if (!hMap) {
+        std::lock_guard<std::mutex> lk(nvMtx);
+        if (nvThreadErr.empty()) nvThreadErr = "CMAF CreateFileMappingW failed";
+        return;
+      }
+      if (sz > 0) {
+        void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sz);
+        if (!view) {
+          CloseHandle(hMap);
+          std::lock_guard<std::mutex> lk(nvMtx);
+          if (nvThreadErr.empty()) nvThreadErr = "CMAF MapViewOfFile failed";
+          return;
+        }
+        memcpy(view, nvChunkBuf.data(), sz);
+        UnmapViewOfFile(view);
+      }
+      {
+        std::lock_guard<std::mutex> slk(gShmMtx);
+        auto it = gShmMap.find(cname);
+        if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
+        else gShmMap.emplace(cname, hMap);
+      }
+      ChunkEvent* ce = new ChunkEvent();
+      ce->segGen = segGen.load(std::memory_order_acquire);
+      ce->segIndex = nvChunkSegIndex;
+      ce->chunkIdx = nvChunkCounter;
+      ce->shmName = std::move(cname);
+      ce->mdatBytes = sz;
+      if (nvChunkCounter == 0) { ce->sps = nvSps; ce->pps = nvPps; }
+      ce->sampleSizes = std::move(nvChunkSizes);
+      ce->syncSamples = std::move(nvChunkSyncs);
+      nvChunkSizes.clear(); nvChunkSyncs.clear(); nvChunkBuf.clear();
+      nvChunkCounter++;
+      if (p_call_tsfn(chunkTsfn, ce, napi_tsfn_nonblocking) != 0) delete ce;
+    };
+
     auto appendAvcc = [&](const uint8_t* ptr, size_t len) -> size_t {
       auto findSC = [&](size_t pos, size_t& scLen) -> size_t {
         for (size_t i = pos; i + 2 < len; i++) {
@@ -1139,7 +1908,7 @@ struct Engine {
         scLen = 0;
         return len;
       };
-      std::vector<uint8_t>& dstVec = (nvOutMode == 1) ? nvDirectBuf : nvMemBuf;
+      std::vector<uint8_t>& dstVec = (nvOutMode == 1) ? nvDirectBuf : ((nvOutMode == 3) ? nvChunkBuf : nvMemBuf);
       size_t sc = 0;
       size_t cur = findSC(0, sc);
       uint32_t sampleBytes = 0;
@@ -1160,26 +1929,36 @@ struct Engine {
             // Skip AUD in MP4 AVCC
           } else {
             if (nt == 5) isIdr = true;
-            size_t oldSz = dstVec.size();
-            dstVec.resize(oldSz + 4 + nlen);
-            uint8_t* dst = dstVec.data() + oldSz;
-            dst[0] = (uint8_t)((nlen >> 24) & 0xFFu);
-            dst[1] = (uint8_t)((nlen >> 16) & 0xFFu);
-            dst[2] = (uint8_t)((nlen >> 8) & 0xFFu);
-            dst[3] = (uint8_t)(nlen & 0xFFu);
-            memcpy(dst + 4, ptr + nalStart, nlen);
-            sampleBytes += (uint32_t)(4 + nlen);
+            if (nvOutMode == 2 && shmDirectActive && writeDirectShmNal((uint32_t)nlen, ptr + nalStart)) {
+              sampleBytes += (uint32_t)(4 + nlen);
+            } else {
+              size_t oldSz = dstVec.size();
+              dstVec.resize(oldSz + 4 + nlen);
+              uint8_t* dst = dstVec.data() + oldSz;
+              dst[0] = (uint8_t)((nlen >> 24) & 0xFFu);
+              dst[1] = (uint8_t)((nlen >> 16) & 0xFFu);
+              dst[2] = (uint8_t)((nlen >> 8) & 0xFFu);
+              dst[3] = (uint8_t)(nlen & 0xFFu);
+              memcpy(dst + 4, ptr + nalStart, nlen);
+              sampleBytes += (uint32_t)(4 + nlen);
+            }
           }
         }
         cur = next;
         sc = nextSc;
       }
       if (sampleBytes > 0) {
-        nvSampleSizes.push_back(sampleBytes);
-        if (isIdr) nvSyncSamples.push_back((uint32_t)nvSampleSizes.size());
+        if (nvOutMode == 3) {
+          nvChunkSizes.push_back(sampleBytes);
+          if (isIdr) nvChunkSyncs.push_back((uint32_t)nvChunkSizes.size());
+          if (nvChunkFrames > 0 && (int)nvChunkSizes.size() >= nvChunkFrames) flushCmafChunk();
+        } else {
+          nvSampleSizes.push_back(sampleBytes);
+          if (isIdr) nvSyncSamples.push_back((uint32_t)nvSampleSizes.size());
+        }
       }
       if (nvOutMode == 1 && nvDirectBuf.size() >= DIRECT_FLUSH_THRESHOLD) {
-        if (!flushDirectBuf()) {
+        if (!enqueueDirectBufAsync()) {
           std::lock_guard<std::mutex> lk(nvMtx);
           if (nvThreadErr.empty()) nvThreadErr = "Direct MP4 streaming WriteFile failed";
         }
@@ -1198,7 +1977,7 @@ struct Engine {
       size_t bytes = 0;
       if (st == NV_ENC_SUCCESS) {
         if (writeOutput && lb.bitstreamSizeInBytes > 0) {
-          if (nvOutMode == 1 || nvOutMode == 2 || nvInMemory) {
+          if (nvOutMode == 1 || nvOutMode == 2 || nvOutMode == 3 || nvInMemory) {
             bytes = appendAvcc((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes);
           } else if (outFp) {
             fwrite(lb.bitstreamBufferPtr, 1, lb.bitstreamSizeInBytes, outFp);
@@ -1242,6 +2021,7 @@ struct Engine {
           { std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvFn.nvEncEncodePicture(nvEnc, &eos); }
         }
         while (!inFlight.empty()) drainFront(task.kind == 1);
+        if (task.kind == 1 && nvOutMode == 3) flushCmafChunk();
         if (task.kind == 1 && nvOutMode == 1) {
           if (!flushDirectBuf()) {
             std::lock_guard<std::mutex> lk(nvMtx);
@@ -1345,6 +2125,8 @@ struct Engine {
 
   void destroyNvenc() {
     stopNvencThread();
+    stopIoThread();
+    abortSegmentShm();
     closeOutFile();
     closeDirectFile();
     if (nvEnc) {
@@ -1377,11 +2159,12 @@ struct Engine {
     if (gGpu.nvFn.nvEncOpenEncodeSessionEx(&openP, &nvEnc) != NV_ENC_SUCCESS || !nvEnc) return false;
 
     GUID presetGuid = resolve_nvenc_preset(presetMode);
+    uint32_t tuningInfo = resolve_nvenc_tuning();
     NV_ENC_PRESET_CONFIG pc = {};
     pc.version = NVENCAPI_STRUCT_VERSION(4) | (1u << 31);
     pc.presetCfg.version = NVENCAPI_STRUCT_VERSION(7) | (1u << 31);
     if (gGpu.nvFn.nvEncGetEncodePresetConfigEx(nvEnc, NV_ENC_CODEC_H264_GUID, presetGuid,
-                                               NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc) != NV_ENC_SUCCESS) {
+                                               tuningInfo, &pc) != NV_ENC_SUCCESS) {
       destroyNvenc(); return false;
     }
     nvCfg = pc.presetCfg;
@@ -1404,7 +2187,7 @@ struct Engine {
     nvInit.encodeWidth = (uint32_t)W; nvInit.encodeHeight = (uint32_t)H;
     nvInit.darWidth = (uint32_t)W; nvInit.darHeight = (uint32_t)H;
     nvInit.frameRateNum = (uint32_t)std::max(1, fps); nvInit.frameRateDen = 1;
-    nvInit.enableEncodeAsync = 0; nvInit.flags = 1; nvInit.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+    nvInit.enableEncodeAsync = 0; nvInit.flags = 1; nvInit.tuningInfo = tuningInfo;
     nvInit.encodeConfig = &nvCfg;
     nvInit.maxEncodeWidth = (uint32_t)W; nvInit.maxEncodeHeight = (uint32_t)H;
     if (gGpu.nvFn.nvEncInitializeEncoder(nvEnc, &nvInit) != NV_ENC_SUCCESS) { destroyNvenc(); return false; }
@@ -1443,31 +2226,51 @@ struct Engine {
     return true;
   }
 
-  void destroyNvof() {
-    auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+  void drainPendingNvofSync() {
+    if (ofPendingFlow && ctx && ofFlowSyncStg[ofPendFlowIdx] && ofFlowTex[ofPendFlowIdx]) {
+      D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
+      ctx->CopySubresourceRegion(ofFlowSyncStg[ofPendFlowIdx], 0, 0, 0, 0, ofFlowTex[ofPendFlowIdx], 0, &b1);
+      D3D11_MAPPED_SUBRESOURCE sm;
+      if (SUCCEEDED(ctx->Map(ofFlowSyncStg[ofPendFlowIdx], 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg[ofPendFlowIdx], 0);
+      ofPendingFlow = false;
+    }
+    if (ctx) {
+      for (int i = 0; i < OF_FRAME_RING; i++) {
+        if (ofSlotBusy[i] && ofSlotDoneQuery[i]) {
+          BOOL done = FALSE; ctx->Flush();
+          while (ctx->GetData(ofSlotDoneQuery[i], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+          ofSlotBusy[i] = false;
+        }
+      }
+    }
     if (ofDonePending && ofDoneQuery && ctx) {
-      BOOL done = FALSE;
-      ctx->Flush();
+      BOOL done = FALSE; ctx->Flush();
       while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
       ofDonePending = false;
     }
+  }
+
+  void destroyNvof() {
+    auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+    drainPendingNvofSync();
     if (gGpu.nvofApiLoaded) {
       std::lock_guard<std::mutex> oflk(gGpu.nvofMtx);
       std::lock_guard<std::mutex> dlk(devMtx);
-      for (int i = 0; i < 2; i++) {
+      for (int i = 0; i < OF_FRAME_RING; i++) {
         if (ofFrameBuf[i]) { gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFrameBuf[i]); ofFrameBuf[i] = nullptr; }
       }
-      if (ofFlowBuf) { gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFlowBuf); ofFlowBuf = nullptr; }
+      for (int i = 0; i < 2; i++) {
+        if (ofFlowBuf[i]) { gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFlowBuf[i]); ofFlowBuf[i] = nullptr; }
+      }
       if (nvOf) { gGpu.nvofFn.nvOFDestroy(nvOf); nvOf = nullptr; }
     }
-    for (int i = 0; i < 2; i++) { rel(ofFrameSrv[i]); rel(ofFrameTex[i]); }
-    rel(ofFlowSrv); rel(ofFlowTex);
+    for (int i = 0; i < OF_FRAME_RING; i++) { rel(ofFrameSrv[i]); rel(ofFrameTex[i]); rel(ofSlotDoneQuery[i]); ofSlotBusy[i] = false; }
+    for (int i = 0; i < 2; i++) { rel(ofFlowSrv[i]); rel(ofFlowTex[i]); rel(ofFlowSyncStg[i]); }
     rel(ofCleanFlowUav); rel(ofCleanFlowSrv); rel(ofCleanFlowTex);
     rel(ofDilateTempUav); rel(ofDilateTempSrv); rel(ofDilateTempTex);
     rel(ofDilateFlowUav); rel(ofDilateFlowSrv); rel(ofDilateFlowTex);
-    rel(ofFlowSyncStg);
     rel(ofDoneQuery);
-    ofDonePending = false;
+    ofDonePending = false; ofPendingFlow = false;
     rel(cbNvof);
     nvofActive = false; nvofHasPrev = false; nvofPrevSlot = 0;
   }
@@ -1508,26 +2311,33 @@ struct Engine {
       initZero.SysMemPitch = (UINT)(ofW * 4);
       pInitZero = &initZero;
     }
-    for (int i = 0; i < 2; i++) {
+    D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
+    for (int i = 0; i < OF_FRAME_RING; i++) {
       if (FAILED(dev->CreateTexture2D(&fd, pInitZero, &ofFrameTex[i])) ||
           FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
+          FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i])) ||
           ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
         errOut = "NVOF input texture registration failed"; destroyNvof(); return false;
       }
+      ofSlotBusy[i] = false;
     }
     D3D11_TEXTURE2D_DESC rfd = {};
     rfd.Width = (UINT)flowW; rfd.Height = (UINT)flowH; rfd.MipLevels = 1; rfd.ArraySize = 1;
     rfd.Format = DXGI_FORMAT_R16G16_SINT; rfd.SampleDesc.Count = 1;
     rfd.Usage = D3D11_USAGE_DEFAULT; rfd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev->CreateTexture2D(&rfd, nullptr, &ofFlowTex)) ||
-        FAILED(dev->CreateShaderResourceView(ofFlowTex, nullptr, &ofFlowSrv)) ||
-        ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex, &ofFlowBuf); })() != NV_OF_SUCCESS) {
-      errOut = "NVOF flow buffer registration failed"; destroyNvof(); return false;
+    D3D11_TEXTURE2D_DESC sfd = {}; sfd.Width = 1; sfd.Height = 1; sfd.MipLevels = 1; sfd.ArraySize = 1; sfd.Format = DXGI_FORMAT_R16G16_SINT; sfd.SampleDesc.Count = 1; sfd.Usage = D3D11_USAGE_STAGING; sfd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    for (int i = 0; i < 2; i++) {
+      if (FAILED(dev->CreateTexture2D(&rfd, nullptr, &ofFlowTex[i])) ||
+          FAILED(dev->CreateShaderResourceView(ofFlowTex[i], nullptr, &ofFlowSrv[i])) ||
+          FAILED(dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg[i])) ||
+          ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex[i], &ofFlowBuf[i]); })() != NV_OF_SUCCESS) {
+        errOut = "NVOF flow buffer registration failed"; destroyNvof(); return false;
+      }
     }
     auto makeFlowBuf = [&](ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv, ID3D11UnorderedAccessView** uav) -> bool {
       D3D11_TEXTURE2D_DESC d = {};
       d.Width = (UINT)flowW; d.Height = (UINT)flowH; d.MipLevels = 1; d.ArraySize = 1;
-      d.Format = DXGI_FORMAT_R32G32_FLOAT; d.SampleDesc.Count = 1;
+      d.Format = DXGI_FORMAT_R16G16_FLOAT; d.SampleDesc.Count = 1;
       d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
       return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, tex)) &&
              SUCCEEDED(dev->CreateShaderResourceView(*tex, nullptr, srv)) &&
@@ -1548,136 +2358,174 @@ struct Engine {
       memcpy(mapped.pData, &np, sizeof(np));
       ctx->Unmap(cbNvof, 0);
     }
-    D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
     if (FAILED(dev->CreateQuery(&ofqd, &ofDoneQuery))) { errOut = "ofDoneQuery failed"; destroyNvof(); return false; }
-    D3D11_TEXTURE2D_DESC sfd = {}; sfd.Width = 1; sfd.Height = 1; sfd.MipLevels = 1; sfd.ArraySize = 1; sfd.Format = DXGI_FORMAT_R16G16_SINT; sfd.SampleDesc.Count = 1; sfd.Usage = D3D11_USAGE_STAGING; sfd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg))) { errOut = "ofFlowSyncStg failed"; destroyNvof(); return false; }
-    ofDonePending = false;
+    ofDonePending = false; ofPendingFlow = false;
     nvofActive = true; nvofHasPrev = false; nvofPrevSlot = 0;
     return true;
   }
 
-  void pollTexQueriesInternal(bool blocking) {
+  void pollTexQueriesInternal(bool blocking, std::vector<uint32_t>* outReleasedTokens = nullptr) {
     int relCnt = 0;
     while (!pendingTexQueries.empty()) {
-      int qIdx = pendingTexQueries.front();
+      PendingTexQuery pq = pendingTexQueries.front();
       BOOL signaled = FALSE;
-      HRESULT hr = ctx->GetData(texQueries[qIdx], &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      HRESULT hr = ctx->GetData(texQueries[pq.queryIdx], &signaled, sizeof(signaled), D3D11_ASYNC_GETDATA_DONOTFLUSH);
       if (hr == S_OK && signaled) {
         pendingTexQueries.pop_front(); relCnt++;
+        if (outReleasedTokens && pq.tokenId) outReleasedTokens->push_back(pq.tokenId);
       } else if (blocking) {
         ctx->Flush();
         while (true) {
-          hr = ctx->GetData(texQueries[qIdx], &signaled, sizeof(signaled), 0);
+          hr = ctx->GetData(texQueries[pq.queryIdx], &signaled, sizeof(signaled), 0);
           if (hr != S_FALSE) break;
           SwitchToThread();
         }
         pendingTexQueries.pop_front(); relCnt++;
+        if (outReleasedTokens && pq.tokenId) outReleasedTokens->push_back(pq.tokenId);
       } else break;
     }
-    if (relCnt > 0) readyTexReleases.fetch_add(relCnt, std::memory_order_release);
+    if (relCnt > 0 && !outReleasedTokens) readyTexReleases.fetch_add(relCnt, std::memory_order_release);
   }
 
-  bool processNvencTextureOnDevice(ID3D11Texture2D* srcTex, bool isBgra, std::string& errOut) {
+  bool dispatchNvofComputeBlur(int prevSlot, int curSlot, int flowIdx, std::string& errOut) {
     ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
     ID3D11UnorderedAccessView* nullUav2[2] = { nullptr, nullptr };
     ID3D11SamplerState* nullSamp = nullptr;
+    const UINT fgx = (UINT)((flowW + 15) / 16), fgy = (UINT)((flowH + 15) / 16);
+    double tOf = now_ms();
+    ID3D11ShaderResourceView* prepSrvs[3] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv[flowIdx] };
+    ctx->CSSetShader(csNvofPrepFlow, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+    ctx->CSSetSamplers(0, 1, &linSamp);
+    ctx->CSSetShaderResources(0, 3, prepSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, &ofCleanFlowUav, nullptr);
+    ctx->Dispatch(fgx, fgy, 1);
+    ctx->CSSetShaderResources(0, 3, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+
+    ctx->CSSetShader(csNvofDilateH, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+    ctx->CSSetShaderResources(0, 1, &ofCleanFlowSrv);
+    ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateTempUav, nullptr);
+    ctx->Dispatch(fgx, fgy, 1);
+    ctx->CSSetShaderResources(0, 1, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+
+    ctx->CSSetShader(csNvofDilateV, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+    ctx->CSSetShaderResources(0, 1, &ofDilateTempSrv);
+    ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateFlowUav, nullptr);
+    ctx->Dispatch(fgx, fgy, 1);
+    ctx->CSSetShaderResources(0, 1, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+    accumMs += now_ms() - tOf;
+
+    ID3D11ShaderResourceView* blurSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv };
+    int nvSlot = acquireNvencSlot(errOut);
+    if (nvSlot < 0) return false;
+    double tPack = now_ms();
+    ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
+    ctx->CSSetShader(csNvofBlurNv12, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+    ctx->CSSetSamplers(0, 1, &linSamp);
+    ctx->CSSetShaderResources(0, 4, blurSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+    ctx->CSSetShaderResources(0, 4, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+    ctx->CSSetSamplers(0, 1, &nullSamp);
+    ctx->End(ofSlotDoneQuery[prevSlot]); ofSlotBusy[prevSlot] = true;
+    ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
+    enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
+    framesEncoded++;
+    return true;
+  }
+
+  bool kickNvofExecute(int prevSlot, int curSlot, int flowIdx, std::string& errOut) {
+    NV_OF_EXECUTE_INPUT_PARAMS exIn = {};
+    exIn.inputFrame = ofFrameBuf[prevSlot]; exIn.referenceFrame = ofFrameBuf[curSlot];
+    exIn.disableTemporalHints = 1;
+    NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
+    exOut.outputBuffer = ofFlowBuf[flowIdx];
+    NV_OF_STATUS ofSt;
+    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofFn.nvOFExecute(nvOf, &exIn, &exOut); }
+    if (ofSt != NV_OF_SUCCESS) {
+      char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
+      if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
+      errOut = "nvOFExecute failed (status=" + std::to_string(ofSt) + (ebuf[0] ? std::string(": ") + ebuf : "") + ")";
+      return false;
+    }
+    return true;
+  }
+
+  void syncNvofFlowOutput(int flowIdx) {
+    D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
+    ctx->CopySubresourceRegion(ofFlowSyncStg[flowIdx], 0, 0, 0, 0, ofFlowTex[flowIdx], 0, &b1);
+    D3D11_MAPPED_SUBRESOURCE sm;
+    if (SUCCEEDED(ctx->Map(ofFlowSyncStg[flowIdx], 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg[flowIdx], 0);
+  }
+
+  bool processNvencTextureOnDevice(ID3D11Texture2D* srcTex, bool isBgra, std::string& errOut, uint32_t tokenId = 0, int paintIdx = -1) {
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ID3D11UnorderedAccessView* nullUav2[2] = { nullptr, nullptr };
+    ID3D11SamplerState* nullSamp = nullptr;
+    const bool useVidComp = vidActive && cells == 1 && vidSrvY && vidSrvUV && paintIdx >= 0 && paintIdx < (int)segTimes.size();
+    if (useVidComp) {
+      if (!seekVideoTo(segTimes[paintIdx])) { errOut = "Native D3D11 NVDEC seekVideoTo failed"; return false; }
+    }
     auto recordTexQuery = [&]() {
       int tq = texQueryNext;
       texQueryNext = (texQueryNext + 1) % TEX_QUERY_SLOTS;
       ctx->End(texQueries[tq]);
-      pendingTexQueries.push_back(tq);
+      pendingTexQueries.push_back({ tq, tokenId });
     };
 
     if (nvofActive) {
       if (!isBgra) { errOut = "NVOF requires BGRA8 shared texture"; return false; }
-      const UINT fgx = (UINT)((flowW + 15) / 16), fgy = (UINT)((flowH + 15) / 16);
+      ID3D11Texture2D* ofSrcTex = srcTex;
+      if (useVidComp && vidCompTex && vidCompUav && csCompositeVideoBgra) {
+        ID3D11ShaderResourceView* domSrv = nullptr;
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsd = {}; dsd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; dsd.Texture2D.MipLevels = 1;
+        if (SUCCEEDED(dev->CreateShaderResourceView(srcTex, &dsd, &domSrv)) && domSrv) {
+          ID3D11ShaderResourceView* srvs[3] = { domSrv, vidSrvY, vidSrvUV };
+          ctx->CSSetShader(csCompositeVideoBgra, nullptr, 0);
+          ctx->CSSetConstantBuffers(0, 1, &cbVideoComp);
+          ctx->CSSetSamplers(0, 1, &linSamp);
+          ctx->CSSetShaderResources(0, 3, srvs);
+          ctx->CSSetUnorderedAccessViews(0, 1, &vidCompUav, nullptr);
+          ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
+          ctx->CSSetShaderResources(0, 3, nullSrvs);
+          ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+          ctx->CSSetSamplers(0, 1, &nullSamp);
+          domSrv->Release();
+          ofSrcTex = vidCompTex;
+        }
+      }
       for (int k = 0; k < cells && framesEncoded < totalFrames; k++) {
         UINT ox = (UINT)((k % cols) * W), oy = (UINT)((k / cols) * (H + 1));
         D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)W, oy + (UINT)H, 1 };
         if (!nvofHasPrev) {
-          ctx->CopySubresourceRegion(ofFrameTex[0], 0, 0, 0, 0, srcTex, 0, &copyBox);
+          ctx->CopySubresourceRegion(ofFrameTex[0], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
           ctx->End(ofDoneQuery); ctx->Flush();
           { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
-          nvofHasPrev = true; nvofPrevSlot = 0;
+          nvofHasPrev = true; nvofPrevSlot = 0; ofPendingFlow = false;
           continue;
         }
-        if (ofDonePending && ofDoneQuery) {
-          BOOL done = FALSE;
-          ctx->Flush(); while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-          ofDonePending = false;
+        int prevSlot = nvofPrevSlot;
+        int curSlot = (prevSlot + 1) & (OF_FRAME_RING - 1);
+        if (ofSlotBusy[curSlot]) {
+          BOOL done = FALSE; ctx->Flush();
+          while (ctx->GetData(ofSlotDoneQuery[curSlot], &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
+          ofSlotBusy[curSlot] = false;
         }
-        int prevSlot = nvofPrevSlot; int curSlot = 1 - prevSlot;
-        double tOf = now_ms();
-        ctx->CopySubresourceRegion(ofFrameTex[curSlot], 0, 0, 0, 0, srcTex, 0, &copyBox);
+        ctx->CopySubresourceRegion(ofFrameTex[curSlot], 0, 0, 0, 0, ofSrcTex, 0, &copyBox);
         ctx->End(ofDoneQuery); ctx->Flush();
         { BOOL done = FALSE; while (ctx->GetData(ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
 
-        NV_OF_EXECUTE_INPUT_PARAMS exIn = {};
-        exIn.inputFrame = ofFrameBuf[prevSlot]; exIn.referenceFrame = ofFrameBuf[curSlot];
-        exIn.disableTemporalHints = 1;
-        NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {};
-        exOut.outputBuffer = ofFlowBuf;
-        {
-          NV_OF_STATUS ofSt;
-          { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); ofSt = gGpu.nvofFn.nvOFExecute(nvOf, &exIn, &exOut); }
-          if (ofSt != NV_OF_SUCCESS) {
-            char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
-            if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
-            errOut = "nvOFExecute failed (status=" + std::to_string(ofSt) + (ebuf[0] ? std::string(": ") + ebuf : "") + ")";
-            return false;
-          }
-          D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
-          ctx->CopySubresourceRegion(ofFlowSyncStg, 0, 0, 0, 0, ofFlowTex, 0, &b1);
-          D3D11_MAPPED_SUBRESOURCE sm;
-          if (SUCCEEDED(ctx->Map(ofFlowSyncStg, 0, D3D11_MAP_READ, 0, &sm))) ctx->Unmap(ofFlowSyncStg, 0);
-        }
-
-        ID3D11ShaderResourceView* prepSrvs[3] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv };
-        ctx->CSSetShader(csNvofPrepFlow, nullptr, 0);
-        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-        ctx->CSSetSamplers(0, 1, &linSamp);
-        ctx->CSSetShaderResources(0, 3, prepSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, &ofCleanFlowUav, nullptr);
-        ctx->Dispatch(fgx, fgy, 1);
-        ctx->CSSetShaderResources(0, 3, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-
-        ctx->CSSetShader(csNvofDilateH, nullptr, 0);
-        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-        ctx->CSSetShaderResources(0, 1, &ofCleanFlowSrv);
-        ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateTempUav, nullptr);
-        ctx->Dispatch(fgx, fgy, 1);
-        ctx->CSSetShaderResources(0, 1, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-
-        ctx->CSSetShader(csNvofDilateV, nullptr, 0);
-        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-        ctx->CSSetShaderResources(0, 1, &ofDilateTempSrv);
-        ctx->CSSetUnorderedAccessViews(0, 1, &ofDilateFlowUav, nullptr);
-        ctx->Dispatch(fgx, fgy, 1);
-        ctx->CSSetShaderResources(0, 1, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
-        accumMs += now_ms() - tOf;
-
-        ID3D11ShaderResourceView* blurSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv };
-        int nvSlot = acquireNvencSlot(errOut);
-        if (nvSlot < 0) return false;
-        double tPack = now_ms();
-        ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
-        ctx->CSSetShader(csNvofBlurNv12, nullptr, 0);
-        ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-        ctx->CSSetSamplers(0, 1, &linSamp);
-        ctx->CSSetShaderResources(0, 4, blurSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
-        ctx->CSSetShaderResources(0, 4, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-        ctx->CSSetSamplers(0, 1, &nullSamp);
-        ctx->End(ofDoneQuery); ofDonePending = true;
-        ctx->End(nvReadyQuery[nvSlot]); ctx->Flush();
-        enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack);
-        nvofPrevSlot = curSlot; framesEncoded++;
+        if (!kickNvofExecute(prevSlot, curSlot, 0, errOut)) return false;
+        syncNvofFlowOutput(0);
+        if (!dispatchNvofComputeBlur(prevSlot, curSlot, 0, errOut)) return false;
+        nvofPrevSlot = curSlot;
       }
       recordTexQuery(); ctx->Flush();
       return true;
@@ -1706,13 +2554,26 @@ struct Engine {
         if (slot < 0) { srcSrv->Release(); return false; }
         double t0 = now_ms();
         ID3D11UnorderedAccessView* uavs[2] = { nvUavY[slot], nvUavUV[slot] };
-        ctx->CSSetShader(csPackNv12Direct, nullptr, 0);
-        ctx->CSSetConstantBuffers(0, 1, &cbPack);
-        ctx->CSSetShaderResources(0, 1, &srcSrv);
-        ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
-        ctx->CSSetShaderResources(0, 1, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+        if (useVidComp && csCompositeVideoNv12) {
+          ID3D11ShaderResourceView* srvs[3] = { srcSrv, vidSrvY, vidSrvUV };
+          ctx->CSSetShader(csCompositeVideoNv12, nullptr, 0);
+          ctx->CSSetConstantBuffers(0, 1, &cbVideoComp);
+          ctx->CSSetSamplers(0, 1, &linSamp);
+          ctx->CSSetShaderResources(0, 3, srvs);
+          ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+          ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+          ctx->CSSetShaderResources(0, 3, nullSrvs);
+          ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+          ctx->CSSetSamplers(0, 1, &nullSamp);
+        } else {
+          ctx->CSSetShader(csPackNv12Direct, nullptr, 0);
+          ctx->CSSetConstantBuffers(0, 1, &cbPack);
+          ctx->CSSetShaderResources(0, 1, &srcSrv);
+          ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+          ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+          ctx->CSSetShaderResources(0, 1, nullSrvs);
+          ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+        }
         ctx->End(nvReadyQuery[slot]); ctx->Flush();
         enqueueNvencSlot(slot, nvFrameIdx++, t0);
         framesEncoded++;
@@ -1722,7 +2583,6 @@ struct Engine {
       return true;
     }
 
-    // sub > 1 accumulation
     double tAcc = now_ms();
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (SUCCEEDED(ctx->Map(cbAccum, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1733,9 +2593,23 @@ struct Engine {
       ctx->Unmap(cbAccum, 0);
     }
     accumMask |= (1u << subInFrame);
+    ID3D11ShaderResourceView* accSrv = srcSrv;
+    if (useVidComp && vidCompUav && vidCompSrv && csCompositeVideoBgra) {
+      ID3D11ShaderResourceView* srvs[3] = { srcSrv, vidSrvY, vidSrvUV };
+      ctx->CSSetShader(csCompositeVideoBgra, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbVideoComp);
+      ctx->CSSetSamplers(0, 1, &linSamp);
+      ctx->CSSetShaderResources(0, 3, srvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &vidCompUav, nullptr);
+      ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 3, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+      ctx->CSSetSamplers(0, 1, &nullSamp);
+      accSrv = vidCompSrv;
+    }
     ctx->CSSetShader(csAccum, nullptr, 0);
     ctx->CSSetConstantBuffers(0, 1, &cbAccum);
-    ctx->CSSetShaderResources(0, 1, &srcSrv);
+    ctx->CSSetShaderResources(0, 1, &accSrv);
     ctx->CSSetUnorderedAccessViews(0, 1, &sumUav, nullptr);
     ctx->Dispatch((UINT)((W + 15) / 16), (UINT)((H + 15) / 16), 1);
     ctx->CSSetShaderResources(0, 1, nullSrvs);
@@ -1768,6 +2642,137 @@ struct Engine {
     return true;
   }
 
+  void emitPaintEvent(PaintEvent* ev) {
+    if (!ev) return;
+    if (paintTsfn && p_call_tsfn) {
+      if (p_call_tsfn(paintTsfn, ev, napi_tsfn_nonblocking) != 0) delete ev;
+    } else {
+      delete ev;
+    }
+  }
+
+  void processAsyncPaintTask(const GpuTask& task) {
+    auto closeDup = [&](HANDLE h) { if (h) CloseHandle(h); };
+    if (task.segGen != segGen.load(std::memory_order_acquire) || gpuFatal.load(std::memory_order_acquire) || framesEncoded >= totalFrames) {
+      closeDup(task.dupHandle);
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    ID3D11Texture2D* srcTex = nullptr;
+    HRESULT hr = dev1->OpenSharedResource1(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    if (FAILED(hr) || !srcTex) hr = dev->OpenSharedResource(task.dupHandle, __uuidof(ID3D11Texture2D), (void**)&srcTex);
+    closeDup(task.dupHandle);
+    if (FAILED(hr) || !srcTex) {
+      rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    const bool atlas = cells > 1;
+    const int texW = W * cols, texH = (H + 1) * rows;
+    D3D11_TEXTURE2D_DESC desc; srcTex->GetDesc(&desc);
+    if ((int)desc.Width != texW || (int)desc.Height != texH) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    bool isBgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    int raw = -1;
+    if (atlas) {
+      ID3D11Texture2D* stg = atlasFbStg[isBgra ? 0 : 1];
+      if (stg) raw = read_atlas_markers(ctx, stg, srcTex, W, H, cols, cells, isBgra, markerDisagreements);
+    } else {
+      ID3D11Texture2D* stg = isBgra ? fallbackStgBgra : fallbackStgRgba;
+      D3D11_BOX box = { 0, (UINT)H, 0, (UINT)MK, (UINT)(H + 1), 1 };
+      ctx->CopySubresourceRegion(stg, 0, 0, 0, 0, srcTex, 0, &box);
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) {
+        raw = decode_marker_px((const uint8_t*)mapped.pData, isBgra, markerDisagreements);
+        ctx->Unmap(stg, 0);
+      }
+    }
+    if (raw < 0) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    int ep = (raw >> 20) & 0xf, id = raw & 0xfffff;
+    if (id == 0 || ep != epoch || id < nextExpected) {
+      srcTex->Release(); rejectedStale++;
+      PaintEvent* ev = new PaintEvent(); ev->kind = 1; ev->segGen = task.segGen; ev->tokenId = task.tokenId;
+      emitPaintEvent(ev);
+      return;
+    }
+    if (id > nextExpected) {
+      srcTex->Release();
+      drainPendingNvofSync();
+      rewinds++;
+      if (rewinds > maxRewinds) {
+        { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = "seek2mp4 rewind limit exceeded"; }
+        gpuFatal.store(true, std::memory_order_release);
+        PaintEvent* ev = new PaintEvent(); ev->kind = 3; ev->segGen = task.segGen; ev->tokenId = task.tokenId; ev->error = "seek2mp4 rewind limit exceeded";
+        emitPaintEvent(ev);
+        return;
+      }
+      epoch = (epoch + 1) & 0xf;
+      if (!(sub == 1 && cells > 1)) {
+        nextExpected = framesEncoded * steps + 1;
+        subInFrame = 0; acceptedSubInFrame = 0; accumMask = 0;
+        nvofHasPrev = false; acceptedNvofHasPrev = false; nvofPrevSlot = 0; ofPendingFlow = false;
+        framesAccepted = framesEncoded;
+      }
+      PaintEvent* ev = new PaintEvent(); ev->kind = 2; ev->segGen = task.segGen; ev->tokenId = task.tokenId; ev->rewindId = nextExpected; ev->epoch = epoch;
+      emitPaintEvent(ev);
+      return;
+    }
+    // Compute accepted frame count right after marker check so non-final ack unblocks Chromium IMMEDIATELY
+    int nextAcc = framesAccepted;
+    bool willEmit = false;
+    if (nvofActive) {
+      int avail = cells;
+      if (!acceptedNvofHasPrev) { acceptedNvofHasPrev = true; avail = std::max(0, cells - 1); }
+      int em = std::min(avail, totalFrames - nextAcc);
+      nextAcc += em; willEmit = em > 0;
+    } else if (sub == 1) {
+      int em = std::min(cells, totalFrames - nextAcc);
+      nextAcc += em; willEmit = em > 0;
+    } else {
+      acceptedSubInFrame++;
+      if (acceptedSubInFrame == steps) { acceptedSubInFrame = 0; nextAcc++; willEmit = true; }
+    }
+    framesAccepted = nextAcc;
+    nextExpected++;
+    const bool isDone = (framesAccepted >= totalFrames);
+    if (!isDone) {
+      PaintEvent* early = new PaintEvent();
+      early->kind = 0; early->segGen = task.segGen; early->id = id; early->epoch = epoch;
+      early->emitted = willEmit; early->done = false; early->frames = framesAccepted;
+      pollTexQueriesInternal(false, &early->releasedTokens);
+      emitPaintEvent(early);
+    }
+
+    std::string err;
+    bool ok = processNvencTextureOnDevice(srcTex, isBgra, err, task.tokenId, id - 1);
+    srcTex->Release();
+    if (!ok) {
+      { std::lock_guard<std::mutex> lk(gpuMtx); if (gpuErr.empty()) gpuErr = err; }
+      gpuFatal.store(true, std::memory_order_release);
+      PaintEvent* fev = new PaintEvent(); fev->kind = 3; fev->segGen = task.segGen; fev->tokenId = task.tokenId; fev->error = err;
+      emitPaintEvent(fev);
+      return;
+    }
+    if (isDone) {
+      PaintEvent* ev = new PaintEvent();
+      ev->kind = 0; ev->segGen = task.segGen; ev->id = id; ev->epoch = epoch;
+      ev->emitted = willEmit; ev->done = true; ev->frames = framesEncoded;
+      pollTexQueriesInternal(false, &ev->releasedTokens);
+      emitPaintEvent(ev);
+    }
+  }
+
   void gpuWorkerLoop() {
     while (true) {
       GpuTask task = {};
@@ -1782,7 +2787,16 @@ struct Engine {
         }
         if (gpuTasks.empty()) {
           lk.unlock();
-          pollTexQueriesInternal(false);
+          if (paintTsfn) {
+            std::vector<uint32_t> rel;
+            pollTexQueriesInternal(false, &rel);
+            if (!rel.empty()) {
+              PaintEvent* ev = new PaintEvent(); ev->kind = 4; ev->segGen = segGen.load(std::memory_order_acquire); ev->releasedTokens = std::move(rel);
+              emitPaintEvent(ev);
+            }
+          } else {
+            pollTexQueriesInternal(false);
+          }
           continue;
         }
         task = gpuTasks.front();
@@ -1793,9 +2807,22 @@ struct Engine {
         break;
       }
       if (task.kind == 1) {
-        pollTexQueriesInternal(true);
+        if (paintTsfn) {
+          std::vector<uint32_t> rel;
+          pollTexQueriesInternal(true, &rel);
+          if (!rel.empty()) {
+            PaintEvent* ev = new PaintEvent(); ev->kind = 4; ev->segGen = segGen.load(std::memory_order_acquire); ev->releasedTokens = std::move(rel);
+            emitPaintEvent(ev);
+          }
+        } else {
+          pollTexQueriesInternal(true);
+        }
         { std::lock_guard<std::mutex> lk(gpuMtx); gpuDrained = true; }
         gpuDoneCv.notify_all();
+        continue;
+      }
+      if (task.kind == 3) {
+        processAsyncPaintTask(task);
         continue;
       }
       if (!gpuFatal.load(std::memory_order_acquire) && task.srcTex) {
@@ -1826,7 +2853,7 @@ struct Engine {
     {
       std::lock_guard<std::mutex> lk(gpuMtx);
       gpuDrained = false;
-      gpuTasks.push_back({ 1, nullptr, true });
+      gpuTasks.push_back({ 1, nullptr, true, nullptr, 0, 0 });
     }
     gpuCv.notify_one();
     std::unique_lock<std::mutex> lk(gpuMtx);
@@ -1835,16 +2862,22 @@ struct Engine {
 
   void stopGpuThread() {
     if (!gpuThreadStarted) return;
-    { std::lock_guard<std::mutex> lk(gpuMtx); gpuTasks.push_back({ 2, nullptr, true }); }
+    { std::lock_guard<std::mutex> lk(gpuMtx); gpuTasks.push_back({ 2, nullptr, true, nullptr, 0, 0 }); }
     gpuCv.notify_one();
     if (gpuThread.joinable()) gpuThread.join();
     gpuThreadStarted = false;
-    for (auto& t : gpuTasks) if (t.srcTex) t.srcTex->Release();
+    for (auto& t : gpuTasks) {
+      if (t.srcTex) t.srcTex->Release();
+      if (t.dupHandle) CloseHandle(t.dupHandle);
+    }
     gpuTasks.clear(); gpuInFlight = 0;
   }
 
   void releaseAll() {
     stopGpuThread();
+    if (paintTsfn && p_release_tsfn) { p_release_tsfn(paintTsfn, napi_tsfn_abort); paintTsfn = nullptr; }
+    if (chunkTsfn && p_release_tsfn) { p_release_tsfn(chunkTsfn, napi_tsfn_abort); chunkTsfn = nullptr; }
+    closeNativeVideo();
     destroyNvenc();
     destroyNvof();
     auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
@@ -1855,6 +2888,7 @@ struct Engine {
     for (int i = 0; i < 2; i++) { rel(atlasMkStg[i]); rel(atlasFbStg[i]); }
     rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
     rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
+    rel(csCompositeVideoNv12); rel(csCompositeVideoBgra);
     rel(linSamp);
     rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
     rel(mkCtx); rel(mkDev1); rel(mkDev);
@@ -2059,7 +3093,7 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
-  size_t argc = 7; napi_value args[7];
+  size_t argc = 9; napi_value args[9];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   napi_value out; p_create_object(env, &out);
   Engine* e = argc >= 3 ? find_engine(env, args[0]) : nullptr;
@@ -2073,8 +3107,12 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
   std::string directTarget = argc >= 6 ? get_utf8_arg(env, args[5]) : "";
   double directOffsetD = -1.0;
   if (argc >= 7) p_get_value_double(env, args[6], &directOffsetD);
+  int32_t chunkFrames = 0, segIndexArg = 0;
+  if (argc >= 8) p_get_value_int32(env, args[7], &chunkFrames);
+  if (argc >= 9) p_get_value_int32(env, args[8], &segIndexArg);
 
-  if (e->asyncGpu) e->drainGpuThread();
+  e->segGen.fetch_add(1, std::memory_order_acq_rel);
+  if (e->gpuThreadStarted) e->drainGpuThread();
   e->gpuFatal.store(false, std::memory_order_release);
   e->gpuErr.clear();
   e->readyTexReleases.store(0, std::memory_order_release);
@@ -2091,15 +3129,7 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
   e->nvofHasPrev = false; e->acceptedNvofHasPrev = false; e->nvofPrevSlot = 0;
 
   if (e->nvofActive) {
-    if (e->nvofSegCount > 0) {
-      e->destroyNvof();
-      std::string ofResetErr;
-      if (!e->initNvof(ofResetErr)) {
-        set_prop_bool(env, out, "ok", false);
-        set_prop_str(env, out, "error", ofResetErr.c_str());
-        return out;
-      }
-    }
+    e->drainPendingNvofSync();
     e->nvofSegCount++;
   }
 
@@ -2162,7 +3192,16 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
     } else if (outMode == 2) {
       e->nvInMemory = false;
       e->nvShmName = directTarget;
-      e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
+      e->openSegmentShm(directTarget, frames);
+      if (!e->shmDirectActive) e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
+    } else if (outMode == 3) {
+      e->nvInMemory = false;
+      e->nvShmName = directTarget;
+      e->nvChunkFrames = std::max(1, (int)chunkFrames);
+      e->nvChunkSegIndex = (int)segIndexArg;
+      e->nvChunkCounter = 0;
+      e->nvChunkBuf.clear(); e->nvChunkSizes.clear(); e->nvChunkSyncs.clear();
+      e->nvChunkBuf.reserve((size_t)e->nvChunkFrames * 32768u);
     } else if (h264Path.empty()) {
       e->nvInMemory = true;
       e->nvMemBuf.reserve((size_t)std::max(1, frames) * 8192u);
@@ -2176,36 +3215,6 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
   }
   set_prop_bool(env, out, "ok", true); set_prop_bool(env, out, "nvencActive", e->nvencActive); set_prop_bool(env, out, "nvofActive", e->nvofActive);
   return out;
-}
-
-static int decode_marker_px(const uint8_t* px, bool isBgra, int& disagreements) {
-  int rIdx = isBgra ? 2 : 0, gIdx = 1, bIdx = isBgra ? 0 : 2;
-  uint8_t r = px[rIdx], g = px[gIdx], b = px[bIdx];
-  for (int i = 1; i < MK; i++) {
-    const uint8_t* p = px + i * 4;
-    if (p[rIdx] != r || p[gIdx] != g || p[bIdx] != b) { disagreements++; return -1; }
-  }
-  return (int)((uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16));
-}
-
-static int read_atlas_markers(ID3D11DeviceContext* ctx, ID3D11Texture2D* stg, ID3D11Texture2D* tex,
-                              int W, int H, int cols, int cells, bool isBgra, int& disagreements) {
-  for (int k = 0; k < cells; k++) {
-    UINT x = (UINT)((k % cols) * W), y = (UINT)((k / cols) * (H + 1) + H);
-    D3D11_BOX box = { x, y, 0, x + (UINT)MK, y + 1, 1 };
-    ctx->CopySubresourceRegion(stg, 0, 0, (UINT)k, 0, tex, 0, &box);
-  }
-  D3D11_MAPPED_SUBRESOURCE mapped;
-  if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &mapped))) return -1;
-  int raw = -1;
-  for (int k = 0; k < cells; k++) {
-    int v = decode_marker_px((const uint8_t*)mapped.pData + (size_t)k * mapped.RowPitch, isBgra, disagreements);
-    if (v < 0) { raw = -1; break; }
-    if (k > 0 && v != raw) { disagreements++; raw = -1; break; }
-    raw = v;
-  }
-  ctx->Unmap(stg, 0);
-  return raw;
 }
 
 static napi_value js_processTexture(napi_env env, napi_callback_info info) {
@@ -2293,12 +3302,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       e->nvofHasPrev = false; e->acceptedNvofHasPrev = false; e->nvofPrevSlot = 0;
       e->framesAccepted = e->framesEncoded;
     }
-    if (e->ofDonePending && e->ofDoneQuery) {
-      BOOL done = FALSE;
-      e->ctx->Flush();
-      while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread();
-      e->ofDonePending = false;
-    }
+    e->drainPendingNvofSync();
     set_prop_str(env, res, "status", "rewind"); set_prop_int(env, res, "rewindId", e->nextExpected); set_prop_int(env, res, "epoch", e->epoch); return res;
   }
 
@@ -2318,7 +3322,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
         srcTex->Release();
         set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", err.c_str()); return res;
       }
-      e->gpuTasks.push_back({ 0, srcTex, isBgra });
+      e->gpuTasks.push_back({ 0, srcTex, isBgra, nullptr, 0, 0 });
       e->gpuInFlight++;
     }
     e->gpuCv.notify_one();
@@ -2354,7 +3358,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
   if (e->nvencActive) {
     int before = e->framesEncoded;
     std::string err;
-    bool ok = e->processNvencTextureOnDevice(srcTex, isBgra, err);
+    bool ok = e->processNvencTextureOnDevice(srcTex, isBgra, err, 0, id - 1);
     srcTex->Release();
     if (!ok) { set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", err.c_str()); return res; }
     e->nextExpected++;
@@ -2374,7 +3378,7 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
     int tq = e->texQueryNext;
     e->texQueryNext = (e->texQueryNext + 1) % TEX_QUERY_SLOTS;
     e->ctx->End(e->texQueries[tq]);
-    e->pendingTexQueries.push_back(tq);
+    e->pendingTexQueries.push_back({ tq, 0 });
   };
 
   if (e->nvofActive) {
@@ -2401,11 +3405,11 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
       { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
       NV_OF_EXECUTE_INPUT_PARAMS exIn = {}; exIn.inputFrame = e->ofFrameBuf[prevSlot]; exIn.referenceFrame = e->ofFrameBuf[curSlot]; exIn.disableTemporalHints = 1;
-      NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf;
+      NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf[0];
       NV_OF_STATUS ofSt; { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); ofSt = gGpu.nvofFn.nvOFExecute(e->nvOf, &exIn, &exOut); }
       if (ofSt != NV_OF_SUCCESS) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "nvOFExecute failed"); return res; }
-      { D3D11_BOX b1 = { (UINT)(e->flowW - 1), (UINT)(e->flowH - 1), 0, (UINT)e->flowW, (UINT)e->flowH, 1 }; e->ctx->CopySubresourceRegion(e->ofFlowSyncStg, 0, 0, 0, 0, e->ofFlowTex, 0, &b1); D3D11_MAPPED_SUBRESOURCE sm; if (SUCCEEDED(e->ctx->Map(e->ofFlowSyncStg, 0, D3D11_MAP_READ, 0, &sm))) e->ctx->Unmap(e->ofFlowSyncStg, 0); }
-      ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv };
+      e->syncNvofFlowOutput(0);
+      ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv[0] };
       e->ctx->CSSetShader(e->csNvofPrepFlow, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof); e->ctx->CSSetSamplers(0, 1, &e->linSamp);
       e->ctx->CSSetShaderResources(0, 3, prepSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, &e->ofCleanFlowUav, nullptr); e->ctx->Dispatch(fgx, fgy, 1);
       e->ctx->CSSetShaderResources(0, 3, nullSrvs); e->ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
@@ -2514,9 +3518,10 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
   if (argc >= 2) p_get_value_bool(env, args[1], &closeDirect);
 
   double t0 = now_ms();
-  if (e->asyncGpu) e->drainGpuThread();
+  if (e->gpuThreadStarted) e->drainGpuThread();
   if (e->gpuFatal.load(std::memory_order_acquire)) {
     std::string gErr; { std::lock_guard<std::mutex> lk(e->gpuMtx); gErr = e->gpuErr; }
+    e->abortSegmentShm();
     if (closeDirect) e->closeDirectFile();
     set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", gErr.c_str()); return out;
   }
@@ -2536,31 +3541,44 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
   };
 
   if (ok && e->nvOutMode == 2 && !e->nvShmName.empty()) {
-    const size_t sz = e->nvMemBuf.size();
-    const uint64_t mapSz = sz > 0 ? (uint64_t)sz : 16ull;
-    std::wstring wName = utf8_to_wide(e->nvShmName);
-    HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                     (DWORD)(mapSz >> 32), (DWORD)(mapSz & 0xFFFFFFFFull), wName.c_str());
-    if (!hMap) {
-      ok = false; err = "CreateFileMappingW failed for shared memory segment";
+    if (e->shmDirectActive && e->shmHandle) {
+      if (e->shmView) { UnmapViewOfFile(e->shmView); e->shmView = nullptr; }
+      HANDLE hMap = e->shmHandle; e->shmHandle = nullptr;
+      e->shmReserveBytes = 0; e->shmCommittedBytes = 0; e->shmWrittenBytes = 0; e->shmDirectActive = false;
+      std::lock_guard<std::mutex> slk(gShmMtx);
+      auto it = gShmMap.find(e->nvShmName);
+      if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
+      else gShmMap.emplace(e->nvShmName, hMap);
     } else {
-      if (sz > 0) {
-        void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sz);
-        if (!view) {
-          CloseHandle(hMap); ok = false; err = "MapViewOfFile failed for shared memory segment";
-        } else {
-          memcpy(view, e->nvMemBuf.data(), sz);
-          UnmapViewOfFile(view);
+      e->abortSegmentShm();
+      const size_t sz = e->nvMemBuf.size();
+      const uint64_t mapSz = sz > 0 ? (uint64_t)sz : 16ull;
+      std::wstring wName = utf8_to_wide(e->nvShmName);
+      HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                       (DWORD)(mapSz >> 32), (DWORD)(mapSz & 0xFFFFFFFFull), wName.c_str());
+      if (!hMap) {
+        ok = false; err = "CreateFileMappingW failed for shared memory segment";
+      } else {
+        if (sz > 0) {
+          void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, sz);
+          if (!view) {
+            CloseHandle(hMap); ok = false; err = "MapViewOfFile failed for shared memory segment";
+          } else {
+            memcpy(view, e->nvMemBuf.data(), sz);
+            UnmapViewOfFile(view);
+          }
+        }
+        if (ok) {
+          std::lock_guard<std::mutex> slk(gShmMtx);
+          auto it = gShmMap.find(e->nvShmName);
+          if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
+          else gShmMap.emplace(e->nvShmName, hMap);
         }
       }
-      if (ok) {
-        std::lock_guard<std::mutex> slk(gShmMtx);
-        auto it = gShmMap.find(e->nvShmName);
-        if (it != gShmMap.end()) { CloseHandle(it->second); it->second = hMap; }
-        else gShmMap.emplace(e->nvShmName, hMap);
-      }
+      e->nvMemBuf.clear(); e->nvMemBuf.shrink_to_fit();
     }
-    e->nvMemBuf.clear(); e->nvMemBuf.shrink_to_fit();
+  } else {
+    e->abortSegmentShm();
   }
 
   set_prop_bool(env, out, "ok", ok);
@@ -2569,6 +3587,10 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
   set_prop_double(env, out, "flushMs", now_ms() - t0);
   set_prop_int(env, out, "outMode", e->nvOutMode);
   set_prop_bool(env, out, "inMemory", e->nvInMemory);
+  if (ok && e->nvOutMode == 3) {
+    set_prop_int(env, out, "chunkCount", e->nvChunkCounter);
+    set_prop_double(env, out, "mdatBytes", (double)bytes);
+  }
   if (ok && (e->nvOutMode == 1 || e->nvOutMode == 2 || e->nvInMemory) && p_create_buffer_copy) {
     p_set_named_property(env, out, "sps", mkBuf(e->nvSps.data(), e->nvSps.size()));
     p_set_named_property(env, out, "pps", mkBuf(e->nvPps.data(), e->nvPps.size()));
@@ -2624,7 +3646,7 @@ static napi_value js_pollTexReleases(napi_env env, napi_callback_info info) {
   if (!e) { napi_value z; p_create_int32(env, 0, &z); return z; }
   bool blocking = false;
   if (argc >= 2) p_get_value_bool(env, args[1], &blocking);
-  if (e->asyncGpu) {
+  if (e->gpuThreadStarted) {
     if (blocking) e->drainGpuThread();
     int released = e->readyTexReleases.exchange(0, std::memory_order_acq_rel);
     napi_value out; p_create_int32(env, released, &out); return out;
@@ -2790,6 +3812,131 @@ static napi_value js_readShmBuffer(napi_env env, napi_callback_info info) {
   return buf;
 }
 
+static napi_value js_setPaintCallback(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value args[2];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_get_boolean(env, false, &out);
+  Engine* e = argc >= 2 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->nvencActive || !p_create_tsfn || !p_call_tsfn || !p_release_tsfn || !p_call_function || !p_get_undefined) return out;
+  if (e->gpuThreadStarted) e->drainGpuThread();
+  if (e->paintTsfn) { p_release_tsfn(e->paintTsfn, napi_tsfn_abort); e->paintTsfn = nullptr; }
+  napi_value resName = nullptr; p_create_string_utf8(env, "seek2mp4-paint", NAPI_AUTO_LENGTH, &resName);
+  if (p_create_tsfn(env, args[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, paint_tsfn_call_js, &e->paintTsfn) != 0) {
+    e->paintTsfn = nullptr; return out;
+  }
+  if (!e->gpuThreadStarted) e->startGpuThread();
+  p_get_boolean(env, true, &out);
+  return out;
+}
+
+static napi_value js_submitTextureAsync(napi_env env, napi_callback_info info) {
+  size_t argc = 3; napi_value args[3];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_get_boolean(env, false, &out);
+  Engine* e = argc >= 3 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->paintTsfn || !e->gpuThreadStarted) return out;
+  void* hData = nullptr; size_t hLen = 0;
+  if (p_get_buffer_info(env, args[1], &hData, &hLen) != 0 || hLen < sizeof(HANDLE)) return out;
+  uint32_t tokenId = 0; p_get_value_uint32(env, args[2], &tokenId);
+  HANDLE rawHandle = *(HANDLE*)hData;
+  HANDLE dupHandle = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), rawHandle, GetCurrentProcess(), &dupHandle, 0, FALSE, DUPLICATE_SAME_ACCESS) || !dupHandle) return out;
+  uint32_t gen = e->segGen.load(std::memory_order_acquire);
+  {
+    std::lock_guard<std::mutex> lk(e->gpuMtx);
+    e->gpuTasks.push_back({ 3, nullptr, true, dupHandle, tokenId, gen });
+  }
+  e->gpuCv.notify_one();
+  p_get_boolean(env, true, &out);
+  return out;
+}
+
+static napi_value js_setChunkCallback(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value args[2];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_get_boolean(env, false, &out);
+  Engine* e = argc >= 2 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->nvencActive || !p_create_tsfn || !p_call_tsfn || !p_release_tsfn) return out;
+  if (e->chunkTsfn) { p_release_tsfn(e->chunkTsfn, napi_tsfn_abort); e->chunkTsfn = nullptr; }
+  napi_value resName = nullptr; p_create_string_utf8(env, "seek2mp4-chunk", NAPI_AUTO_LENGTH, &resName);
+  if (p_create_tsfn(env, args[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr, chunk_tsfn_call_js, &e->chunkTsfn) != 0) {
+    e->chunkTsfn = nullptr; return out;
+  }
+  p_get_boolean(env, true, &out);
+  return out;
+}
+
+static napi_value js_openNativeVideo(napi_env env, napi_callback_info info) {
+  size_t argc = 11; napi_value args[11];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 11 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->nvencActive) { set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "engine unavailable"); return out; }
+  if (e->gpuThreadStarted) e->drainGpuThread();
+  std::string path = get_utf8_arg(env, args[1]);
+  double dstX = 0, dstY = 0, dstW = 0, dstH = 0, rad = 0, rate = 1.0;
+  int32_t alphaOverlay = 0; bool loop = false;
+  p_get_value_double(env, args[2], &dstX); p_get_value_double(env, args[3], &dstY);
+  p_get_value_double(env, args[4], &dstW); p_get_value_double(env, args[5], &dstH);
+  p_get_value_double(env, args[6], &rad);
+  std::string fit = get_utf8_arg(env, args[7]);
+  p_get_value_int32(env, args[8], &alphaOverlay);
+  p_get_value_double(env, args[9], &rate);
+  p_get_value_bool(env, args[10], &loop);
+  std::string err;
+  bool ok = e->openNativeVideo(path, (float)dstX, (float)dstY, (float)dstW, (float)dstH, (float)rad, fit, alphaOverlay, rate, loop, err);
+  set_prop_bool(env, out, "ok", ok);
+  if (!ok) { set_prop_str(env, out, "error", err.c_str()); return out; }
+  set_prop_int(env, out, "width", e->vidW); set_prop_int(env, out, "height", e->vidH);
+  set_prop_double(env, out, "duration", e->vidDuration);
+  set_prop_bool(env, out, "hardware", e->vidHardware); set_prop_bool(env, out, "bt709", e->vidBt709 != 0);
+  return out;
+}
+
+static napi_value js_updateNativeVideoRect(napi_env env, napi_callback_info info) {
+  size_t argc = 8; napi_value args[8];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_get_boolean(env, false, &out);
+  Engine* e = argc >= 8 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->vidActive) return out;
+  if (e->gpuThreadStarted) e->drainGpuThread();
+  double dstX = 0, dstY = 0, dstW = 0, dstH = 0, rad = 0; int32_t alphaOverlay = 0;
+  p_get_value_double(env, args[1], &dstX); p_get_value_double(env, args[2], &dstY);
+  p_get_value_double(env, args[3], &dstW); p_get_value_double(env, args[4], &dstH);
+  p_get_value_double(env, args[5], &rad);
+  std::string fit = get_utf8_arg(env, args[6]);
+  p_get_value_int32(env, args[7], &alphaOverlay);
+  e->computeVideoFitRect(fit, (float)dstX, (float)dstY, (float)dstW, (float)dstH, (float)rad, alphaOverlay);
+  p_get_boolean(env, true, &out);
+  return out;
+}
+
+static napi_value js_closeNativeVideo(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
+  if (e) { if (e->gpuThreadStarted) e->drainGpuThread(); e->closeNativeVideo(); }
+  napi_value out; p_get_boolean(env, true, &out); return out;
+}
+
+static napi_value js_setSegmentTimes(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value args[2];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_get_boolean(env, false, &out);
+  Engine* e = argc >= 2 ? find_engine(env, args[0]) : nullptr;
+  if (!e) return out;
+  uint32_t len = 0; p_get_array_length(env, args[1], &len);
+  e->segTimes.resize(len);
+  for (uint32_t i = 0; i < len; i++) {
+    napi_value el = nullptr; double v = 0.0;
+    p_get_element(env, args[1], i, &el);
+    p_get_value_double(env, el, &v);
+    e->segTimes[i] = v;
+  }
+  p_get_boolean(env, true, &out);
+  return out;
+}
+
 static void export_fn(napi_env env, napi_value exports, const char* name, napi_callback cb) {
   napi_value fn; p_create_function(env, name, NAPI_AUTO_LENGTH, cb, nullptr, &fn);
   p_set_named_property(env, exports, name, fn);
@@ -2818,6 +3965,12 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   p_create_string_utf8 = (fn_napi_create_string_utf8)GetProcAddress(host, "napi_create_string_utf8");
   p_create_object = (fn_napi_create_object)GetProcAddress(host, "napi_create_object");
   p_throw_error = (fn_napi_throw_error)GetProcAddress(host, "napi_throw_error");
+  p_create_uint32 = (fn_napi_create_uint32)GetProcAddress(host, "napi_create_uint32");
+  p_get_undefined = (fn_napi_get_undefined)GetProcAddress(host, "napi_get_undefined");
+  p_call_function = (fn_napi_call_function)GetProcAddress(host, "napi_call_function");
+  p_create_tsfn = (fn_napi_create_threadsafe_function)GetProcAddress(host, "napi_create_threadsafe_function");
+  p_call_tsfn = (fn_napi_call_threadsafe_function)GetProcAddress(host, "napi_call_threadsafe_function");
+  p_release_tsfn = (fn_napi_release_threadsafe_function)GetProcAddress(host, "napi_release_threadsafe_function");
 
   export_fn(env, exports, "hasNativeNvenc", js_hasNativeNvenc);
   export_fn(env, exports, "getGpuCapabilities", js_getGpuCapabilities);
@@ -2833,6 +3986,13 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   export_fn(env, exports, "appendShmToFile", js_appendShmToFile);
   export_fn(env, exports, "appendFilesToFile", js_appendFilesToFile);
   export_fn(env, exports, "readShmBuffer", js_readShmBuffer);
+  export_fn(env, exports, "setPaintCallback", js_setPaintCallback);
+  export_fn(env, exports, "submitTextureAsync", js_submitTextureAsync);
+  export_fn(env, exports, "setChunkCallback", js_setChunkCallback);
+  export_fn(env, exports, "openNativeVideo", js_openNativeVideo);
+  export_fn(env, exports, "updateNativeVideoRect", js_updateNativeVideoRect);
+  export_fn(env, exports, "closeNativeVideo", js_closeNativeVideo);
+  export_fn(env, exports, "setSegmentTimes", js_setSegmentTimes);
   return exports;
 }
 
