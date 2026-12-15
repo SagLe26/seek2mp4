@@ -1,6 +1,6 @@
 # Nhật ký nghiên cứu hiệu năng seek2mp4: từ baseline tới Core v4.3
 
-Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) và [vòng 16](#vòng-16--preset-mặc-định-balanced-p4--p2) (preset mặc định) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
+Tài liệu này ghi lại toàn bộ quá trình tối ưu hiệu năng của seek2mp4 trong đợt 14–15/12/2026, từ bản `63e0d51` tới `3342e55`, cộng thêm [vòng 15](#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11) (QP mặc định) [vòng 16](#vòng-16--preset-mặc-định-balanced-p4--p2) (preset mặc định) và [vòng 17](#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu) (tầng sâu: nút NVENC, DVFS) làm ngay sau khi viết tài liệu. Mục tiêu chính không phải là liệt kê kết quả, mà là giữ lại **cách tìm ra bottleneck**: giả thuyết nào đến từ đâu, đo bằng gì, số đo trông thế nào, kết luận ra sao, cái gì đã sửa và cái gì hoá ra là sai. Ai phát triển tiếp có thể dùng lại đúng quy trình này thay vì đoán lại từ đầu.
 
 Cách làm việc trong đợt này là một vòng lặp giữa người và agent: người dùng đưa trực giác ("chưa phải đáy", "core chưa direct", "dữ liệu còn bị chuyển qua lại"), agent biến trực giác đó thành giả thuyết đo được, dựng công cụ đo, rồi sửa. Gần như mọi bước nhảy lớn đều bắt đầu từ một lần người dùng không chịu tin kết luận "đã chạm trần".
 
@@ -538,6 +538,46 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | `motion-reel` 15 s | 2.130 ms | **1.370 ms** | **1,55×** | +3,6% | −0,03 dB |
 | `dom-motion` 24 s `--nvof` | 3.037 ms | **2.632 ms** | 1,15× | +3% | — |
 
+### Vòng 17 — Tầng sâu: nút NVENC và DVFS của GPU
+
+- **Khởi nguồn:** "tìm bottleneck ở tầng sâu". Sau vòng 15–16, mọi workload chính đều bị NVENC chặn ở 99%. Câu hỏi: bên trong NVENC, 1,165 ms/frame đi vào đâu, và có gì nằm dưới cả tầng D3D11 không?
+
+#### 17a. Các nút NVENC mà engine chưa từng đặt (kết quả âm tính)
+
+- **Đo:** code đo tạm trong `initNvencSession()` ghi ra cấu hình driver chọn theo preset, và cho ghi đè từng trường bằng biến môi trường `SEEK2MP4_X_*` (đã gỡ sau khi đo). Driver chọn cho `fast`: `mvPrecision` = 1/4 pixel, CABAC, 1 slice, `adaptiveTransformMode` tự động, số frame tham chiếu tự động, deblocking bật.
+- **Kết quả** (`dom-motion` 24 s, `fast`, QP 11, 3 lần; baseline trôi 1.722 → 1.726 → 1.794 ms trong cùng phiên):
+
+| Nút | ms | File | Kết luận |
+| --- | ---: | ---: | --- |
+| baseline | 1.722–1.794 | 6,47 MB | |
+| Vector nguyên pixel / nửa pixel | 1.695 / 1.713 | 6,78 / 6,70 MB | trong nhiễu |
+| CAVLC thay CABAC | 1.705 | 7,60 MB | trong nhiễu, file to hơn |
+| Tắt / bật biến đổi 8×8 | 1.712 / 1.733 | 6,46 / 6,47 MB | trong nhiễu |
+| 1 frame tham chiếu | 1.738 | 7,58 MB | trong nhiễu |
+| GOP 60 / 1.000 | 1.766 / 1.741 | 7,52 / 6,47 MB | trong nhiễu |
+| 2 / 4 / 8 slice | 1.790 / 1.802 / 1.825 | 6,55–6,74 MB | **chậm hơn** 4–6% |
+
+- **Kết luận:** chi phí NVENC mỗi frame không nằm ở ước lượng chuyển động, mã hoá entropy, biến đổi hay số tham chiếu. Ngoài QP (vòng 15) và mức P (vòng 16), tầng cấu hình NVENC đã hết nút để vặn.
+- **Bẫy khi đo:** ffmpeg đọc stdin nên "ăn" mất các dòng cấu hình của vòng lặp shell; luôn dùng `ffmpeg -nostdin` trong script.
+
+#### 17b. GPU hạ xung khi nghỉ (DVFS): phạt 190–330 ms mỗi lần render sau khoảng nghỉ
+
+- **Manh mối:** trong mọi bộ đo warm, luôn có một lần chậm hơn ~100–120 ms. In thứ tự thật thì đó là lần đầu tiên, và segment 0 của lần đó có overhead 45 ms (sau ~7 ms).
+- **Giả thuyết:** driver hạ GPU xuống P-state thấp khi nghỉ, và phải mất thời gian leo lại P0.
+- **Đo 1:** cùng một warm renderer, render 4 s (240 frame) liền nhau rồi nghỉ 8 s, ghi xung bằng `nvidia-smi --query-gpu=timestamp,pstate,clocks.sm,clocks.video -lms 50`. Liền nhau: 353–371 ms. Sau 8 s nghỉ: **553–619 ms** (+55–70%). Log xung: GPU ở **P8** (SM 210 MHz, video 555 MHz) và giữ nguyên P8 khoảng **400–500 ms đầu** của lần render rồi mới lên P0. NVENC chạy theo xung video.
+- **Đo 2 (ngưỡng):**
+
+| Nghỉ trước khi render | Render 4 s |
+| --- | ---: |
+| 0 / 250 / 500 / 1.000 ms | 296–348 ms |
+| 2.000 ms | 490 ms |
+| 3.000 ms | 503 ms |
+| 5.000 ms | 647 ms |
+
+- **Ý nghĩa:** chỉ cần nghỉ quá ~1,5 s là lần render sau chịu phạt 190–330 ms. Đây đúng là cách dùng phổ biến của daemon/API (mỗi request cách nhau vài giây trở lên). Với clip 15 s (~1,35 s) phạt khoảng 15–25%; với clip ngắn có thể gần gấp đôi. Mọi benchmark warm trước đây chạy liền nhau nên không thấy.
+- **Lưu ý đo lường:** `nvidia-smi` chỉ cập nhật giá trị khoảng mỗi 0,5 s dù hỏi mỗi 50 ms, nên thời điểm lên P0 chỉ chính xác tới ~0,5 s.
+- **Chưa sửa.** Mọi cách sửa đều đổi lấy điện năng hoặc thay đổi cài đặt hệ thống, xem [mục 8](#8-việc-còn-bỏ-ngỏ).
+
 ---
 
 ## 5. Các giả thuyết đã bị bác bỏ
@@ -567,6 +607,8 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | QP thấp hơn (nhiều bit hơn) thì NVENC chậm hơn | QP 1–12 đều nhanh hơn QP 14 | 15 |
 | Preset NVENC chậm hơn (P4) cho chất lượng tốt hơn đáng kể ở QP cố định | P4 chậm 1,8× so với P1, PSNR chỉ +0,04 dB, file nhỏ hơn 6,5% | 16 |
 | `--nvof` balanced bị OFA chặn | Ở QP 11 + P4: ENC 100%, OFA 79%. Chỉ sau khi đổi sang P2 mới bị OFA chặn (89%) | 16 |
+| Còn nút NVENC tầng sâu chưa vặn (mvPrecision, CAVLC, 8×8, số tham chiếu, GOP, slice) | Tất cả trong nhiễu; nhiều slice chậm hơn | 17 |
+| Warm renderer luôn nhanh như benchmark | Chỉ đúng khi render liền nhau; nghỉ > ~1,5 s thì phạt 190–330 ms do GPU hạ xung | 17 |
 | Còn 129 ms tranh chấp khoá chưa giải thích | Nhầm tổng cộng dồn với trung vị; sau v4.3 `calls=0` | 14 |
 | `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
 
@@ -627,6 +669,7 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 
 | Việc | Lý do | Lợi ích dự kiến |
 | --- | --- | --- |
+| Gỡ phạt DVFS sau khi nghỉ (vòng 17b) | Mỗi lần render sau > ~1,5 s nghỉ chậm thêm 190–330 ms | 15–25% với clip 15 s, gần 2× với clip ngắn; các hướng: giữ GPU ấm một lúc sau mỗi render, profile driver "Prefer maximum performance", hoặc thử kích tải mạnh để driver lên xung nhanh hơn |
 | OFA trên ảnh nửa độ phân giải cho `--nvof` | `--nvof` balanced bị OFA chặn (89%); probe cho thấy sức chứa OFA ×2,8 ở 704×960 | `--nvof` balanced có thể nhanh thêm tới ~1,5×; cần kiểm PSNR so với `sub=8` |
 | Quét vách QP trên NVENC Ada/Blackwell và trên QSV/AMF | QP 11 chỉ được chứng minh trên RTX 3060 Laptop | Có thể cần QP mặc định theo từng đời GPU |
 | Đo lại OFA% và trần NVOF fast ở QP 11 | Sau vòng 15, NVOF fast có thể đã chuyển sang bị OFA chặn | Biết bước tiếp cho `--nvof` |
@@ -649,6 +692,7 @@ Ngoài phạm vi "1 máy": phân tán segment qua nhiều GPU/máy (segment đã
 ### 9.1. Trước khi tối ưu
 
 1. Kiểm tra GPU sạch: `nvidia-smi pmon -c 1`. Cắm sạc.
+   - Benchmark warm chạy liền nhau thì GPU luôn ở P0. Muốn đo trải nghiệm thật của daemon/API, phải có khoảng nghỉ > 2 s trước mỗi lần render (vòng 17b).
 2. Đo baseline cùng phiên, cùng máy, chạy nối tiếp với bản sửa.
 3. Ghi lại giả thuyết theo dạng: "nếu X đúng thì phép đo Y sẽ cho Z". Kiểm tra [mục 5](#5-các-giả-thuyết-đã-bị-bác-bỏ) xem đã bị bác bỏ chưa.
 4. Xác định workload đang bị khối nào chặn (`nvidia-smi dmon`). Nếu NVENC/OFA đã ~100% thì tối ưu CPU/shader sẽ không đổi wall time.
