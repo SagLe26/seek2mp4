@@ -2,10 +2,10 @@
 
 [← Docs index](README.md)
 
-Install seek2mp4 into your project from GitHub:
+Install seek2mp4 into your project:
 
 ```powershell
-npm install github:TongDucThanhNam/seek2mp4
+npm install seek2mp4
 ```
 
 Then run `npx seek2mp4 setup` once. Every option is listed in [options](options.md).

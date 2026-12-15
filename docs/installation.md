@@ -2,7 +2,7 @@
 
 [← Docs index](README.md)
 
-seek2mp4 runs on **Windows 10 or 11 with a hardware GPU** and needs Node.js `>= 22.12`. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs encode through ffmpeg. seek2mp4 is not on npm yet: install it from GitHub with `npx`, or build it from a clone.
+seek2mp4 runs on **Windows 10 or 11 with a hardware GPU** and needs Node.js `>= 22.12`. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs encode through ffmpeg. Install it from npm, from GitHub (latest `main`), or build it from a clone.
 
 - [Install with an AI agent](#install-with-an-ai-agent)
 - [Install by hand](#install-by-hand)
@@ -17,18 +17,20 @@ seek2mp4 runs on **Windows 10 or 11 with a hardware GPU** and needs Node.js `>= 
 Paste this into Claude Code, Codex, Cursor or any coding agent running on the Windows machine:
 
 ```text
-Install seek2mp4 for me: run `npx -y github:TongDucThanhNam/seek2mp4 setup --json`, explain each check to me,
+Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
 and before running any fix it lists, tell me what it changes and what I give up. Then run
-`npx -y github:TongDucThanhNam/seek2mp4 skill` so you know how to use seek2mp4 next time.
+`npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
+ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
-
-Once seek2mp4 is on npm, the commands become `npx -y seek2mp4 setup` and `npx -y seek2mp4 skill`.
 
 ## Install by hand
 
-### 1. Install Node.js, git and (optionally) ffmpeg
+### 1. Install Node.js (and, if needed, git and ffmpeg)
 
-ffmpeg is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`. With winget:
+- **git** is only needed to install from GitHub or clone the repository; npm installs do not need it.
+- **ffmpeg** is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`.
+
+With winget:
 
 ```powershell
 winget install --id OpenJS.NodeJS.LTS -e
@@ -40,7 +42,7 @@ Without winget (Windows Server, LTSC, or a fresh install where App Installer has
 
 - **Node.js:** download the LTS Windows Installer (`.msi`) from <https://nodejs.org> and run it.
 - **ffmpeg:** download `ffmpeg-release-essentials.zip` from <https://www.gyan.dev/ffmpeg/builds/> and extract it, for example to `C:\ffmpeg`. Then either add `C:\ffmpeg\bin` to `PATH`, or run `setx SEEK2MP4_FFMPEG "C:\ffmpeg\bin\ffmpeg.exe"`.
-- **git** (optional): install it from <https://git-scm.com>, or download the source as a ZIP in step 2.
+- **git:** install it from <https://git-scm.com>, or use the portable MinGit zip from <https://github.com/git-for-windows/git/releases>. Without git you can still install from npm, or download the source as a ZIP in step 2.
 
 Open a **new** terminal afterwards so it sees the updated `PATH`, and check that `node -v` prints `v22.12` or newer.
 
@@ -48,11 +50,13 @@ Open a **new** terminal afterwards so it sees the updated `PATH`, and check that
 
 ### 2. Get seek2mp4 and run setup
 
-Without a clone:
+From npm:
 
 ```powershell
-npx -y github:TongDucThanhNam/seek2mp4 setup
+npx -y seek2mp4 setup
 ```
+
+To use it in a Node.js project, run `npm install seek2mp4` there, then `npx seek2mp4 setup`. For the latest unreleased `main` (needs git), use `npx -y github:TongDucThanhNam/seek2mp4 setup`.
 
 From a clone (needed to change the code or run the tests):
 

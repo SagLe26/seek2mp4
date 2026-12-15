@@ -14,9 +14,10 @@ Windows 10/11 with a hardware GPU only. NVIDIA (RTX 20 series or newer) gets the
 Paste this into Claude Code, Codex, Cursor or any coding agent on the Windows machine:
 
 ```text
-Install seek2mp4 for me: run `npx -y github:TongDucThanhNam/seek2mp4 setup --json`, explain each check to me,
+Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
 and before running any fix it lists, tell me what it changes and what I give up. Then run
-`npx -y github:TongDucThanhNam/seek2mp4 skill` so you know how to use seek2mp4 next time.
+`npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
+ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
 
 `setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. Details: [installation](docs/installation.md).
@@ -26,7 +27,7 @@ and before running any fix it lists, tell me what it changes and what I give up.
 Needs Node.js `>= 22.12` (`winget install --id OpenJS.NodeJS.LTS -e`). ffmpeg is only needed without an NVIDIA GPU.
 
 ```powershell
-npx -y github:TongDucThanhNam/seek2mp4 setup
+npx -y seek2mp4 setup
 ```
 
 Save this as `page.html`:
@@ -48,17 +49,17 @@ Save this as `page.html`:
 Render 3 s of 1080x1920 at 60 fps with 8x motion blur:
 
 ```powershell
-npx -y github:TongDucThanhNam/seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
+npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
-From Node.js, after `npm install github:TongDucThanhNam/seek2mp4` in your project:
+From Node.js, after `npm install seek2mp4` in your project:
 
 ```js
 import { render } from 'seek2mp4';
 await render({ entry: 'page.html', output: 'out.mp4', width: 1080, height: 1920, fps: 60, duration: 3, subframes: 8 });
 ```
 
-Benchmark your machine with `npx -y github:TongDucThanhNam/seek2mp4 bench`.
+Benchmark your machine with `npx -y seek2mp4 bench`. In PowerShell, type `npx.cmd` if running scripts is disabled.
 
 ## The page contract, in short
 

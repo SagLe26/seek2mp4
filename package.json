@@ -1,7 +1,7 @@
 {
   "name": "seek2mp4",
   "version": "0.1.0",
-  "description": "Deterministic HTML-to-MP4 renderer using Electron offscreen shared-texture capture and WebGL2 subframe accumulation.",
+  "description": "Deterministic HTML-to-MP4 renderer for Windows: Electron offscreen GPU capture, native D3D11 motion blur and direct NVENC encoding.",
   "type": "module",
   "license": "Apache-2.0",
   "keywords": [

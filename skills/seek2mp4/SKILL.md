@@ -7,7 +7,7 @@ description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hype
 
 seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`, and seek2mp4 encodes on the GPU. It runs on **Windows only** and needs a hardware GPU. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs fall back to ffmpeg and are several times slower.
 
-Run commands as `seek2mp4 <command>`. Until it is published to npm, use `npx -y github:TongDucThanhNam/seek2mp4 <command>`.
+Run commands as `npx -y seek2mp4 <command>` (or `seek2mp4 <command>` when it is installed in the project or globally). In PowerShell, use `npx.cmd` if running scripts is disabled. Each `npx` install keeps its own setup state, so run setup with the same command you render with.
 
 ## 1. Set up (once per machine)
 
