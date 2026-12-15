@@ -133,6 +133,12 @@ export interface RenderOptions {
   /** Remotion bundle options: which composition to render and its input props. */
   remotion?: RemotionOptions;
   /**
+   * Rasterize with Chromium's Skia Graphite instead of Ganesh. Heavy canvas 2D (thousands of
+   * strokes per frame) renders about 2.5x faster, but output is not byte-repeatable (it changes
+   * between runs and worker counts) and Graphite can mis-draw some paths. Off by default.
+   */
+  graphite?: boolean;
+  /**
    * With subframes >= 2, paint up to 8 subframes of a frame in one Chromium paint, one per copy
    * of the page in a grid (local file entries only). Output is repeatable but not byte-identical
    * to a normal render: gradients can differ by one level. Pages that decode video get slower,
@@ -191,6 +197,7 @@ export interface RendererOptions {
   workers?: number;
   seek?: SeekMode;
   remotion?: RemotionOptions;
+  graphite?: boolean;
   atlas?: boolean;
   encoder?: EncoderChoice;
   preset?: NvencPreset;
@@ -1088,6 +1095,11 @@ function resolveRuntimeConfig(opts: {
   return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers };
 }
 
+/** Chromium switches for a render: GPU raster, plus Skia Graphite when asked for. */
+export function chromiumArgsFor(options: { graphite?: boolean }): string[] {
+  return options.graphite ? [...GPU_RASTER_ARGS, '--enable-skia-graphite'] : GPU_RASTER_ARGS;
+}
+
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   assertSupportedPlatform();
@@ -1169,7 +1181,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-        ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
+        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, segments, directStream,
         onProgress: options.onProgress, signal: options.signal
       });
@@ -1261,7 +1273,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-        ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: effectiveWorkers,
+        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, waitReady: false
       });
       const jobTag = crypto.randomBytes(6).toString('hex');
@@ -1342,7 +1354,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-      ditherSeed: DITHER_SEED, chromiumArgs: GPU_RASTER_ARGS, workers: rc.requestedWorkers,
+      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
       tmpDir, waitReady: true
     });
   } catch (err) {

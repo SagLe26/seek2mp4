@@ -21,6 +21,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
 | `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (NVIDIA hardware optical flow) |
 | `atlas` | `--atlas` | off | Paint several subframes or frames per Chromium paint (local files only) |
+| `graphite` | `--graphite` | off | Experimental: rasterize with Chromium's Skia Graphite. Much faster heavy canvas 2D; canvas output is not byte-repeatable |
 | `workers` | `--workers` | auto | Parallel workers. The default scales with CPU cores (`cores / 2`, at most 4) and with the number of NVENC engines |
 | `segmentSeconds` | `--segment-seconds` | `2` | Segment length in seconds, or `'auto'`: split MP4 file renders evenly across workers (frame counts differ by at most 1); live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'` or `'hyperframes'` ([pages](pages.md#pages-without-windowseek)) |
@@ -43,6 +44,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | Smaller files | `--qp 18` … `--qp 22` | QP 22 is about 40% of the size of QP 11 (≈ 52 → 48.6 dB PSNR) |
 | Motion blur, fast | `--nvof` | One capture per frame; blur from optical flow, about 47 dB against real 8-subframe blur |
 | Motion blur, exact | `--subframes 8` (+ `--atlas`) | About 8x the paint work; `--atlas` wins back 1.5–2x on pages without `<video>` |
+| Heavy canvas 2D | `--graphite` | Canvas reel 5.6 → 2.2 s (2.5x). DOM and `<video>` pages: same speed, DOM within 60 dB of default and still byte-identical across workers. Canvas output changes run to run (worst frame 47 dB apart, not visible) and Graphite can mis-draw paths: in the reel's 9,000-particle scene a few stray lines appear |
 | Faster single render | `--segment-seconds auto` | Output then depends on `--workers`. Can be slower on `<video>` pages when the split lands mid-GOP |
 | Many renders in a row | `--daemon` / `createRenderer()` | Skips about 0.7 s of Electron startup per render; holds RAM/VRAM until idle |
 

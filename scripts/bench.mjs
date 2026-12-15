@@ -34,6 +34,7 @@ Options:
   --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
   --segment-seconds <sec|auto> Segment length in seconds (default: 2); auto = one segment per worker
+  --graphite                 Experimental Skia Graphite raster (faster heavy canvas, not byte-repeatable)
   --atlas                    Subframe Atlas (--subframes 2+) or Temporal Frame Atlas (sub=1 / --nvof)
   --encoder <mode>           auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
@@ -67,6 +68,7 @@ function parseArgs(argv) {
   let ffmpegPath;
   let output = '';
   let atlas = false;
+  let graphite = false;
 
   const take = (i, flag) => {
     if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
@@ -95,12 +97,13 @@ function parseArgs(argv) {
     else if (a === '--chunk-frames') chunkFrames = Number(take(i++, a));
     else if (a === '--format') format = take(i++, a);
     else if (a === '--atlas') atlas = true;
+    else if (a === '--graphite') graphite = true;
     else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
     else if (a === '-o' || a === '--output') output = path.resolve(take(i++, a));
     else throw new Error(`Unknown option: ${a}`);
   }
 
-  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, stream, chunkFrames, format, ffmpegPath, output, atlas };
+  return { entry, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, encoder, preset, warm, stream, chunkFrames, format, ffmpegPath, output, atlas, graphite };
 }
 
 function printStatsTable(res) {
@@ -143,7 +146,7 @@ async function main() {
   const nvLabel = caps.nvencEngines > 0 ? `, nvencEngines=${caps.nvencEngines}` : '';
   console.log(
     `Benchmarking ${relEntry} (${opts.width}x${opts.height} @ ${opts.fps} fps, `
-    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${nvLabel})`
+    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${opts.graphite ? ', graphite' : ''}${nvLabel})`
   );
 
   try {
@@ -157,7 +160,7 @@ async function main() {
         entry: opts.entry, width: opts.width, height: opts.height, fps: opts.fps,
         subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
         shutter: opts.shutter, blurMode: opts.blurMode, workers: effectiveWorkers,
-        encoder: opts.encoder, preset: opts.preset, atlas: opts.atlas, ffmpegPath: opts.ffmpegPath,
+        encoder: opts.encoder, preset: opts.preset, atlas: opts.atlas, graphite: opts.graphite, ffmpegPath: opts.ffmpegPath,
         ...(opts.chunkFrames !== undefined ? { chunkFrames: opts.chunkFrames } : {})
       });
       console.log(`Warm stream renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
@@ -188,7 +191,7 @@ async function main() {
         duration: opts.duration, subframes: opts.blurMode === 'optical-flow' ? undefined : opts.subframes,
         shutter: opts.shutter, blurMode: opts.blurMode, workers: effectiveWorkers,
         segmentSeconds: opts.segmentSeconds, encoder: opts.encoder, preset: opts.preset,
-        atlas: opts.atlas, ffmpegPath: opts.ffmpegPath
+        atlas: opts.atlas, graphite: opts.graphite, ffmpegPath: opts.ffmpegPath
       });
       const consumeDone = new Promise((resolve, reject) => {
         stream.on('data', (chunk) => {
@@ -217,7 +220,7 @@ async function main() {
         format: opts.format,
         encoder: opts.encoder,
         preset: opts.preset,
-        atlas: opts.atlas,
+        atlas: opts.atlas, graphite: opts.graphite,
         ffmpegPath: opts.ffmpegPath
       });
       console.log(`Warm renderer ready in ${((performance.now() - tBoot) / 1000).toFixed(2)}s`);
@@ -244,7 +247,7 @@ async function main() {
         segmentSeconds: opts.segmentSeconds,
         encoder: opts.encoder,
         preset: opts.preset,
-        atlas: opts.atlas,
+        atlas: opts.atlas, graphite: opts.graphite,
         ffmpegPath: opts.ffmpegPath
       });
     }

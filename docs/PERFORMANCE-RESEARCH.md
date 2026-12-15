@@ -673,7 +673,27 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
   - `--disable-accelerated-2d-canvas` (canvas trên CPU): **w=1 = w=2**, nên nguồn gốc là bộ đệm path/glyph của Skia Ganesh trên GPU (kết quả phụ thuộc thứ đã vẽ trước trong cùng GPU process);
   - thử xả bộ đệm bằng CDP `Memory.simulatePressureNotification` (critical) ở đầu mỗi segment: vẫn w=1 ≠ w=2, nên đã gỡ.
   - Test tất định hiện có chỉ phủ 2 s đầu (cảnh S1), nên không bắt được. Mặc định mới (multi-process) tốt hơn cũ: ít nhất lặp lại được giữa các lần chạy. Chưa có cách sửa; ghi vào giới hạn ở `docs/pages.md`.
-- **Skia Graphite (C, chỉ thu bằng chứng, không bật):** nhanh hơn nhiều (w=2 ấm 2,22 s), nhưng **không tất định** (w=1, w=2 lạnh, w=2 ấm ra 3 hash khác nhau) và có **lỗi vẽ thật**: ở cảnh hạt (frame 459–464, PSNR 13,2 dB so với Ganesh) xuất hiện các đường chéo dài lạc giữa xoáy, như thể `Path2D` nối nhầm các subpath. Ảnh: `.tmp/agy-r21/graphite/`. Không dùng được cho tới khi Chromium sửa.
+- **Skia Graphite (C, chỉ thu bằng chứng, không bật):** nhanh hơn nhiều (w=2 ấm 2,22 s), nhưng **không tất định** (w=1, w=2 lạnh, w=2 ấm ra 3 hash khác nhau) và có **lỗi vẽ thật**: ở cảnh hạt (frame 459–464, PSNR 13,2 dB so với Ganesh) xuất hiện các đường chéo dài lạc giữa xoáy, như thể `Path2D` nối nhầm các subpath. Ảnh: `.tmp/agy-r21/graphite/`. Không bật mặc định; vòng 22 đưa nó thành option bật tay.
+
+### Vòng 22 — Skia Graphite thành option `--graphite`
+
+- **Trực giác của user:** lỗi vẽ của Graphite nằm lẫn trong 9.000 nét của cảnh hạt nên xem bình thường không nhận ra; vậy nên dùng được, chỉ là không làm mặc định.
+- **Đo chi phí từng đoạn 2 s của reel canvas (w=1, Ganesh):** 2,3 / 2,5 / 3,0 / **31,6** / **37,9** / 5,9 / 3,5 / 2,9 ms/frame. Hai đoạn chứa cảnh hạt chiếm 79%; 6 đoạn còn lại cộng lại ~2,2 s (~300 fps/worker, chưa chạm trần NVENC). Với w=4, hai worker gần như ngồi không (bận 0,9 s và 1,5 s), nên không còn chỗ nào khác đáng tối ưu trên trang này: chỉ có cách vẽ cảnh hạt nhanh hơn.
+- **Đo `--graphite` (ấm, w=2, RTX 3060 Laptop):**
+
+| Workload | Ganesh | Graphite |
+| --- | ---: | ---: |
+| Reel canvas 15 s | 5,59 s | **2,19 s (2,55×)** |
+| Trang video 15 s | 1,63 s | 1,62 s |
+| `dom-motion` 24 s | 1,75 s | 1,71 s |
+| `dom-motion --nvof` | 2,66 s | 2,69 s |
+
+- **Hình và tính tất định:**
+  - Trang video: trùng byte với Ganesh.
+  - `dom-motion` 4 s: w=1 = w=2 = chạy lại (vẫn tất định), cách Ganesh 60,7 dB.
+  - Reel canvas: theo từng cảnh, Graphite cách Ganesh ≥ 41,8 dB ở mọi cảnh trừ cảnh hạt (frame tệ nhất ngoài cảnh hạt, f401, so cạnh nhau: chỉ khác khử răng cưa mép nét). Cảnh hạt: 22,8 dB trung bình, 13,2 dB tệ nhất (đường chéo lạc).
+  - Reel canvas chạy lại / đổi số worker: hash khác nhau, nhưng frame lệch tệ nhất vẫn 47 dB.
+- **Quyết định:** thêm `graphite` / `--graphite` (API, CLI, renderer ấm, daemon, `bench`), mặc định tắt. Ghi rõ cái giá trong `docs/options.md` và skill để agent giải thích cho user trước khi bật.
 
 ## 5. Các giả thuyết đã bị bác bỏ
 

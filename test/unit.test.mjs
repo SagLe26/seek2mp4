@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFfmpegArgs, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -251,6 +251,16 @@ describe('media-seek MP4 demuxer and object-fit geometry', () => {
     assert.equal(track.samples[0].ptsUs, 0);
     assert.equal(track.samples[1].ptsUs, 0);
     assert.equal(track.samples[2].ptsUs, 100000);
+  });
+});
+
+describe('chromiumArgsFor', () => {
+  it('adds Skia Graphite only when graphite is set', () => {
+    assert.ok(!chromiumArgsFor({}).includes('--enable-skia-graphite'));
+    assert.ok(!chromiumArgsFor({ graphite: false }).includes('--enable-skia-graphite'));
+    const g = chromiumArgsFor({ graphite: true });
+    assert.ok(g.includes('--enable-skia-graphite'));
+    assert.ok(g.includes('--enable-gpu-rasterization'));
   });
 });
 

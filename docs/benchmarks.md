@@ -41,10 +41,11 @@ Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` 
 | `--warm 3` (`w=2`) | Warm renderer | **5.7–6.1 s** | 2.5–2.6x |
 | `--workers 4 --warm 3` | Warm renderer | **5.7 s** | 2.6x |
 | `--nvof --warm 3` | Warm renderer | **5.7 s** | 2.6x |
+| `--graphite --warm 3` (experimental) | Warm renderer | **2.2 s** | 6.8x |
 | `--subframes 8 --workers 4 --warm 2` | Warm renderer | 44.3 s | 0.34x |
 | `--video --warm 3` (the video page, defaults) | Warm renderer | 1.63 s | 9.2x |
 
-The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `--video` or `dom-motion`. `--nvof` motion blur adds almost nothing on top. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
+The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `--video` or `dom-motion`. `--nvof` motion blur adds almost nothing on top. `--graphite` switches Chromium to the Skia Graphite rasterizer, which draws S5 about 2.5x faster; it is opt-in because heavy canvas output is then not byte-repeatable and S5 shows a few stray lines. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
 
 The rows below were measured on the video page:
 
