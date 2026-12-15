@@ -140,6 +140,18 @@ RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-
 - The warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` uses 2 workers by default while `render` uses 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Pass `--workers 4` to compare.
 - A simple sequential Playwright script (one browser) is several times slower again: on an RTX 3060 Laptop, 79 s with PNG for the same 6 s clip.
 
+## Compared with Remotion and HyperFrames' own renderers
+
+The same project rendered by each framework's CLI and by seek2mp4, stock pages, no shims. RTX 5060 desktop, i5-12400F, seek2mp4 0.1.3 (December 2026). Wall times are measured around `npx` on both sides, so both include process startup; renderers' browsers were already downloaded.
+
+| Project | Framework's renderer | seek2mp4, cold | Same frames? |
+| --- | --- | --- | --- |
+| Remotion 4.0.550 `HelloWorld`, 1920x1080 @ 30 fps, 5 s | `npx remotion render --crf 10`: 5.83 s | `--composition HelloWorld --qp 8`: **2.34 s** (2.5x faster; 1.08 s render) | 0 of 150 frames misaligned; 33.2 dB in RGB |
+| HyperFrames 0.10.46 scaffold + tweens + a 4–8 s clip, 1920x1080 @ 30 fps, 10 s | `hyperframes render`: 12.35 s | `--qp 8`: **2.27 s** (5.4x faster; 1.18 s render) | clip boundaries on the same frames; 32.5 dB |
+
+- The PSNR is limited by text rasterisation, not timing: each framework renders in its own headless Chrome, whose fonts and hinting differ from Electron's by about 1 px. Remotion also writes full-range YUV, so compare in RGB ([pages](pages.md#remotion)).
+- With the framework's Chrome already running, most of seek2mp4's time is Electron startup; a warm renderer or `--daemon` removes it.
+
 ## Measuring fairly
 
 - Compare warm runs, or leave the same pause before every run. After more than about 1.5 s idle, the GPU clocks down and the next render pays 0.2–0.5 s ([round 17](PERFORMANCE-RESEARCH.md#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu)).
