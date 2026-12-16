@@ -11,7 +11,7 @@ import path from 'node:path';
 const PROFILE_CACHE_DIRS = ['GrShaderCache', 'ShaderCache', 'GPUPersistentCache'];
 const PARTITION_CACHE_DIRS = ['Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache'];
 // One set per concurrently running Electron process; a set is never used by two at once.
-const MAX_CACHE_SETS = 8;
+const MAX_CACHE_SETS = 16;
 // Per HTTP cache (one per slot partition): plenty for fonts, images and scripts.
 export const HTTP_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
@@ -85,6 +85,10 @@ function tryLock(root: string, lockPath: string): string | null {
 
 export interface CacheLease {
   dir: string;
+  readonly lockPath: string;
+  readonly rand: string;
+  /** Reassigns lock ownership from this Node process to a spawned child PID so back-to-back renders never reclaim it while the child is still running. */
+  transferToPid(pid: number): string;
   release(): void;
 }
 
@@ -97,11 +101,27 @@ export function acquireCacheSet(root: string): CacheLease | null {
   }
   for (let i = 0; i < MAX_CACHE_SETS; i++) {
     const lockPath = path.join(root, `set-${i}.lock`);
-    const token = tryLock(root, lockPath);
-    if (!token) continue;
+    const initialToken = tryLock(root, lockPath);
+    if (!initialToken) continue;
+    let token: string = initialToken;
+    const rand = token.slice(token.indexOf(':') + 1);
     let released = false;
     return {
       dir: path.join(root, `set-${i}`),
+      lockPath,
+      rand,
+      transferToPid: (pid: number): string => {
+        if (released || !(pid > 0)) return token;
+        const nextToken = `${pid}:${rand}`;
+        try {
+          if (fs.readFileSync(lockPath, 'utf8') === token) {
+            fs.writeFileSync(lockPath, nextToken);
+            heldLockTokens.delete(token);
+            token = nextToken;
+          }
+        } catch {}
+        return token;
+      },
       release: () => {
         if (released) return;
         released = true;

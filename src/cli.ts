@@ -341,7 +341,8 @@ async function main(): Promise<void> {
       );
       return;
     }
-    const res = opts.daemon ? await renderViaDaemon(opts) : await render(opts);
+    const detachShutdown = process.env.SEEK2MP4_DETACH_EXIT !== '0';
+    const res = opts.daemon ? await renderViaDaemon(opts) : await render({ ...opts, detachShutdown });
     const kb = (res.outputBytes / 1024).toFixed(1);
     const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
     const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';

@@ -7,7 +7,7 @@ description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hype
 
 seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`, and seek2mp4 encodes on the GPU. It runs on **Windows only** and needs a hardware GPU. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs fall back to ffmpeg and are several times slower.
 
-Run commands as `npx -y seek2mp4 <command>` (or `seek2mp4 <command>` when it is installed in the project or globally). In PowerShell, use `npx.cmd` if running scripts is disabled. Each `npx` install keeps its own setup state, so run setup with the same command you render with.
+Prefer calling an installed `seek2mp4` binary directly (`seek2mp4 <command>` if installed globally, or `.\node_modules\.bin\seek2mp4 <command>` in a project) rather than `npx` per clip: `npx` adds **~0.6 s** (+524–619 ms measured) of launcher overhead before `seek2mp4` even starts. If `seek2mp4` is not installed yet, installing it (`npm install -g seek2mp4`, or as a project dependency) changes the user's machine or project: explain the ~0.6 s per-clip saving and ask before installing; otherwise keep using `npx`. Use `npx -y seek2mp4` only for one-off setup/install (in PowerShell, `npx.cmd` if running scripts is disabled), and add `--daemon` when rendering multiple clips in a row. Each install location keeps its own setup state, so run setup with the same binary/command you render with.
 
 ## 1. Set up (once per machine)
 
@@ -63,7 +63,7 @@ Explain the relevant trade-offs to the user before you pick non-default options.
 | Audio | `--audio` (uses the page's `<video>`/`<audio>` MP4 track) or `--audio file.m4a` | AAC pass-through, no re-encode. |
 | Live streaming | `-o - --chunk-frames 15` (fragmented MP4 to stdout) | Time to first byte of about 70–90 ms. |
 
-Other options: `--workers <n>` (default scales from physical CPU cores, dedicated VRAM, and NVENC engines), `--encoder auto|nvenc|qsv|amf|x264`, `--stats` (per-segment table + pool Gantt, idle ratios, frame p50/p95/p99/max, slowest 5 frames). Run `seek2mp4 --help` for the full list.
+Other options: `--workers <n>` (default scales from physical CPU cores, dedicated VRAM, and NVENC engines, with a one-shot short-clip cap of `<= 4 s → 1`, `<= 8 s → 2` when omitted), `--encoder auto|nvenc|qsv|amf|x264`, `--stats` (per-segment table + pool Gantt, idle ratios, frame p50/p95/p99/max, slowest 5 frames). Run `seek2mp4 --help` for the full list.
 
 ## 4. Benchmark
 

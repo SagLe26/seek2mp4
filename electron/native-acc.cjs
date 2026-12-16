@@ -109,7 +109,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
 }
 
-function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk }) {
+async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk }) {
   const addon = tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -118,15 +118,23 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
   const wantNvof = blurMode === 'optical-flow';
   const shutterNum = Number.isFinite(Number(shutter)) ? Number(shutter) : 0.5;
   const presetMode = preset === 'fast' ? 1 : preset === 'quality' ? 2 : 0;
+  const useAsyncInit = process.env.SEEK2MP4_ASYNC_INIT !== '0' && typeof addon.initAsync === 'function';
 
   let initRes;
   try {
-    initRes = addon.init(
-      W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
-      Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
-      atlasCols, atlasRows,
-      wantNvof ? 1 : 0, shutterNum, presetMode
-    );
+    initRes = useAsyncInit
+      ? await addon.initAsync(
+        W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
+        Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
+        atlasCols, atlasRows,
+        wantNvof ? 1 : 0, shutterNum, presetMode
+      )
+      : addon.init(
+        W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
+        Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
+        atlasCols, atlasRows,
+        wantNvof ? 1 : 0, shutterNum, presetMode
+      );
   } catch (err) {
     if (wantNvof) throw err;
     return null;

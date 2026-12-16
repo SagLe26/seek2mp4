@@ -7,7 +7,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getDaemonStatus, getGpuCapabilities, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
+import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
+import { electronRuntimeStatus } from '../dist/env.js';
+import { packageVersion } from '../dist/setup.js';
 
 const W = 540;
 const H = 960;
@@ -1551,5 +1553,133 @@ window.seek(0);
       if (prevEnv === undefined) delete process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
       else process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE = prevEnv;
     }
+  });
+
+  it('pool.close() clears and unrefs its 400 ms shutdown timer so Node exits immediately after render()', () => {
+    const outPath = path.join(tmpDir, 'timer-cleared.mp4');
+    const entryUrl = JSON.stringify(indexHtml);
+    const outJson = JSON.stringify(outPath);
+    const idxUrl = JSON.stringify('file:///' + path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'index.js').replace(/\\/g, '/'));
+    const code = `
+      import { render } from ${idxUrl};
+      await render({ entry: ${entryUrl}, output: ${outJson}, width: ${W}, height: ${H}, fps: ${FPS}, duration: 1, workers: 1 });
+      process.stdout.write('DONE:' + Date.now() + '\\n');
+    `;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      encoding: 'utf8',
+      timeout: 30000
+    });
+    const exitedAt = Date.now();
+    assert.equal(r.status, 0, `child render failed: ${r.stderr}`);
+    const m = /DONE:(\d+)/.exec(r.stdout || '');
+    assert.ok(m, `missing DONE timestamp in stdout: ${r.stdout}`);
+    const exitDelayMs = exitedAt - Number(m[1]);
+    assert.ok(exitDelayMs < 250, `Node stayed alive ${exitDelayMs} ms after render() resolved (expected < 250 ms; un-cleared 400 ms timer?)`);
+  });
+
+  it('falls back to a live GPU probe when cached setup gpuCaps mismatches worker GPU', async (t) => {
+    const rt = electronRuntimeStatus();
+    const fp = getGpuFingerprint({ fresh: true });
+    const liveCaps = getGpuCapabilities({ live: true });
+    if (!rt.installed || !fp || !liveCaps.nvencAvailable) {
+      t.skip('requires installed Electron runtime and native Direct NVENC');
+      return;
+    }
+    const staleStatePath = path.join(tmpDir, 'stale-gpu-setup.json');
+    const outPath = path.join(tmpDir, 'gpu-mismatch-fallback.mp4');
+    const prevState = process.env.SEEK2MP4_SETUP_STATE;
+    const prevCache = process.env.SEEK2MP4_GPU_CAPS_CACHE;
+    delete process.env.SEEK2MP4_GPU_CAPS_CACHE;
+    process.env.SEEK2MP4_SETUP_STATE = staleStatePath;
+    try {
+      fs.writeFileSync(staleStatePath, JSON.stringify({
+        v: 1,
+        packageVersion: packageVersion(),
+        electronVersion: rt.version,
+        gpuRenderer: 'ANGLE (Fake)',
+        nvidiaGpus: liveCaps.gpus.map((g) => g.name).filter(Boolean),
+        nvenc: true,
+        nvof: liveCaps.nvofAvailable,
+        ffmpeg: null,
+        checkedAt: new Date().toISOString(),
+        gpuKey: fp,
+        gpuCaps: {
+          ...liveCaps,
+          gpuRenderer: 'D3D11 Native (Fake Stale GPU 9999)'
+        }
+      }));
+      invalidateGpuCapsCache();
+      // Confirm cache is active before render
+      assert.equal(getGpuCapabilities().gpuRenderer, 'D3D11 Native (Fake Stale GPU 9999)');
+
+      // Render must detect worker GPU_MISMATCH, fall back to live probe, and succeed
+      const res = await render({ entry: indexHtml, output: outPath, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+      assert.equal(res.frames, FPS);
+      assert.ok(fs.existsSync(outPath) && fs.statSync(outPath).size > 1000);
+      assert.equal(getGpuCapabilities().gpuRenderer, liveCaps.gpuRenderer, 'fallback must refresh memoized caps via live probe');
+    } finally {
+      invalidateGpuCapsCache();
+      if (prevState === undefined) delete process.env.SEEK2MP4_SETUP_STATE;
+      else process.env.SEEK2MP4_SETUP_STATE = prevState;
+      if (prevCache === undefined) delete process.env.SEEK2MP4_GPU_CAPS_CACHE;
+      else process.env.SEEK2MP4_GPU_CAPS_CACHE = prevCache;
+    }
+  });
+
+  it('non-blocking CLI exit handles 10 back-to-back renders cleanly with 0 leaks, 0 electron.exe after 2s, and cleans up on failure', async () => {
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const cliPath = path.join(rootDir, 'dist', 'cli.js');
+    const cacheDir = path.join(tmpDir, 'back-to-back-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    const countSeek2mp4TmpDirs = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('seek2mp4-')).length;
+    const countElectronProcs = () => {
+      const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq electron.exe', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+      return (r.stdout || '').split(/\r?\n/).filter((l) => /electron\.exe/i.test(l)).length;
+    };
+
+    // Wait briefly for any prior test's teardown before snapshotting baseline
+    await new Promise((r) => setTimeout(r, 300));
+    const dirsBefore = countSeek2mp4TmpDirs();
+    const env = { ...process.env, SEEK2MP4_CACHE_DIR: cacheDir, SEEK2MP4_SKIP_SETUP_CHECK: '1' };
+
+    // 10 back-to-back CLI renders with 0 ms delay
+    const hashes = new Set();
+    for (let i = 0; i < 10; i++) {
+      const outPath = path.join(tmpDir, `b2b-${i}.mp4`);
+      const r = spawnSync(process.execPath, [
+        cliPath, 'render', indexHtml, '-o', outPath,
+        '--width', String(W), '--height', String(H), '--fps', String(FPS), '--duration', '1'
+      ], { env, encoding: 'utf8', timeout: 60000 });
+      assert.equal(r.status, 0, `back-to-back render #${i} failed: ${r.stderr}\n${r.stdout}`);
+      assert.ok(fs.existsSync(outPath) && fs.statSync(outPath).size > 1000);
+      hashes.add(sha256File(outPath));
+    }
+    assert.equal(hashes.size, 1, 'all 10 back-to-back detached CLI renders must be byte-identical');
+
+    // Wait 2 s after last CLI returns: 0 electron.exe, 0 leaked temp dirs, 0 leftover cache locks
+    await new Promise((r) => setTimeout(r, 2000));
+    assert.equal(countElectronProcs(), 0, '0 electron.exe processes must remain 2 s after last CLI returns');
+    const dirsAfter = countSeek2mp4TmpDirs();
+    assert.ok(dirsAfter <= dirsBefore, `leaked temp dirs after 10 back-to-back CLI renders: before=${dirsBefore}, after=${dirsAfter}`);
+    const remainingLocks = fs.readdirSync(cacheDir).filter((n) => n.endsWith('.lock'));
+    assert.equal(remainingLocks.length, 0, `leaked cache lock files: ${remainingLocks.join(', ')}`);
+
+    // Failed CLI render still cleans up synchronously
+    const badFixture = path.join(rootDir, 'test', 'fixtures', 'j-js-error.html');
+    const badOut = path.join(tmpDir, 'b2b-fail.mp4');
+    const failRes = spawnSync(process.execPath, [
+      cliPath, 'render', badFixture, '-o', badOut,
+      '--width', String(W), '--height', String(H), '--fps', String(FPS), '--duration', '1'
+    ], { env, encoding: 'utf8', timeout: 60000 });
+    assert.notEqual(failRes.status, 0, 'failed fixture render must exit non-zero');
+    assert.equal(countElectronProcs(), 0, 'failed CLI render must not leave electron.exe running');
+    assert.ok(countSeek2mp4TmpDirs() <= dirsBefore, 'failed CLI render must not leak temp dirs');
+
+    // Programmatic render() keeps awaiting full shutdown by default
+    const apiOut = path.join(tmpDir, 'api-sync-shutdown.mp4');
+    await render({ entry: indexHtml, output: apiOut, width: W, height: H, fps: FPS, duration: 1, workers: 1 });
+    assert.equal(countElectronProcs(), 0, 'programmatic render() must await full Electron shutdown before resolving');
+    assert.ok(countSeek2mp4TmpDirs() <= dirsBefore, 'programmatic render() must clean up temp dir before resolving');
   });
 });

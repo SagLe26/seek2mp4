@@ -1,4 +1,5 @@
 'use strict';
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
@@ -9,6 +10,8 @@ const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs')
 const { resolvePaintRate, collectChromiumSwitches } = require('./paint-rate.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
+process.stdout.on('error', () => {});
+process.stderr.on('error', () => {});
 const emitRaw = (obj) => {
   try { process.stdout.write(EVENT_PREFIX + JSON.stringify(obj) + '\n'); } catch {}
 };
@@ -153,11 +156,16 @@ const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((re
   });
 });
 
+let detachCleanupRequest = null;
+
+const stripRendererFeatures = (s) => String(s || '').replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '').trim();
+
 const failAndExit = async (err, workerId) => {
   if (globalClosing) return;
   globalClosing = true;
   const message = err instanceof Error ? err.message : String(err);
-  emitRaw({ type: 'error', ...(typeof workerId === 'number' ? { workerId } : {}), message });
+  const code = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
+  emitRaw({ type: 'error', ...(typeof workerId === 'number' ? { workerId } : {}), ...(code ? { code } : {}), message });
   for (const fn of Array.from(activeCleanups)) {
     try { await fn(); } catch {}
   }
@@ -768,10 +776,12 @@ async function runWorkerSlot(slotId) {
   const pageReadyPromise = prepareSourcePage();
 
   const bootAcc = async () => {
-    await new Promise((r) => setImmediate(r));
+    if (process.env.SEEK2MP4_ASYNC_INIT === '0') {
+      await new Promise((r) => setImmediate(r));
+    }
     const blurMode = cfg.blurMode === 'optical-flow' ? 'optical-flow' : 'subframe';
     const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
-    nativeAcc = createNativeAccumulator({
+    nativeAcc = await createNativeAccumulator({
       W,
       H,
       sub,
@@ -908,6 +918,16 @@ async function runWorkerSlot(slotId) {
 
   bootAccPromise = bootAcc();
   const [loadInfo] = await Promise.all([bootAccPromise, pageReadyPromise]);
+  if (cfg.expectedDirectNvenc && (!nativeAcc || !nativeAcc.nvencActive)) {
+    const err = new Error('GPU_MISMATCH: cached setup expected Direct NVENC, but worker could not initialize it');
+    err.code = 'GPU_MISMATCH';
+    throw err;
+  }
+  if (cfg.expectedGpuRenderer && stripRendererFeatures(loadInfo.gpuRenderer) !== stripRendererFeatures(cfg.expectedGpuRenderer)) {
+    const err = new Error(`GPU_MISMATCH: cached setup expected "${cfg.expectedGpuRenderer}", but worker initialized "${loadInfo.gpuRenderer}"`);
+    err.code = 'GPU_MISMATCH';
+    throw err;
+  }
 
   const verifyFinish = (fin, expectedFrames) => {
     if (fin.fatalError) throw new Error(fin.fatalError);
@@ -1207,7 +1227,14 @@ async function runWorkerSlot(slotId) {
     const rawLine = cmdQueue.shift();
     let cmd;
     try { cmd = JSON.parse(rawLine); } catch { continue; }
-    if (!cmd || cmd.type === 'shutdown') break;
+    if (!cmd || cmd.type === 'shutdown') {
+      if (cmd && cmd.detachCleanup) {
+        detachCleanupRequest = {
+          tmpDir: typeof cmd.tmpDir === 'string' ? cmd.tmpDir : ''
+        };
+      }
+      break;
+    }
     if (cmd.type === 'navigate') {
       const nextUrl = String(cmd.url || '');
       const nextSeekMode = String(cmd.seekMode || 'auto');
@@ -1598,7 +1625,9 @@ async function runWorkerSlot(slotId) {
   try { sock.end(); } catch {}
   await waitActiveTexturesDrained(250);
   releaseAllActiveTextures('persistentShutdown');
-  try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+  if (!detachCleanupRequest) {
+    try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+  }
   // Skip slow executeJavaScript + BrowserWindow teardown; app.exit(0) runs immediately after slots finish.
   try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
   nativeVideoHandlers.delete(wc.id);
@@ -1617,6 +1646,27 @@ app.whenReady().then(async () => {
       : [typeof cfg.workerId === 'number' ? cfg.workerId : 0];
     await Promise.all(workerIds.map((id) => runWorkerSlot(id)));
     globalClosing = true;
+    if (detachCleanupRequest) {
+      try { fs.rmSync(cfgPath, { force: true }); } catch {}
+      const lockToken = cfg.cacheLockRand ? `${process.pid}:${cfg.cacheLockRand}` : '';
+      const nodeBin = cfg.nodeExecPath || 'node';
+      try {
+        const cleaner = spawn(
+          nodeBin,
+          [
+            path.join(__dirname, 'detach-cleanup.cjs'),
+            String(process.pid),
+            cfg.userDataDir || '',
+            cfgPath,
+            detachCleanupRequest.tmpDir || '',
+            cfg.cacheLockPath || '',
+            lockToken
+          ],
+          { detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        cleaner.unref();
+      } catch {}
+    }
     app.exit(0);
   } catch (err) {
     await failAndExit(err);

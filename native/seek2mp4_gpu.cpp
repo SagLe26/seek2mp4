@@ -41,6 +41,7 @@
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -88,6 +89,17 @@ typedef napi_status (*fn_napi_call_function)(napi_env, napi_value, napi_value, s
 typedef napi_status (*fn_napi_create_threadsafe_function)(napi_env, napi_value, napi_value, napi_value, size_t, size_t, void*, napi_finalize, void*, napi_threadsafe_function_call_js, napi_threadsafe_function*);
 typedef napi_status (*fn_napi_call_threadsafe_function)(napi_threadsafe_function, void*, napi_threadsafe_function_call_mode);
 typedef napi_status (*fn_napi_release_threadsafe_function)(napi_threadsafe_function, napi_threadsafe_function_release_mode);
+typedef struct napi_deferred__* napi_deferred;
+typedef struct napi_async_work__* napi_async_work;
+typedef void (*napi_async_execute_callback)(napi_env env, void* data);
+typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void* data);
+typedef napi_status (*fn_napi_create_promise)(napi_env, napi_deferred*, napi_value*);
+typedef napi_status (*fn_napi_resolve_deferred)(napi_env, napi_deferred, napi_value);
+typedef napi_status (*fn_napi_reject_deferred)(napi_env, napi_deferred, napi_value);
+typedef napi_status (*fn_napi_create_error)(napi_env, napi_value, napi_value, napi_value*);
+typedef napi_status (*fn_napi_create_async_work)(napi_env, napi_value, napi_value, napi_async_execute_callback, napi_async_complete_callback, void*, napi_async_work*);
+typedef napi_status (*fn_napi_delete_async_work)(napi_env, napi_async_work);
+typedef napi_status (*fn_napi_queue_async_work)(napi_env, napi_async_work);
 
 static fn_napi_create_function p_create_function;
 static fn_napi_set_named_property p_set_named_property;
@@ -116,6 +128,13 @@ static fn_napi_call_function p_call_function;
 static fn_napi_create_threadsafe_function p_create_tsfn;
 static fn_napi_call_threadsafe_function p_call_tsfn;
 static fn_napi_release_threadsafe_function p_release_tsfn;
+static fn_napi_create_promise p_create_promise;
+static fn_napi_resolve_deferred p_resolve_deferred;
+static fn_napi_reject_deferred p_reject_deferred;
+static fn_napi_create_error p_create_error;
+static fn_napi_create_async_work p_create_async_work;
+static fn_napi_delete_async_work p_delete_async_work;
+static fn_napi_queue_async_work p_queue_async_work;
 
 static void set_thread_name(const wchar_t* name) {
   typedef HRESULT (WINAPI *PFN_SetThreadDescription)(HANDLE, PCWSTR);
@@ -936,9 +955,8 @@ struct GpuCaps {
 };
 
 struct SharedGpu {
+  std::mutex initMtx; // Protects shared adapter info and lazy NVENC/NVOF DLL loading across threads
   bool ready = false;
-  ID3D11Device* probeDev = nullptr;
-  ID3D11DeviceContext* probeCtx = nullptr;
 
   HMODULE nvDll = nullptr;
   bool nvApiLoaded = false;
@@ -969,6 +987,7 @@ struct SharedGpu {
   }
 
   bool ensureNvencApi() {
+    std::lock_guard<std::mutex> lk(initMtx);
     if (nvApiLoaded) return true;
     nvDll = LoadLibraryW(L"nvEncodeAPI64.dll");
     if (!nvDll) return false;
@@ -982,6 +1001,7 @@ struct SharedGpu {
   }
 
   bool ensureNvofApi(ID3D11Device* devForProbe = nullptr, ID3D11DeviceContext* ctxForProbe = nullptr) {
+    std::lock_guard<std::mutex> lk(initMtx);
     if (nvofChecked) return nvofApiLoaded && nvofHwSupported;
     nvofChecked = true;
     nvofDll = LoadLibraryW(L"nvofapi64.dll");
@@ -1003,11 +1023,10 @@ struct SharedGpu {
       }
     }
     if (!nvofApiLoaded) return false;
-    ID3D11Device* d = devForProbe ? devForProbe : probeDev;
-    ID3D11DeviceContext* c = ctxForProbe ? ctxForProbe : probeCtx;
-    if (d && c) {
+    if (devForProbe && ctxForProbe) {
+      std::lock_guard<std::mutex> oflk(nvofMtx);
       NvOFHandle probe = nullptr;
-      if (nvofFn.nvCreateOpticalFlowD3D11(d, c, &probe) == NV_OF_SUCCESS && probe) {
+      if (nvofFn.nvCreateOpticalFlowD3D11(devForProbe, ctxForProbe, &probe) == NV_OF_SUCCESS && probe) {
         nvofFn.nvOFDestroy(probe);
         nvofHwSupported = true;
       }
@@ -1015,16 +1034,12 @@ struct SharedGpu {
     return nvofApiLoaded && nvofHwSupported;
   }
 
-  bool ensureInit(std::string& errOut) {
-    if (ready) return true;
-    D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
-    D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
-                                   D3D11_SDK_VERSION, &probeDev, &flOut, &probeCtx);
-    if (FAILED(hr) || !probeDev) { errOut = "D3D11CreateDevice failed"; return false; }
-
+  void populateAdapterInfoFromDevice(ID3D11Device* dev) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> lk(initMtx);
+    if (ready && !gpuRenderer.empty()) return;
     IDXGIDevice* dxgiDev = nullptr;
-    if (SUCCEEDED(probeDev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
       IDXGIAdapter* adapter = nullptr;
       if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
         DXGI_ADAPTER_DESC ad = {};
@@ -1042,24 +1057,149 @@ struct SharedGpu {
       dxgiDev->Release();
     }
     if (gpuRenderer.empty()) gpuRenderer = "D3D11 Native Hardware GPU";
-    ensureNvencApi();
     ready = true;
+  }
+
+  std::string getRendererName() {
+    std::lock_guard<std::mutex> lk(initMtx);
+    return gpuRenderer;
+  }
+
+  bool probeHardwareD3D11() {
+    {
+      std::lock_guard<std::mutex> lk(initMtx);
+      if (ready) return true;
+    }
+    D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ID3D11Device* tmpDev = nullptr;
+    ID3D11DeviceContext* tmpCtx = nullptr;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
+                                   D3D11_SDK_VERSION, &tmpDev, &flOut, &tmpCtx);
+    if (FAILED(hr) || !tmpDev) return false;
+    populateAdapterInfoFromDevice(tmpDev);
+    if (tmpCtx) tmpCtx->Release();
+    tmpDev->Release();
     return true;
+  }
+
+  static std::string queryFastFingerprint() {
+    std::vector<std::string> parts;
+    IDXGIFactory1* fac = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
+      std::vector<std::string> dxgiEntries;
+      for (UINT idx = 0; ; idx++) {
+        IDXGIAdapter1* ad = nullptr;
+        if (fac->EnumAdapters1(idx, &ad) == DXGI_ERROR_NOT_FOUND || !ad) break;
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+          char nameBuf[256] = {};
+          WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf), nullptr, nullptr);
+          char line[384] = {};
+          snprintf(line, sizeof(line), "dxgi:%04x:%04x:%08x:%02x:%llu:%s",
+                   (unsigned)desc.VendorId, (unsigned)desc.DeviceId, (unsigned)desc.SubSysId,
+                   (unsigned)desc.Revision, (unsigned long long)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL)),
+                   nameBuf);
+          dxgiEntries.push_back(line);
+        }
+        ad->Release();
+      }
+      fac->Release();
+      std::sort(dxgiEntries.begin(), dxgiEntries.end());
+      for (const auto& s : dxgiEntries) parts.push_back(s);
+    }
+
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, KEY_READ, &hClass) == ERROR_SUCCESS && hClass) {
+      std::vector<std::string> regEntries;
+      wchar_t subName[128] = {};
+      for (DWORD idx = 0; ; idx++) {
+        DWORD subLen = 128;
+        if (RegEnumKeyExW(hClass, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hClass, subName, 0, KEY_READ, &hSub) != ERROR_SUCCESS || !hSub) continue;
+        auto readStr = [&](const wchar_t* valName) -> std::string {
+          wchar_t buf[256] = {};
+          DWORD type = 0, cb = sizeof(buf);
+          if (RegQueryValueExW(hSub, valName, nullptr, &type, (LPBYTE)buf, &cb) == ERROR_SUCCESS && type == REG_SZ) {
+            char out[512] = {};
+            WideCharToMultiByte(CP_UTF8, 0, buf, -1, out, sizeof(out), nullptr, nullptr);
+            return out;
+          }
+          return "";
+        };
+        std::string devId = readStr(L"MatchingDeviceId");
+        std::string drvVer = readStr(L"DriverVersion");
+        std::string drvDesc = readStr(L"DriverDesc");
+        RegCloseKey(hSub);
+        if (!drvVer.empty() || !devId.empty()) {
+          std::string lowId = devId;
+          for (char& ch : lowId) ch = (char)tolower((unsigned char)ch);
+          regEntries.push_back("reg:" + lowId + "|" + drvVer + "|" + drvDesc);
+        }
+      }
+      RegCloseKey(hClass);
+      std::sort(regEntries.begin(), regEntries.end());
+      for (const auto& s : regEntries) parts.push_back(s);
+    }
+
+    wchar_t sysDir[MAX_PATH] = {};
+    UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen > 0 && sysLen < MAX_PATH - 32) {
+      const wchar_t* dlls[] = { L"nvEncodeAPI64.dll", L"nvofapi64.dll" };
+      for (const wchar_t* dll : dlls) {
+        std::wstring full = std::wstring(sysDir) + L"\\" + dll;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        char dllUtf8[64] = {};
+        WideCharToMultiByte(CP_UTF8, 0, dll, -1, dllUtf8, sizeof(dllUtf8), nullptr, nullptr);
+        if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) {
+          uint64_t sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+          uint64_t mt = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+          char line[160] = {};
+          snprintf(line, sizeof(line), "dll:%s:%llu:%llu", dllUtf8, (unsigned long long)sz, (unsigned long long)mt);
+          parts.push_back(line);
+        } else {
+          parts.push_back(std::string("dll:") + dllUtf8 + ":missing");
+        }
+      }
+    }
+
+    std::string joined;
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (i > 0) joined += "\n";
+      joined += parts[i];
+    }
+    return joined;
   }
 
   GpuCaps queryCapabilities() {
     GpuCaps caps;
-    std::string initErr;
-    bool d3dOk = ensureInit(initErr);
-    caps.gpuRenderer = d3dOk ? gpuRenderer : "";
-    caps.vramMiB = d3dOk ? adapterVramMiB : 0;
+    D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
+    D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ID3D11Device* tmpDev = nullptr;
+    ID3D11DeviceContext* tmpCtx = nullptr;
+    bool d3dOk = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
+                                             D3D11_SDK_VERSION, &tmpDev, &flOut, &tmpCtx)) && tmpDev;
+    if (d3dOk) populateAdapterInfoFromDevice(tmpDev);
+    {
+      std::lock_guard<std::mutex> lk(initMtx);
+      caps.gpuRenderer = d3dOk ? gpuRenderer : "";
+      caps.vramMiB = d3dOk ? adapterVramMiB : 0;
+    }
     caps.physicalCores = detect_physical_cpu_cores();
     caps.nvencAvailable = ensureNvencApi();
-    caps.nvofAvailable = d3dOk ? ensureNvofApi() : false;
-    if (nvofApiLoaded && nvofApiVersion > 0) {
-      char vbuf[32] = {};
-      snprintf(vbuf, sizeof(vbuf), "%u.%u", (nvofApiVersion >> 4) & 0xFu, nvofApiVersion & 0xFu);
-      caps.nvofApiVersion = vbuf;
+    caps.nvofAvailable = d3dOk ? ensureNvofApi(tmpDev, tmpCtx) : false;
+    if (tmpCtx) tmpCtx->Release();
+    if (tmpDev) tmpDev->Release();
+    {
+      std::lock_guard<std::mutex> lk(initMtx);
+      if (nvofApiLoaded && nvofApiVersion > 0) {
+        char vbuf[32] = {};
+        snprintf(vbuf, sizeof(vbuf), "%u.%u", (nvofApiVersion >> 4) & 0xFu, nvofApiVersion & 0xFu);
+        caps.nvofApiVersion = vbuf;
+      }
     }
     HMODULE nvml = LoadLibraryW(L"nvml.dll");
     if (nvml) {
@@ -3635,16 +3775,22 @@ static int count_free_staging_slots(Engine* e) {
 }
 
 static std::string format_renderer_label(const Engine* e) {
-  std::string label = gGpu.gpuRenderer;
+  std::string label = gGpu.getRendererName();
   if (e && e->nvofActive) label += " + NVOF";
   if (e && e->nvencActive) label += " + Direct NVENC";
   return label;
 }
 
 static napi_value js_hasNativeNvenc(napi_env env, napi_callback_info) {
-  std::string err;
-  bool ok = gGpu.ensureInit(err) && gGpu.nvApiLoaded;
+  bool ok = gGpu.probeHardwareD3D11() && gGpu.ensureNvencApi();
   napi_value out; p_get_boolean(env, ok, &out); return out;
+}
+
+static napi_value js_getGpuFingerprint(napi_env env, napi_callback_info) {
+  std::string fp = SharedGpu::queryFastFingerprint();
+  napi_value out = nullptr;
+  p_create_string_utf8(env, fp.c_str(), fp.size(), &out);
+  return out;
 }
 
 static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
@@ -3672,59 +3818,64 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
   return out;
 }
 
-static napi_value js_init(napi_env env, napi_callback_info info) {
-  size_t argc = 12; napi_value args[12];
-  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 4) { p_throw_error(env, nullptr, "init requires (W, H, sub, ditherSeed, ...)"); return nullptr; }
-  std::string err;
-  if (!gGpu.ensureInit(err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
-
+struct EngineInitParams {
   int32_t W = 0, H = 0, sub = 1, fps = 60, qp = 11, cols = 1, rows = 1, blurMode = 0, presetMode = 0;
   uint32_t seed = 1701;
   bool wantNvenc = false;
   double shutterD = 0.5;
-  p_get_value_int32(env, args[0], &W);
-  p_get_value_int32(env, args[1], &H);
-  p_get_value_int32(env, args[2], &sub);
-  p_get_value_uint32(env, args[3], &seed);
-  if (argc >= 5) p_get_value_bool(env, args[4], &wantNvenc);
-  if (argc >= 6) p_get_value_int32(env, args[5], &fps);
-  if (argc >= 7) p_get_value_int32(env, args[6], &qp);
-  if (argc >= 8) p_get_value_int32(env, args[7], &cols);
-  if (argc >= 9) p_get_value_int32(env, args[8], &rows);
-  if (argc >= 10) p_get_value_int32(env, args[9], &blurMode);
-  if (argc >= 11 && p_get_value_double) p_get_value_double(env, args[10], &shutterD);
-  if (argc >= 12) p_get_value_int32(env, args[11], &presetMode);
-  if (cols < 1) cols = 1;
-  if (rows < 1) rows = 1;
-  int32_t cells = cols * rows;
+};
 
-  if (W <= 0 || H <= 0 || (W & 1) || (H & 1)) { p_throw_error(env, nullptr, "Invalid even dimensions"); return nullptr; }
-  if (cells > 1 && blurMode == 0 && sub > 1 && (sub % cells) != 0) {
-    p_throw_error(env, nullptr, "Invalid atlas grid"); return nullptr;
+static bool parse_init_params(napi_env env, napi_callback_info info, EngineInitParams& p, std::string& errOut) {
+  size_t argc = 12; napi_value args[12];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 4) { errOut = "init requires (W, H, sub, ditherSeed, ...)"; return false; }
+  p_get_value_int32(env, args[0], &p.W);
+  p_get_value_int32(env, args[1], &p.H);
+  p_get_value_int32(env, args[2], &p.sub);
+  p_get_value_uint32(env, args[3], &p.seed);
+  if (argc >= 5) p_get_value_bool(env, args[4], &p.wantNvenc);
+  if (argc >= 6) p_get_value_int32(env, args[5], &p.fps);
+  if (argc >= 7) p_get_value_int32(env, args[6], &p.qp);
+  if (argc >= 8) p_get_value_int32(env, args[7], &p.cols);
+  if (argc >= 9) p_get_value_int32(env, args[8], &p.rows);
+  if (argc >= 10) p_get_value_int32(env, args[9], &p.blurMode);
+  if (argc >= 11 && p_get_value_double) p_get_value_double(env, args[10], &p.shutterD);
+  if (argc >= 12) p_get_value_int32(env, args[11], &p.presetMode);
+  if (p.cols < 1) p.cols = 1;
+  if (p.rows < 1) p.rows = 1;
+  int32_t cells = p.cols * p.rows;
+  if (p.W <= 0 || p.H <= 0 || (p.W & 1) || (p.H & 1)) { errOut = "Invalid even dimensions"; return false; }
+  if (cells > 1 && p.blurMode == 0 && p.sub > 1 && (p.sub % cells) != 0) {
+    errOut = "Invalid atlas grid"; return false;
   }
+  return true;
+}
 
+static bool init_engine_core(const EngineInitParams& p, std::unique_ptr<Engine>& outEngine, bool& outWantAsyncGpu, std::string& errOut) {
+  int32_t cells = p.cols * p.rows;
   auto e = std::make_unique<Engine>();
-  e->W = W; e->H = H; e->sub = (blurMode == 1) ? 1 : std::max(1, sub);
-  e->ditherSeed = seed;
-  e->fps = std::max(1, fps); e->qp = std::max(0, std::min(51, qp));
-  e->presetMode = std::max(0, std::min(2, presetMode));
-  e->cols = cols; e->rows = rows; e->cells = cells;
-  e->steps = (blurMode == 1 || e->sub == 1) ? 1 : (e->sub / cells);
-  e->shutter = (float)std::max(0.0, std::min(1.0, shutterD));
-  e->yuvBytes = W * H * 3 / 2;
+  e->W = p.W; e->H = p.H; e->sub = (p.blurMode == 1) ? 1 : std::max(1, p.sub);
+  e->ditherSeed = p.seed;
+  e->fps = std::max(1, p.fps); e->qp = std::max(0, std::min(51, p.qp));
+  e->presetMode = std::max(0, std::min(2, p.presetMode));
+  e->cols = p.cols; e->rows = p.rows; e->cells = cells;
+  e->steps = (p.blurMode == 1 || e->sub == 1) ? 1 : (e->sub / cells);
+  e->shutter = (float)std::max(0.0, std::min(1.0, p.shutterD));
+  e->yuvBytes = p.W * p.H * 3 / 2;
   e->yuvBufBytes = (e->yuvBytes + 3) & ~3;
   e->totalWords = e->yuvBufBytes / 4;
 
-  const bool wantAsyncGpu = wantNvenc && resolve_async_gpu(blurMode == 1);
-  if (!e->initEngineDevice(wantAsyncGpu, err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+  const bool wantAsyncGpu = p.wantNvenc && resolve_async_gpu(p.blurMode == 1);
+  outWantAsyncGpu = wantAsyncGpu;
+  if (!e->initEngineDevice(wantAsyncGpu, errOut)) return false;
+  gGpu.populateAdapterInfoFromDevice(e->dev);
 
   D3D11_BUFFER_DESC cbd = {};
   cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
   cbd.ByteWidth = sizeof(AccumParams);
-  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbAccum))) { p_throw_error(env, nullptr, "cbAccum failed"); return nullptr; }
+  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbAccum))) { errOut = "cbAccum failed"; return false; }
   cbd.ByteWidth = sizeof(PackParams);
-  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbPack))) { p_throw_error(env, nullptr, "cbPack failed"); return nullptr; }
+  if (FAILED(e->dev->CreateBuffer(&cbd, nullptr, &e->cbPack))) { errOut = "cbPack failed"; return false; }
 
   D3D11_MAPPED_SUBRESOURCE mapped;
   if (SUCCEEDED(e->ctx->Map(e->cbPack, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -3733,53 +3884,48 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
     e->ctx->Unmap(e->cbPack, 0);
   }
 
-  if (blurMode == 1) {
+  if (p.blurMode == 1) {
     std::string ofErr;
-    if (!e->initNvof(ofErr)) { p_throw_error(env, nullptr, ofErr.c_str()); return nullptr; }
+    if (!e->initNvof(ofErr)) { errOut = ofErr; return false; }
   }
 
   if (e->sub > 1 && !e->nvofActive) {
     D3D11_TEXTURE2D_DESC sd = {};
-    sd.Width = (UINT)W; sd.Height = (UINT)H; sd.MipLevels = 1; sd.ArraySize = 1;
+    sd.Width = (UINT)p.W; sd.Height = (UINT)p.H; sd.MipLevels = 1; sd.ArraySize = 1;
     sd.Format = DXGI_FORMAT_R16G16B16A16_UINT; sd.SampleDesc.Count = 1;
     sd.Usage = D3D11_USAGE_DEFAULT; sd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     if (FAILED(e->dev->CreateTexture2D(&sd, nullptr, &e->sumTex)) ||
         FAILED(e->dev->CreateShaderResourceView(e->sumTex, nullptr, &e->sumSrv)) ||
         FAILED(e->dev->CreateUnorderedAccessView(e->sumTex, nullptr, &e->sumUav))) {
-      p_throw_error(env, nullptr, "sumTex creation failed"); return nullptr;
+      errOut = "sumTex creation failed"; return false;
     }
   }
 
-  if (wantNvenc && gGpu.nvApiLoaded && W >= 145 && H >= 49) {
+  if (p.wantNvenc && gGpu.ensureNvencApi() && p.W >= 145 && p.H >= 49) {
     e->initNvencSession();
-  }
-
-  if (e->nvencActive && wantAsyncGpu && ((e->ctx4 && e->mkFence && e->mkFenceEvent && e->gpuWakeEvent) || (e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba))) {
-    e->asyncGpu = true;
-    e->startGpuThread();
   }
 
   if (!e->nvencActive) {
     D3D11_BUFFER_DESC ybd = {};
     ybd.ByteWidth = (UINT)e->yuvBufBytes; ybd.Usage = D3D11_USAGE_DEFAULT;
     ybd.BindFlags = D3D11_BIND_UNORDERED_ACCESS; ybd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    if (FAILED(e->dev->CreateBuffer(&ybd, nullptr, &e->yuvGpuBuf))) { p_throw_error(env, nullptr, "yuvGpuBuf failed"); return nullptr; }
+    if (FAILED(e->dev->CreateBuffer(&ybd, nullptr, &e->yuvGpuBuf))) { errOut = "yuvGpuBuf failed"; return false; }
     D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
     uavd.Format = DXGI_FORMAT_R32_TYPELESS; uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     uavd.Buffer.NumElements = (UINT)e->totalWords; uavd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    if (FAILED(e->dev->CreateUnorderedAccessView(e->yuvGpuBuf, &uavd, &e->yuvGpuUav))) { p_throw_error(env, nullptr, "yuvGpuUav failed"); return nullptr; }
+    if (FAILED(e->dev->CreateUnorderedAccessView(e->yuvGpuBuf, &uavd, &e->yuvGpuUav))) { errOut = "yuvGpuUav failed"; return false; }
     D3D11_BUFFER_DESC stgd = {};
     stgd.ByteWidth = (UINT)e->yuvBufBytes; stgd.Usage = D3D11_USAGE_STAGING; stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     D3D11_QUERY_DESC qd = {}; qd.Query = D3D11_QUERY_EVENT;
     for (int i = 0; i < STAGING_SLOTS; i++) {
       if (FAILED(e->dev->CreateBuffer(&stgd, nullptr, &e->staging[i].buf)) ||
-          FAILED(e->dev->CreateQuery(&qd, &e->staging[i].query))) { p_throw_error(env, nullptr, "staging ring failed"); return nullptr; }
+          FAILED(e->dev->CreateQuery(&qd, &e->staging[i].query))) { errOut = "staging ring failed"; return false; }
     }
   }
 
   D3D11_QUERY_DESC tqd = {}; tqd.Query = D3D11_QUERY_EVENT;
   for (int i = 0; i < TEX_QUERY_SLOTS; i++) {
-    if (FAILED(e->dev->CreateQuery(&tqd, &e->texQueries[i]))) { p_throw_error(env, nullptr, "texQuery failed"); return nullptr; }
+    if (FAILED(e->dev->CreateQuery(&tqd, &e->texQueries[i]))) { errOut = "texQuery failed"; return false; }
   }
 
   if (cells > 1) {
@@ -3802,6 +3948,15 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
     }
   }
 
+  outEngine = std::move(e);
+  return true;
+}
+
+static napi_value register_engine_js(napi_env env, std::unique_ptr<Engine> e, bool wantAsyncGpu) {
+  if (e->nvencActive && wantAsyncGpu && ((e->ctx4 && e->mkFence && e->mkFenceEvent && e->gpuWakeEvent) || (e->mkDev1 && e->mkCtx && e->mkStgBgra && e->mkStgRgba))) {
+    e->asyncGpu = true;
+    e->startGpuThread();
+  }
   int id = gNextEngineId++;
   int yBytes = e->yuvBytes;
   bool nvActive = e->nvencActive;
@@ -3813,6 +3968,76 @@ static napi_value js_init(napi_env env, napi_callback_info info) {
   set_prop_str(env, out, "gpuRenderer", label.c_str()); set_prop_int(env, out, "yuvBytes", yBytes);
   set_prop_bool(env, out, "nvencActive", nvActive); set_prop_bool(env, out, "nvofActive", ofActive);
   return out;
+}
+
+static napi_value js_init(napi_env env, napi_callback_info info) {
+  EngineInitParams p;
+  std::string err;
+  if (!parse_init_params(env, info, p, err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+  std::unique_ptr<Engine> e;
+  bool wantAsyncGpu = false;
+  if (!init_engine_core(p, e, wantAsyncGpu, err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+  return register_engine_js(env, std::move(e), wantAsyncGpu);
+}
+
+struct AsyncInitJob {
+  EngineInitParams params;
+  napi_deferred deferred = nullptr;
+  napi_async_work work = nullptr;
+  std::unique_ptr<Engine> engine;
+  bool wantAsyncGpu = false;
+  bool ok = false;
+  std::string err;
+};
+
+static void async_init_execute(napi_env, void* data) {
+  auto* job = static_cast<AsyncInitJob*>(data);
+  job->ok = init_engine_core(job->params, job->engine, job->wantAsyncGpu, job->err);
+}
+
+static void async_init_complete(napi_env env, napi_status status, void* data) {
+  std::unique_ptr<AsyncInitJob> job(static_cast<AsyncInitJob*>(data));
+  if (job->work && p_delete_async_work) p_delete_async_work(env, job->work);
+  if (status != 0 || !job->ok || !job->engine) {
+    const std::string msg = !job->err.empty() ? job->err : "async init failed";
+    napi_value msgVal = nullptr, errVal = nullptr;
+    p_create_string_utf8(env, msg.c_str(), msg.size(), &msgVal);
+    p_create_error(env, nullptr, msgVal, &errVal);
+    p_reject_deferred(env, job->deferred, errVal);
+    return;
+  }
+  napi_value out = register_engine_js(env, std::move(job->engine), job->wantAsyncGpu);
+  p_resolve_deferred(env, job->deferred, out);
+}
+
+static napi_value js_initAsync(napi_env env, napi_callback_info info) {
+  if (!p_create_promise || !p_resolve_deferred || !p_reject_deferred || !p_create_error ||
+      !p_create_async_work || !p_delete_async_work || !p_queue_async_work) {
+    p_throw_error(env, nullptr, "N-API async work unavailable");
+    return nullptr;
+  }
+  EngineInitParams p;
+  std::string err;
+  if (!parse_init_params(env, info, p, err)) { p_throw_error(env, nullptr, err.c_str()); return nullptr; }
+
+  auto* job = new AsyncInitJob();
+  job->params = p;
+  napi_value promise = nullptr;
+  if (p_create_promise(env, &job->deferred, &promise) != 0) {
+    delete job;
+    p_throw_error(env, nullptr, "napi_create_promise failed");
+    return nullptr;
+  }
+  napi_value resourceName = nullptr;
+  p_create_string_utf8(env, "seek2mp4_gpu_init", NAPI_AUTO_LENGTH, &resourceName);
+  if (p_create_async_work(env, nullptr, resourceName, async_init_execute, async_init_complete, job, &job->work) != 0 ||
+      p_queue_async_work(env, job->work) != 0) {
+    if (job->work) p_delete_async_work(env, job->work);
+    delete job;
+    p_throw_error(env, nullptr, "napi_queue_async_work failed");
+    return nullptr;
+  }
+  return promise;
 }
 
 static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
@@ -4944,10 +5169,19 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   p_create_tsfn = (fn_napi_create_threadsafe_function)GetProcAddress(host, "napi_create_threadsafe_function");
   p_call_tsfn = (fn_napi_call_threadsafe_function)GetProcAddress(host, "napi_call_threadsafe_function");
   p_release_tsfn = (fn_napi_release_threadsafe_function)GetProcAddress(host, "napi_release_threadsafe_function");
+  p_create_promise = (fn_napi_create_promise)GetProcAddress(host, "napi_create_promise");
+  p_resolve_deferred = (fn_napi_resolve_deferred)GetProcAddress(host, "napi_resolve_deferred");
+  p_reject_deferred = (fn_napi_reject_deferred)GetProcAddress(host, "napi_reject_deferred");
+  p_create_error = (fn_napi_create_error)GetProcAddress(host, "napi_create_error");
+  p_create_async_work = (fn_napi_create_async_work)GetProcAddress(host, "napi_create_async_work");
+  p_delete_async_work = (fn_napi_delete_async_work)GetProcAddress(host, "napi_delete_async_work");
+  p_queue_async_work = (fn_napi_queue_async_work)GetProcAddress(host, "napi_queue_async_work");
 
   export_fn(env, exports, "hasNativeNvenc", js_hasNativeNvenc);
   export_fn(env, exports, "getGpuCapabilities", js_getGpuCapabilities);
+  export_fn(env, exports, "getGpuFingerprint", js_getGpuFingerprint);
   export_fn(env, exports, "init", js_init);
+  export_fn(env, exports, "initAsync", js_initAsync);
   export_fn(env, exports, "beginSegment", js_beginSegment);
   export_fn(env, exports, "processTexture", js_processTexture);
   export_fn(env, exports, "finishNvencSegment", js_finishNvencSegment);

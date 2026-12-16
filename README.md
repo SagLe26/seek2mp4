@@ -52,6 +52,8 @@ Render 3 s of 1080x1920 at 60 fps with 8x motion blur:
 npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
+> **Tip for fast repeated renders / AI agents:** `npx` adds ~0.6 s (+524–619 ms) of launcher overhead on every invocation. Install once (`npm install -g seek2mp4` or `npm install seek2mp4` in your project) and call `seek2mp4` / `.\node_modules\.bin\seek2mp4` directly, or pass `--daemon` when rendering multiple clips.
+
 From Node.js, after `npm install seek2mp4` in your project:
 
 ```js

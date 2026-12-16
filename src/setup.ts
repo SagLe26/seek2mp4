@@ -13,7 +13,7 @@ import {
   resolveElectronBinary,
   resolveFfmpeg
 } from './env.js';
-import { getGpuCapabilities, probeAmf, probeNvenc, probeQsv } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -159,6 +159,51 @@ interface SetupState {
   nvof: boolean;
   ffmpeg: string | null;
   checkedAt: string;
+  /** Hardware/driver fingerprint for reusing cached gpuCaps without a ~230 ms live D3D11/NVENC/NVML probe. */
+  gpuKey?: string;
+  /** Cached output of getGpuCapabilities() from setup (without SEEK2MP4_NVENC_ENGINES override). */
+  gpuCaps?: GpuCapabilities;
+}
+
+function isValidCachedGpuCaps(c: unknown): c is GpuCapabilities {
+  if (!c || typeof c !== 'object') return false;
+  const o = c as Record<string, unknown>;
+  return (
+    typeof o.gpuRenderer === 'string'
+    && typeof o.nvencAvailable === 'boolean'
+    && typeof o.nvencEngines === 'number'
+    && typeof o.nvencEnginesSource === 'string'
+    && typeof o.physicalGpus === 'number'
+    && typeof o.vramMiB === 'number'
+    && typeof o.physicalCores === 'number'
+    && typeof o.nvofAvailable === 'boolean'
+    && typeof o.nvofApiVersion === 'string'
+    && Array.isArray(o.gpus)
+  );
+}
+
+/**
+ * Reads cached GPU capabilities from setup state when version, Electron runtime and hardware/driver
+ * fingerprint all match. Returns null on any mismatch or when SEEK2MP4_GPU_CAPS_CACHE=0.
+ */
+export function readValidatedSetupGpuCaps(): GpuCapabilities | null {
+  if (process.env.SEEK2MP4_GPU_CAPS_CACHE === '0') return null;
+  let state: SetupState;
+  try {
+    state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
+  } catch {
+    return null;
+  }
+  if (state.v !== 1 || state.packageVersion !== packageVersion()) return null;
+  const rt = electronRuntimeStatus();
+  if (!rt.installed || state.electronVersion !== rt.version) return null;
+  if (typeof state.gpuKey !== 'string' || !state.gpuKey || !isValidCachedGpuCaps(state.gpuCaps)) return null;
+  const fp = getGpuFingerprint();
+  if (!fp || fp !== state.gpuKey) return null;
+  return {
+    ...state.gpuCaps,
+    gpus: state.gpuCaps.gpus.map((g) => ({ ...g }))
+  };
 }
 
 // The state lives outside the install folder: `npx github:` reinstalls the package in place and
@@ -277,7 +322,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     checks.push({ id: 'electron', status: 'fail', summary: 'Electron runtime could not be downloaded', detail: errorMessage(err) });
   }
 
-  const caps = getGpuCapabilities();
+  const caps = getGpuCapabilities({ live: true });
+  const gpuKey = getGpuFingerprint({ fresh: true });
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
   if (electronBin) {
@@ -379,13 +425,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       nvenc: caps.nvencAvailable,
       nvof: caps.nvofAvailable,
       ffmpeg: ffmpegBin,
-      checkedAt: new Date().toISOString()
+      checkedAt: new Date().toISOString(),
+      ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {})
     };
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
     } catch {}
   } else {
+    invalidateGpuCapsCache();
     try { fs.rmSync(statePath, { force: true }); } catch {}
   }
   return { ok, checks, statePath };
@@ -438,9 +486,22 @@ export function checkSetup(options: { gpu?: boolean } = {}): void {
   const rt = electronRuntimeStatus();
   if (!rt.installed) return fail('The Electron runtime is missing.');
   if (state.electronVersion !== rt.version) return fail('The Electron runtime changed since the last setup.');
-  // The GPU comparison loads the native addon (~200 ms the first time in a process). render()
-  // loads it anyway, so it is nearly free there; daemon renders skip it to keep the RPC fast.
   if (options.gpu === false) return;
-  const now = getGpuCapabilities().gpus.map((g) => g.name).filter(Boolean);
+  if (
+    process.env.SEEK2MP4_GPU_CAPS_CACHE !== '0'
+    && typeof state.gpuKey === 'string'
+    && state.gpuKey
+    && isValidCachedGpuCaps(state.gpuCaps)
+  ) {
+    const fp = getGpuFingerprint();
+    if (fp && fp === state.gpuKey) {
+      const cachedNames = state.gpuCaps.gpus.map((g) => g.name).filter(Boolean);
+      if (cachedNames.join('|') !== (state.nvidiaGpus || []).join('|')) {
+        return fail('The NVIDIA GPUs changed since the last setup.');
+      }
+      return;
+    }
+  }
+  const now = getGpuCapabilities({ live: true }).gpus.map((g) => g.name).filter(Boolean);
   if (now.join('|') !== (state.nvidiaGpus || []).join('|')) return fail('The NVIDIA GPUs changed since the last setup.');
 }

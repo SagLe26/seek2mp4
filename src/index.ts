@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultQpFor } from './qp.js';
+import { readValidatedSetupGpuCaps } from './setup.js';
 import {
   computePoolTelemetry,
   formatPoolTelemetryLines,
@@ -139,6 +140,8 @@ export interface DefaultWorkersInput {
   encoder: ResolvedEncoder;
   /** Optional segment count upper bound. */
   segments?: number;
+  /** Optional one-shot clip duration in seconds for short-clip worker cap (<=4s: 1, <=8s: 2). */
+  durationSec?: number;
 }
 
 export interface RenderOptions {
@@ -202,6 +205,12 @@ export interface RenderOptions {
   ffmpegPath?: string;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
+  /**
+   * When true, return after the output MP4 is fully written and closed without awaiting Electron's
+   * OS teardown; each worker cleans up its own temp/user-data dir and cache lock after exiting.
+   * Defaults to false for the programmatic API (the one-shot CLI enables it unless SEEK2MP4_DETACH_EXIT=0).
+   */
+  detachShutdown?: boolean;
 }
 
 export interface RenderResult {
@@ -398,12 +407,52 @@ function tryLoadNativeAddonNode(): any {
   }
 }
 
-export function getGpuCapabilities(): GpuCapabilities {
+let memoizedLiveGpuCaps: GpuCapabilities | null = null;
+let memoizedGpuFingerprint: string | null = null;
+
+function applyNvencEnginesEnvOverride(caps: GpuCapabilities): GpuCapabilities {
+  const envRaw = Number(process.env.SEEK2MP4_NVENC_ENGINES);
+  if (Number.isInteger(envRaw) && envRaw >= 1 && envRaw <= 16) {
+    return {
+      ...caps,
+      nvencEngines: envRaw,
+      nvencEnginesSource: 'env',
+      gpus: caps.gpus.map((g) => ({ ...g }))
+    };
+  }
+  return {
+    ...caps,
+    gpus: caps.gpus.map((g) => ({ ...g }))
+  };
+}
+
+/** Lightweight hardware + driver fingerprint (~15 ms cold) used to validate cached setup GPU capabilities. */
+export function getGpuFingerprint(options?: { fresh?: boolean }): string {
+  if (!options?.fresh && memoizedGpuFingerprint !== null) return memoizedGpuFingerprint;
+  const addon = tryLoadNativeAddonNode();
+  if (addon && typeof addon.getGpuFingerprint === 'function') {
+    try {
+      const fp = String(addon.getGpuFingerprint() || '');
+      memoizedGpuFingerprint = fp;
+      return fp;
+    } catch {}
+  }
+  memoizedGpuFingerprint = '';
+  return '';
+}
+
+/** Clears in-process memoized GPU capabilities and fingerprint (used on cache fallback and in tests). */
+export function invalidateGpuCapsCache(): void {
+  memoizedLiveGpuCaps = null;
+  memoizedGpuFingerprint = null;
+}
+
+function probeLiveGpuCapabilities(): GpuCapabilities {
   const addon = tryLoadNativeAddonNode();
   if (addon && typeof addon.getGpuCapabilities === 'function') {
     try {
       const c = addon.getGpuCapabilities();
-      return {
+      const caps: GpuCapabilities = {
         gpuRenderer: String(c.gpuRenderer || ''),
         nvencAvailable: Boolean(c.nvencAvailable),
         nvencEngines: Number(c.nvencEngines) || 0,
@@ -421,15 +470,17 @@ export function getGpuCapabilities(): GpuCapabilities {
         nvofAvailable: Boolean(c.nvofAvailable),
         nvofApiVersion: String(c.nvofApiVersion || '')
       };
+      if (!process.env.SEEK2MP4_NVENC_ENGINES) {
+        memoizedLiveGpuCaps = caps;
+      }
+      return applyNvencEnginesEnvOverride(caps);
     } catch {}
   }
-  const envRaw = Number(process.env.SEEK2MP4_NVENC_ENGINES);
-  const envEngines = Number.isInteger(envRaw) && envRaw >= 1 && envRaw <= 16 ? envRaw : 0;
-  return {
+  const fallback: GpuCapabilities = {
     gpuRenderer: '',
     nvencAvailable: false,
-    nvencEngines: envEngines,
-    nvencEnginesSource: envEngines > 0 ? 'env' : 'none',
+    nvencEngines: 0,
+    nvencEnginesSource: 'none',
     physicalGpus: 0,
     vramMiB: 0,
     physicalCores: 0,
@@ -437,6 +488,24 @@ export function getGpuCapabilities(): GpuCapabilities {
     nvofAvailable: false,
     nvofApiVersion: ''
   };
+  return applyNvencEnginesEnvOverride(fallback);
+}
+
+function resolveGpuCapabilitiesInternal(live: boolean): { caps: GpuCapabilities; fromSetupCache: boolean } {
+  if (!live && process.env.SEEK2MP4_GPU_CAPS_CACHE !== '0') {
+    if (memoizedLiveGpuCaps) {
+      return { caps: applyNvencEnginesEnvOverride(memoizedLiveGpuCaps), fromSetupCache: false };
+    }
+    const cached = readValidatedSetupGpuCaps();
+    if (cached) {
+      return { caps: applyNvencEnginesEnvOverride(cached), fromSetupCache: true };
+    }
+  }
+  return { caps: probeLiveGpuCapabilities(), fromSetupCache: false };
+}
+
+export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilities {
+  return resolveGpuCapabilitiesInternal(Boolean(options?.live)).caps;
 }
 
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
@@ -468,15 +537,31 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     workers = Math.max(minForNvenc, Math.min(maxAutoWorkers, Math.floor(logicalCores / 2)));
   }
 
+  const envNvencRaw = Number(process.env.SEEK2MP4_NVENC_ENGINES);
+  const hasExplicitNvencOverride = Number.isInteger(envNvencRaw) && envNvencRaw >= 1 && envNvencRaw <= 16;
+  if (
+    typeof input.durationSec === 'number'
+    && Number.isFinite(input.durationSec)
+    && input.durationSec > 0
+    && process.env.SEEK2MP4_DURATION_WORKER_CAP !== '0'
+    && !hasExplicitNvencOverride
+  ) {
+    if (input.durationSec <= 4) workers = Math.min(workers, 1);
+    else if (input.durationSec <= 8) workers = Math.min(workers, 2);
+  }
+
   if (typeof input.segments === 'number' && input.segments > 0) {
     workers = Math.min(workers, input.segments);
   }
   return Math.max(1, workers);
 }
 
-function hasNativeNvencFast(): boolean {
+function hasNativeNvencFast(gpuCaps?: GpuCapabilities): boolean {
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return false;
   if (String(process.env.SEEK2MP4_NVENC || '').toLowerCase() === 'ffmpeg') return false;
+  if (gpuCaps) {
+    return gpuCaps.nvencAvailable && getNativeDirectAddon() !== null;
+  }
   const addon = tryLoadNativeAddonNode();
   return Boolean(addon && typeof addon.hasNativeNvenc === 'function' && addon.hasNativeNvenc());
 }
@@ -832,19 +917,19 @@ function getNativeDirectAddon(): NativeDirectAddon | null {
   return null;
 }
 
-function shouldUseDirectStream(encoder: ResolvedEncoder): boolean {
+function shouldUseDirectStream(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
   if (encoder !== 'nvenc') return false;
-  if (!hasNativeNvencFast()) return false;
+  if (!hasNativeNvencFast(gpuCaps)) return false;
   const ov = String(process.env.SEEK2MP4_MUX || '').toLowerCase();
   if (ov === 'ffmpeg' || ov === 'memory') return false;
   return getNativeDirectAddon() !== null;
 }
 
-function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number): boolean {
+function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number, gpuCaps?: GpuCapabilities): boolean {
   if (encoder !== 'nvenc') return false;
-  if (!hasNativeNvencFast()) return false;
+  if (!hasNativeNvencFast(gpuCaps)) return false;
   if (String(process.env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
-  if (shouldUseDirectStream(encoder)) return true;
+  if (shouldUseDirectStream(encoder, gpuCaps)) return true;
   const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
   const estMb = (totalFrames * width * height) / (1920 * 1080 * 12);
   return estMb <= ramLimitMb;
@@ -1120,6 +1205,22 @@ async function muxOutput(params: {
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
+function isWorkerGpuMismatchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { code?: unknown }).code === 'GPU_MISMATCH') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /GPU_MISMATCH|requires the native D3D11 addon|Optical Flow|NVOF|No usable hardware GPU|D3D11CreateDevice|NVENC/i.test(msg);
+}
+
+function removeNonWorkerTmpEntries(tmpDir: string): void {
+  try {
+    for (const ent of fs.readdirSync(tmpDir)) {
+      if (ent.startsWith('electron-') || /^cfg-.*\.json$/i.test(ent)) continue;
+      try { fs.rmSync(path.join(tmpDir, ent), { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
+}
+
 function resolveRuntimeConfig(opts: {
   width: number;
   height: number;
@@ -1134,6 +1235,8 @@ function resolveRuntimeConfig(opts: {
   crf?: number;
   ffmpegPath?: string;
   estimatedFrames?: number;
+  durationSec?: number;
+  liveGpuProbe?: boolean;
 }) {
   const blurMode: BlurMode = opts.blurMode ?? 'subframe';
   const subframes = blurMode === 'optical-flow' ? 1 : (opts.subframes ?? 1);
@@ -1143,10 +1246,13 @@ function resolveRuntimeConfig(opts: {
 
   let ffmpegBin = opts.ffmpegPath ? resolveFfmpeg(opts.ffmpegPath) : '';
 
-  const gpuCaps = getGpuCapabilities();
+  let { caps: gpuCaps, fromSetupCache: usedCachedGpuCaps } = resolveGpuCapabilitiesInternal(Boolean(opts.liveGpuProbe));
   if (blurMode === 'optical-flow') {
     if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') {
       throw new Error('blurMode "optical-flow" (--nvof) requires the native D3D11 backend (unset SEEK2MP4_BACKEND=webgl).');
+    }
+    if (!gpuCaps.nvofAvailable && usedCachedGpuCaps) {
+      ({ caps: gpuCaps, fromSetupCache: usedCachedGpuCaps } = resolveGpuCapabilitiesInternal(true));
     }
     if (!gpuCaps.nvofAvailable) {
       throw new Error('blurMode "optical-flow" (--nvof) requires an NVIDIA Turing+ GPU with nvofapi64.dll (NVOF unavailable on this machine).');
@@ -1159,7 +1265,7 @@ function resolveRuntimeConfig(opts: {
     return ffmpegBin;
   };
   const resolvedEnc = resolveEncoderChoice(encChoice, {
-    hasNativeNvenc: () => hasNativeNvencFast(),
+    hasNativeNvenc: () => hasNativeNvencFast(gpuCaps),
     probeNvenc: () => probeNvenc(ensureFfmpeg()),
     probeQsv: () => probeQsv(ensureFfmpeg()),
     probeAmf: () => probeAmf(ensureFfmpeg())
@@ -1169,7 +1275,7 @@ function resolveRuntimeConfig(opts: {
   const qp = opts.qp ?? defaultQpFor(encoder);
 
   const estFrames = opts.estimatedFrames ?? Math.round(opts.fps * 15);
-  const canMemoryMux = shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames);
+  const canMemoryMux = shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames, gpuCaps);
   if (!canMemoryMux && !ffmpegBin) {
     ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
   }
@@ -1180,11 +1286,12 @@ function resolveRuntimeConfig(opts: {
     logicalCores: os.cpus().length,
     vramMiB: gpuCaps.vramMiB,
     nvencEngines: detectedNvencEngines,
-    encoder
+    encoder,
+    durationSec: opts.durationSec
   });
   const requestedWorkers = opts.workers ?? defaultWorkers;
 
-  return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers };
+  return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, gpuCaps, usedCachedGpuCaps };
 }
 
 /** Chromium switches for a render: GPU raster, plus Skia Graphite when asked for. */
@@ -1226,113 +1333,140 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
-  const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
-  const useDirect = shouldUseDirectStream(rc.encoder);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers);
-  const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
   const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration);
-
   const outPath = path.resolve(options.output);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
-  try {
-    const { totalFrames, segments } = buildSegments({
-      duration: options.duration, fps: options.fps, segmentSeconds,
-      autoWorkers: options.segmentSeconds === 'auto' ? rc.requestedWorkers : undefined,
-      blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
-      width: options.width, height: options.height, encoder: rc.encoder,
-      preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
+  const wantDetach = Boolean(options.detachShutdown) && process.env.SEEK2MP4_DETACH_EXIT !== '0';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rc = resolveRuntimeConfig({
+      ...options,
+      estimatedFrames: totalFramesEst,
+      durationSec: options.duration,
+      liveGpuProbe: attempt > 0
     });
-
-    const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
-    const jobTag = crypto.randomBytes(6).toString('hex');
-    let reserveBytes = 0;
-    let directStream: DirectStreamConfig | undefined;
-
-    if (useDirect) {
-      reserveBytes = computeFaststartReserve({
-        totalFrames, segmentCount: segments.length,
-        audioSamples: audioTrack?.sampleSizes.length,
-        audioStsdBytes: audioTrack?.stsdBox.length,
-        audioSttsEntries: audioTrack?.sttsEntries.length
-      });
-      prepareDirectMp4File(outPath, reserveBytes);
-      const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
-      const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
-      directStream = {
-        mode: 'direct-file', outputPath: outPath, reserveBytes,
-        shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: tmpDir,
-        maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
-      };
-    }
-
-    let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
+    const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
+    const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers);
+    const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
+    let detached = false;
     try {
-      poolResult = await runWorkerPool({
-        electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
-        compositeTransforms: options.compositeTransforms !== false,
-        blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
-        tmpDir, segments, directStream,
-        onProgress: options.onProgress, signal: options.signal
+      const { totalFrames, segments } = buildSegments({
+        duration: options.duration, fps: options.fps, segmentSeconds,
+        autoWorkers: options.segmentSeconds === 'auto' ? rc.requestedWorkers : undefined,
+        blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
+        width: options.width, height: options.height, encoder: rc.encoder,
+        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
       });
-    } catch (err) {
-      if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
-      if (err instanceof Error && /stream stalled/.test(err.message) && effectiveWorkers > 1) {
-        err.message += `\nThe GPU may be overloaded by ${effectiveWorkers} parallel workers. `
-          + `Retry with fewer, e.g. --workers ${Math.max(1, Math.floor(effectiveWorkers / 2))} (workers in the API).`;
-      }
-      throw err;
-    }
 
-    let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
-    let muxErr: unknown = null;
-    try {
-      if (directStream?.mode === 'direct-file' && poolResult.directSegments.every((s) => Boolean(s))) {
-        muxRes = finalizeDirectMp4({
-          directSegments: poolResult.directSegments,
-          headLastSegIndex: poolResult.headLastSegIndex,
-          headEndOffset: poolResult.headEndOffset,
-          reserveBytes,
-          width: options.width, height: options.height, fps: options.fps,
-          outputPath: outPath, audioTrack
+      const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
+      const jobTag = crypto.randomBytes(6).toString('hex');
+      let reserveBytes = 0;
+      let directStream: DirectStreamConfig | undefined;
+
+      if (useDirect) {
+        reserveBytes = computeFaststartReserve({
+          totalFrames, segmentCount: segments.length,
+          audioSamples: audioTrack?.sampleSizes.length,
+          audioStsdBytes: audioTrack?.stsdBox.length,
+          audioSttsEntries: audioTrack?.sttsEntries.length
         });
+        prepareDirectMp4File(outPath, reserveBytes);
+        const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
+        const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
+        directStream = {
+          mode: 'direct-file', outputPath: outPath, reserveBytes,
+          shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: tmpDir,
+          maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
+        };
+      }
+
+      const verifyCachedGpu = rc.usedCachedGpuCaps && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+      let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
+      try {
+        poolResult = await runWorkerPool({
+          electronBin, url, width: options.width, height: options.height, fps: options.fps,
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+          compositeTransforms: options.compositeTransforms !== false,
+          blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
+          tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
+          expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
+          expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
+          onProgress: options.onProgress, signal: options.signal
+        });
+      } catch (err) {
+        if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
+        if (attempt === 0 && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
+          invalidateGpuCapsCache();
+          getGpuCapabilities({ live: true });
+          continue;
+        }
+        if (err instanceof Error && /stream stalled/.test(err.message) && effectiveWorkers > 1) {
+          err.message += `\nThe GPU may be overloaded by ${effectiveWorkers} parallel workers. `
+            + `Retry with fewer, e.g. --workers ${Math.max(1, Math.floor(effectiveWorkers / 2))} (workers in the API).`;
+        }
+        throw err;
+      }
+
+      let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
+      let muxErr: unknown = null;
+      try {
+        if (directStream?.mode === 'direct-file' && poolResult.directSegments.every((s) => Boolean(s))) {
+          muxRes = finalizeDirectMp4({
+            directSegments: poolResult.directSegments,
+            headLastSegIndex: poolResult.headLastSegIndex,
+            headEndOffset: poolResult.headEndOffset,
+            reserveBytes,
+            width: options.width, height: options.height, fps: options.fps,
+            outputPath: outPath, audioTrack
+          });
+        } else {
+          muxRes = await muxOutput({
+            avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
+            width: options.width, height: options.height, fps: options.fps,
+            durationSec: totalFrames / options.fps, audioTrack,
+            outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
+          });
+        }
+      } catch (err) {
+        muxErr = err;
+      }
+
+      if (!muxErr && wantDetach) {
+        removeNonWorkerTmpEntries(tmpDir);
+        await poolResult.detachShutdown(tmpDir);
+        detached = true;
       } else {
-        muxRes = await muxOutput({
-          avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
-          width: options.width, height: options.height, fps: options.fps,
-          durationSec: totalFrames / options.fps, audioTrack,
-          outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
-        });
+        await poolResult.finishShutdown();
       }
-    } catch (err) {
-      muxErr = err;
-    }
-    await poolResult.finishShutdown();
-    if (muxErr) throw muxErr;
+      if (muxErr) throw muxErr;
 
-    return {
-      frames: totalFrames,
-      wallMs: Math.round(performance.now() - tStart),
-      outputBytes: muxRes!.outputBytes,
-      encoder: rc.encoder,
-      blurMode: rc.blurMode,
-      muxer: muxRes!.muxer,
-      muxMs: muxRes!.muxMs,
-      nvencEngines: rc.detectedNvencEngines,
-      segments: segments.length,
-      workers: effectiveWorkers,
-      audio: Boolean(audioTrack),
-      ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
-      gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
-      segmentStats: poolResult.stats,
-      poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers)
-    };
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      return {
+        frames: totalFrames,
+        wallMs: Math.round(performance.now() - tStart),
+        outputBytes: muxRes!.outputBytes,
+        encoder: rc.encoder,
+        blurMode: rc.blurMode,
+        muxer: muxRes!.muxer,
+        muxMs: muxRes!.muxMs,
+        nvencEngines: rc.detectedNvencEngines,
+        segments: segments.length,
+        workers: effectiveWorkers,
+        audio: Boolean(audioTrack),
+        ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
+        gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
+        segmentStats: poolResult.stats,
+        poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers)
+      };
+    } finally {
+      if (!detached) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      }
+    }
   }
+  throw new Error('Render failed after GPU capability fallback retry.');
 }
 
 export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
@@ -1347,7 +1481,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     }
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
-    if (!shouldUseDirectStream(rc.encoder)) {
+    if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
       throw new Error('renderStream() requires the native D3D11 Direct NVENC engine (NVIDIA GPU without SEEK2MP4_MUX=ffmpeg / --encoder x264).');
     }
     await ensureElectronRuntime();
@@ -1438,25 +1572,47 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
-  const rc = resolveRuntimeConfig(options);
+  let rc = resolveRuntimeConfig(options);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-warm-'));
+  let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-warm-'));
   let jobCounter = 0;
   let closed = false;
   let pool: PersistentPool;
   try {
+    const verifyCachedGpu = rc.usedCachedGpuCaps && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
+      expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
+      expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
       tmpDir, waitReady: true
     });
   } catch (err) {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-    throw err;
+    if (rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
+      invalidateGpuCapsCache();
+      rc = resolveRuntimeConfig({ ...options, liveGpuProbe: true });
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-warm-'));
+      try {
+        pool = await createPersistentPool({
+          electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+          compositeTransforms: options.compositeTransforms !== false,
+          blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
+          tmpDir, waitReady: true
+        });
+      } catch (retryErr) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
   }
 
   let activeUrl = initialUrl;
@@ -1487,9 +1643,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
 
       if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
-      const useDirect = shouldUseDirectStream(rc.encoder);
+      const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
       if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.');
-      const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst);
+      const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
@@ -1596,7 +1752,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
         }
         const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, true);
-        if (!shouldUseDirectStream(rc.encoder)) {
+        if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
           throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.');
         }
         const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;

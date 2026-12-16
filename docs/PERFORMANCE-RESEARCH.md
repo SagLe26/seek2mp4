@@ -1036,6 +1036,54 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
   - Ngoài ra cũng bác bỏ: 4 segment đều `1,5 s` ở `w=4` (`c-threejs +4,0%`, `e-pixi +5,7%`, `g-canvas-particles +4,6%`, dung lượng DOM phình `a-gsap +6,69%`, `b-react-framer +16,89%`, `i-slides-timers +31,91%`), hạ `paintRate` ở `w=2`, cướp việc hợp tác VT (`outMode=4` chậm `a-gsap +19,8%`, `i-slides-timers +19,3%`), và bỏ qua `resetCompositorForNextSegment` trên `firstSegment` (gây flake rewind `step 140→138` trên `e-pixi` lạnh `w=4` trong khi chỉ tiết kiệm `0–3 ms` khi đã có nối tiếp ấm).
 - **Kiểm lại của orchestrator sau vòng 37:** A/B xen kẽ `bench --warm 3`, 4 worker, 6 s (GPU nền ~34% do trình duyệt), bật so với tắt (`SEEK2MP4_VT_FAST_FF=0 SEEK2MP4_VT_SCHED=0`): `c-threejs` `0,54–0,63` so với `0,70–0,72 s`, `e-pixi` `0,60–0,68` so với `0,72–0,75 s`, `g-canvas-particles` `0,47–0,48` so với `0,58–0,60 s`. Bộ test pass 106/106, không còn Electron sót lại. Đã xác nhận pool cố định kích thước theo renderer và so URL đầy đủ, nên chế độ worker ấm chạy tiếp segment k+1 không bị dùng nhầm khi đổi kích thước hay query.
 
+### Vòng 38 — Cắt chi phí khởi động/tắt cố định trên render CLI một lần (`dom-motion` 3 s `1.621 → 850 ms` −47,6%, `a-gsap` 3 s `1.619 → 863 ms` −46,7%, `motion-dom` 3 s −41,1%, trùng byte 100% với HEAD)
+
+- **Phân rã chi phí lạnh trên HEAD (`31c4293`, RTX 3060 Laptop, `node dist/cli.js` 1080p60):**
+  - Với clip AI 6 s lạnh (`1.950–2.127 ms`), chỉ **480–550 ms (23–26%)** là vẽ/mã hoá frame thật; **74–77%** (và **81–83%** ở clip 3 s) là chi phí cố định từ 5 nút thắt cụ thể:
+    1. **Lỗi không huỷ `setTimeout(400)` trong `src/pool.ts` `close()`:** `Promise.race([allProcsClose, setTimeout(400)])` không gọi `clearTimeout` hay `.unref()`, giữ tiến trình Node sống thừa `+108–139 ms` sau khi `render()` xong.
+    2. **Gọi lặp `getGpuCapabilities()` ở Node cha (`src/setup.ts` + `src/index.ts`):** `checkSetup()` + `resolveRuntimeConfig()` nạp `seek2mp4_gpu.node`, tạo `D3D11CreateDevice`, nạp `nvEncodeAPI64.dll` + `nvofapi64.dll` + `nvml.dll` tốn **~232 ms** mỗi lần chạy CLI.
+    3. **Khởi tạo thừa tiến trình Electron ở clip ngắn (`src/index.ts`):** mỗi worker thêm tốn ~150–200 ms tuần tự hoá khoá driver NVIDIA D3D11/NVENC (`addon.init()` tăng `230 → 328 → 348 → 435 ms`).
+    4. **Chờ tắt OS của Electron sau khi `out.mp4` đã ghi xong (`src/pool.ts` / `src/cli.ts`):** `finishShutdown()` chặn thêm **217–399 ms** dù `finalizeDirectMp4()` đã đóng file MP4 hoàn chỉnh.
+    5. **`addon.init()` đồng bộ khoá main thread Electron khi `loadURL` (`electron/worker.cjs` + `native/seek2mp4_gpu.cpp`):** tạo tới 2 device D3D11 (`probeDev` dư + `e->dev`) và chặn IPC Browser trong `250–660 ms`, chỉ chồng lấp được `4–27 ms` với `loadURL`.
+- **Các thay đổi đã đưa vào nhánh mặc định (trùng byte 100% với HEAD `31c4293` ở cùng số worker và `w1 == w2 == w4` trên toàn bộ trang tất định):**
+  1. **Huỷ + `.unref()` bộ đếm 400 ms trong `pool.close()` (`src/pool.ts`).**
+  2. **Lưu đệm `gpuCaps` kèm dấu vân tay phần cứng/driver (`gpuKey`) trong trạng thái `setup` (`src/setup.ts`, `src/index.ts`, `native/seek2mp4_gpu.cpp`, cờ thoát `SEEK2MP4_GPU_CAPS_CACHE=0`):**
+     - `getGpuFingerprint()` đọc nhanh (~15 ms lạnh so với ~268 ms của `getGpuCapabilities()`, không tạo D3D11 device hay nạp NVENC/NVOF/NVML) gồm PCI device ID các adapter DXGI phần cứng đang hoạt động, `DriverVersion` + `MatchingDeviceId` trong Registry lớp hiển thị, và kích thước/mtime `nvEncodeAPI64.dll` + `nvofapi64.dll`.
+     - `checkSetup()` và `resolveRuntimeConfig()` tái sử dụng `gpuCaps` đã lưu khi khớp phiên bản `seek2mp4`/Electron/`gpuKey`, ghi nhớ live probe trong tiến trình (vẫn áp dụng động `SEEK2MP4_NVENC_ENGINES`), và tự động rơi về live probe + thử lại 1 lần nếu worker báo `GPU_MISMATCH` (không làm lỗi render).
+  3. **Giới hạn worker mặc định theo độ dài cho `render()` một lần khi bỏ qua `--workers` (`src/index.ts`, cờ thoát `SEEK2MP4_DURATION_WORKER_CAP=0`):**
+     - `<= 4 s → 1`, `<= 8 s → 2`, `> 8 s → mặc định phần cứng`; không áp dụng cho `createRenderer()` / `--daemon` hay khi đặt `SEEK2MP4_NVENC_ENGINES`. Giữ nguyên `segmentSeconds = 2` nên bố cục segment và byte đầu ra không đổi.
+  4. **Thoát CLI không chặn sau khi MP4 ghi và đóng xong (`src/cli.ts`, `src/index.ts`, `src/pool.ts`, `src/cache.ts`, `electron/worker.cjs`, `electron/detach-cleanup.cjs`, cờ thoát `SEEK2MP4_DETACH_EXIT=0`):**
+     - Chuyển quyền sở hữu khoá cache-set sang PID của worker Electron (`transferToPid`), tăng `MAX_CACHE_SETS` lên 16.
+     - Sau khi `finalizeDirectMp4()` / `muxOutput()` thành công, CLI gọi `detachShutdown(tmpDir)` gửi `{ type: 'shutdown', detachCleanup: true, tmpDir }` rồi unref toàn bộ socket/pipe/process và thoát ngay; mỗi worker khởi chạy tiến trình dọn dẹp tách rời nhỏ (`detach-cleanup.cjs` trên `node.exe`) chờ đúng PID Electron tắt hẳn để xoá `userDataDir`, `cfg-*.json`, `rmdirSync(tmpDir)` và nhả khoá cache-set. API lập trình (`render()`, `createRenderer()`, daemon) vẫn chờ tắt đầy đủ mặc định; mọi render lỗi đều dọn đồng bộ. Không dùng `SIGKILL`.
+  5. **`addon.initAsync()` bằng `napi_create_async_work` & bỏ `probeDev` dư (`native/seek2mp4_gpu.cpp`, `electron/native-acc.cjs`, `electron/worker.cjs`, cờ thoát `SEEK2MP4_ASYNC_INIT=0`):**
+     - Bỏ `probeDev`/`probeCtx` khỏi khởi tạo `Engine` (đọc thông tin adapter trực tiếp từ `e->dev` dưới `SharedGpu::initMtx`), chạy D3D11/HLSL/NVOF/NVENC init trên worker thread libuv để chồng lấp hoàn toàn với `loadURL`.
+  6. **Khuyến nghị gọi binary đã cài thay vì `npx` (`docs/options.md`, `skills/seek2mp4/SKILL.md`, `README.md`, `docs/installation.md`):** `npx --no-install` tốn thêm **+524 đến +619 ms** (~0,6 s) trước khi `cli.js` bắt đầu chạy.
+- **Đo lạnh xen kẽ A/B/B/A (5 lượt/phía, mẫu `ABBAABBAAB`, tiến trình mới mỗi lượt, 1080p60 mặc định) so với worktree tạm tại HEAD `31c4293`:**
+  - Khối AI/nhẹ (`nvidia-smi` tải nền 3%):
+
+| Trang | Độ dài | HEAD med [min..max] (w) | NEW med [min..max] (w) | Chênh ms | Chênh % | Hash |
+| --- | ---: | --- | --- | ---: | ---: | --- |
+| `a-gsap` | 3 s | 1.619 [1.610..1.675] (w2) | **863** [859..873] (w1) | −756 | **−46,7%** | `EXACT` (`e0b9dd93d905b7d3`) |
+| `a-gsap` | 6 s | 1.943 [1.887..2.052] (w3) | **1.147** [1.114..1.162] (w2) | −796 | **−41,0%** | `EXACT` (`967131ae556d1640`) |
+| `a-gsap` | 15 s | 2.818 [2.729..2.876] (w4) | **1.980** [1.962..2.022] (w4) | −838 | **−29,7%** | `EXACT` (`f47445a45699d395`) |
+| `c-threejs` | 3 s | 1.754 [1.685..1.788] (w2) | **995** [899..1.067] (w1) | −759 | **−43,3%** | `EXACT` (`9396159b41108d71`) |
+| `c-threejs` | 6 s | 2.188 [2.169..2.219] (w3) | **1.346** [1.277..1.373] (w2) | −842 | **−38,5%** | `EXACT` (`e90ad7f54f965f84`) |
+| `c-threejs` | 15 s | 3.285 [3.223..3.389] (w4) | **2.462** [2.365..2.521] (w4) | −823 | **−25,1%** | `EXACT` (`a2364a94a5a5c3a8`) |
+| `g-canvas-particles` | 3 s | 1.600 [1.575..1.680] (w2) | **872** [853..911] (w1) | −728 | **−45,5%** | `EXACT` (`a27010817a43c6e8`) |
+| `g-canvas-particles` | 6 s | 2.054 [1.901..2.124] (w3) | **1.195** [1.138..1.232] (w2) | −859 | **−41,8%** | `EXACT` (`ff859ebba258cc03`) |
+| `g-canvas-particles` | 15 s | 2.918 [2.837..3.015] (w4) | **2.175** [2.126..2.235] (w4) | −743 | **−25,5%** | `EXACT` (`b2c545b2798b41d8`) |
+| `dom-motion` | 3 s | 1.621 [1.599..1.699] (w2) | **850** [820..878] (w1) | −771 | **−47,6%** | `EXACT` (`f95bd13abcd5b367`) |
+| `dom-motion` | 6 s | 1.918 [1.904..1.944] (w3) | **1.147** [1.102..1.204] (w2) | −771 | **−40,2%** | `EXACT` (`7bac5c0275fd19d1`) |
+| `dom-motion` | 15 s | 2.751 [2.681..2.784] (w4) | **2.019** [1.985..2.026] (w4) | −732 | **−26,6%** | `EXACT` (`0e5259a4f7bc1c26`) |
+
+  - Khối trang nặng (`nvidia-smi` tải nền 16%): **9/9 ô đều nhanh hơn, không ô nào chậm > 2%**:
+    - `canvas-reel`: 3 s `2.002 → 1.605 ms` (**−19,8%**, `EXACT`), 6 s `2.454 → 2.031 ms` (**−17,2%**, `EXACT`), 15 s `7.145 → 6.195 ms` (**−13,3%**, `EXACT`).
+    - `motion-dom`: 3 s `2.594 → 1.527 ms` (**−41,1%**), 6 s `3.780 → 2.899 ms` (**−23,3%**), 15 s `5.608 → 4.225 ms` (**−24,7%**).
+    - `effects`: 3 s `9.326 → 8.788 ms` (**−5,8%**), 6 s `10.059 → 9.546 ms` (**−5,1%**), 15 s `12.443 → 11.063 ms` (**−11,1%**).
+  - Ấm (`bench --warm 3`, tải nền 0%): không đổi trong nhiễu (`dom-motion` `0,44` vs `0,44 s`, `canvas-reel` `4,29–4,32` vs `4,41–4,61 s`, `motion-dom` `2,53–2,70` vs `2,64 s`, `c-threejs` `0,48–0,49` vs `0,47–0,49 s`), đồng thời khởi động renderer ấm nhanh hơn 60–170 ms.
+  - Khớp byte 100% với HEAD và `w1 == w2 == w4` trên đủ 10 trang tất định (`dom-motion`, `webgl`, `canvas-reel`, `a-gsap`, `b-react-framer`, `c-threejs`, `e-pixi`, `f-anime`, `g-canvas-particles`, `i-slides-timers`); `ai-corpus` đạt 9/9 PASS; 10 render CLI liên tiếp không trễ cho 0 va chạm khoá, 0 rò thư mục tạm, 0 tiến trình `electron.exe` sau 2 s.
+- **Kiểm lại của orchestrator sau vòng 38:** CLI lạnh `a-gsap` 6 s 1080p60, xen kẽ A/B/B/A ×2 (GPU nền ~10%): mặc định `1129–1240 ms`, tắt cả 4 thay đổi (`SEEK2MP4_GPU_CAPS_CACHE=0 SEEK2MP4_DURATION_WORKER_CAP=0 SEEK2MP4_DETACH_EXIT=0 SEEK2MP4_ASYNC_INIT=0`) `1891–1946 ms`, tức khoảng **−40%**; cả 8 file cùng hash `967131ae…`. Chạy 10 render CLI liên tiếp không nghỉ: không lỗi, sau 2 s không còn Electron, số thư mục tạm không tăng. Bộ test pass 111/111. Skill được bổ sung: cài `seek2mp4` toàn cục là thay đổi máy, agent phải hỏi người dùng trước.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1093,6 +1141,10 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
 | Bật cướp việc hợp tác (`outMode=4` CPU SHM) cho segment VT ngắn 200–350 ms | Làm chậm nặng `a-gsap` (**+19,8%**, `530→635 ms`), `i-slides-timers` (**+19,3%**, `534→637 ms`), `e-pixi` (`947→1.058 ms`), `c-threejs` (`815→823 ms`) vì reset/warmup helper + PCIe readback/upload tốn ~100–130 ms | 37 |
 | Bỏ qua `gl.uniform*` / `gl.bufferSubData` trong fast-forward WebGL cắt phần lớn chi phí FF của Three.js/PixiJS | Không an toàn (phá cache uniform của Three.js và cập nhật từng phần buffer của PixiJS) mà trần tối đa chỉ đạt **−17,1 ms** (`c-threejs`: `73,2→56,1 ms`) và **−18,1 ms** (`e-pixi`: `60,3→42,2 ms`) vì JS cảnh và biên dịch shader chiếm phần lớn | 37 |
 | Chia segment VT dồn đầu `(a)` (`[156,114,90]` ở 6 s, `[150..86]` ở 15 s, `[160..92]` ở 30 s) cải thiện tốc độ đa worker trên nền Bước 1 | Ở `6 s w=2` không đạt `>= 5%` (`c-threejs` −2,9%, `e-pixi` −4,9%); ở `6 s w=4` làm `e-pixi` chậm **+5,4%**; ở `30 s w=4` làm `c-threejs` chậm **+4,7%** và `e-pixi` chậm **+19,0%** (`3.285→3.909 ms`) do tổng tiền tố FF đợt 1 tăng +27% | 37 |
+| Dùng `proc.kill('SIGKILL')` để cắt nhanh thời gian tắt Electron sau khi ghi xong MP4 | Chậm hơn **+349 ms** so với gửi `shutdown` sạch: `SIGKILL` chỉ giết tiến trình Browser và bỏ rơi pipe tiến trình con GPU/Renderer cho tới khi hết hạn `taskkill` 400 ms | 38 |
+| Dùng shared-host `w=2` mặc định cho mọi clip ngắn 5–8 s | Nhanh hơn ~100 ms trên trang AI/nhẹ nhưng làm trang DOM nặng (`motion-dom` 6 s) chậm thêm **~250 ms** do tranh chấp luồng `CrGpuMain` dùng chung; giữ multi-process mặc định | 38 |
+| Bật `NODE_COMPILE_CACHE` giảm đáng kể thời gian khởi động lạnh CLI/worker | Biên lợi nhỏ trong nhiễu: `--version` `72,5 → 70,4 ms` (−2,1 ms), `a-gsap 6 s` `1.986 → 1.974 ms` (−12 ms, −0,6%) vì `dist/*.js` chỉ ~160 KB (~15 ms parse) | 38 |
+| Dùng trực tiếp `userDataDir` bền vững thay vì junction vào tập cache | Chỉ tiết kiệm ~20 ms (`1.983 → 1.963 ms`, −1,0%) nhưng đánh mất cách ly profile sạch (cookies/`localStorage`/service workers tồn dư giữa các lần render) | 38 |
 
 ---
 
@@ -1246,6 +1298,10 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | `SEEK2MP4_VT_FAST_FF=0` | Tắt bước đồng bộ fast-forward VT và hoãn `fillStyle`/`strokeStyle`/path Canvas 2D trong fast-forward (trùng byte) |
 | `SEEK2MP4_VT_SCHED=0` | Tắt lập lịch nhận biết VT (nối tiếp worker ấm `k → k+1`, reload chọn lọc không chặn, và phát ngược `startFrame` cho tác vụ VT 1 đợt; trùng byte) |
 | `SEEK2MP4_MEM_METRICS=1` | Bật lại `app.getAppMetrics()` mỗi segment |
+| `SEEK2MP4_GPU_CAPS_CACHE=0` | Tắt tái sử dụng `gpuCaps` lưu trong trạng thái `setup` (ép đo trực tiếp D3D11/NVENC/NVML) |
+| `SEEK2MP4_DURATION_WORKER_CAP=0` | Tắt giới hạn worker theo độ dài clip ngắn (`<= 4 s → 1`, `<= 8 s → 2`) trên `render()` một lần |
+| `SEEK2MP4_DETACH_EXIT=0` | Bắt CLI một lần chờ Electron tắt hẳn ở mức OS trước khi thoát |
+| `SEEK2MP4_ASYNC_INIT=0` | Chạy `addon.init()` đồng bộ trên main thread Electron thay vì `napi_create_async_work` |
 
 ### 10.2. Đường đi của một frame hiện nay
 

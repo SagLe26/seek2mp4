@@ -56,7 +56,7 @@ From npm:
 npx -y seek2mp4 setup
 ```
 
-To use it in a Node.js project, run `npm install seek2mp4` there, then `npx seek2mp4 setup`. For the latest unreleased `main` (needs git), use `npx -y github:TongDucThanhNam/seek2mp4 setup`.
+To use it in a Node.js project, run `npm install seek2mp4` there, then `.\node_modules\.bin\seek2mp4 setup` (or `npm install -g seek2mp4` then `seek2mp4 setup`). Calling the installed `seek2mp4` binary directly avoids ~0.6 s (+524–619 ms) of `npx` launcher overhead on every render; add `--daemon` when rendering multiple clips in a row. For the latest unreleased `main` (needs git), use `npx -y github:TongDucThanhNam/seek2mp4 setup`.
 
 From a clone (needed to change the code or run the tests):
 

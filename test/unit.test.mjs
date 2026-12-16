@@ -8,7 +8,9 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { electronRuntimeStatus } from '../dist/env.js';
+import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
 import { createSharedSchedule, orderPendingSegments, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1446,5 +1448,137 @@ describe('createRunAheadController lockstepFirstFrame (round 37 VT startup safet
     assert.equal(ctrl.effectiveInFlight(), 3);
     assert.equal(ctrl.canPipelineRaf(), true);
     assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), true);
+  });
+});
+
+describe('round 38: duration worker cap and GPU capabilities setup cache', () => {
+  it('caps one-shot default workers by clip duration (<=4s: 1, <=8s: 2, >8s: hw default) and honors opt-out', () => {
+    const prevCap = process.env.SEEK2MP4_DURATION_WORKER_CAP;
+    const prevNv = process.env.SEEK2MP4_NVENC_ENGINES;
+    delete process.env.SEEK2MP4_DURATION_WORKER_CAP;
+    delete process.env.SEEK2MP4_NVENC_ENGINES;
+    try {
+      const base6c = { physicalCores: 6, logicalCores: 12, vramMiB: 6144, nvencEngines: 1, encoder: 'nvenc' };
+      const base16c = { physicalCores: 16, logicalCores: 32, vramMiB: 24576, nvencEngines: 2, encoder: 'nvenc' };
+
+      // Without durationSec (createRenderer / daemon): full hardware default
+      assert.equal(computeDefaultWorkers(base6c), 4);
+      assert.equal(computeDefaultWorkers(base16c), 8);
+
+      // One-shot short-clip caps
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 3 }), 1);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 4 }), 1);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 4.1 }), 2);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 6 }), 2);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 8 }), 2);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 8.1 }), 4);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 15 }), 4);
+      assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 3 }), 1);
+      assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 6 }), 2);
+      assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 15 }), 8);
+
+      // Env opt-out restores full hardware default for short clips
+      process.env.SEEK2MP4_DURATION_WORKER_CAP = '0';
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 3 }), 4);
+      assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 6 }), 8);
+      delete process.env.SEEK2MP4_DURATION_WORKER_CAP;
+
+      // Explicit SEEK2MP4_NVENC_ENGINES override is not silently reduced by short-clip cap
+      process.env.SEEK2MP4_NVENC_ENGINES = '3';
+      assert.equal(computeDefaultWorkers({ ...base6c, nvencEngines: 3, durationSec: 3 }), 5);
+    } finally {
+      if (prevCap === undefined) delete process.env.SEEK2MP4_DURATION_WORKER_CAP;
+      else process.env.SEEK2MP4_DURATION_WORKER_CAP = prevCap;
+      if (prevNv === undefined) delete process.env.SEEK2MP4_NVENC_ENGINES;
+      else process.env.SEEK2MP4_NVENC_ENGINES = prevNv;
+    }
+  });
+
+  it('reuses cached gpuCaps when setup state matches version/Electron/driver key, and falls back on mismatch or opt-out', () => {
+    const rt = electronRuntimeStatus();
+    const fp = getGpuFingerprint({ fresh: true });
+    if (!rt.installed || !fp) return;
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-caps-cache-'));
+    const statePath = path.join(tmp, 'setup-state.json');
+    const prevState = process.env.SEEK2MP4_SETUP_STATE;
+    const prevCache = process.env.SEEK2MP4_GPU_CAPS_CACHE;
+    const prevSkip = process.env.SEEK2MP4_SKIP_SETUP_CHECK;
+    const prevNv = process.env.SEEK2MP4_NVENC_ENGINES;
+    delete process.env.SEEK2MP4_GPU_CAPS_CACHE;
+    delete process.env.SEEK2MP4_SKIP_SETUP_CHECK;
+    delete process.env.SEEK2MP4_NVENC_ENGINES;
+    process.env.SEEK2MP4_SETUP_STATE = statePath;
+
+    try {
+      const liveCaps = getGpuCapabilities({ live: true });
+      const realGpuNames = liveCaps.gpus.map((g) => g.name).filter(Boolean);
+      const sentinelCaps = {
+        ...liveCaps,
+        vramMiB: 12345,
+        physicalCores: 9,
+        gpus: liveCaps.gpus.map((g) => ({ ...g }))
+      };
+      const baseState = {
+        v: 1,
+        packageVersion: packageVersion(),
+        electronVersion: rt.version,
+        gpuRenderer: 'ANGLE (test)',
+        nvidiaGpus: realGpuNames,
+        nvenc: liveCaps.nvencAvailable,
+        nvof: liveCaps.nvofAvailable,
+        ffmpeg: null,
+        checkedAt: new Date().toISOString(),
+        gpuKey: fp,
+        gpuCaps: sentinelCaps
+      };
+
+      // 1. Matching key -> cache hit in readValidatedSetupGpuCaps, getGpuCapabilities, and checkSetup
+      fs.writeFileSync(statePath, JSON.stringify(baseState));
+      invalidateGpuCapsCache();
+      const validated = readValidatedSetupGpuCaps();
+      assert.ok(validated, 'matching setup state should return cached gpuCaps');
+      assert.equal(validated.vramMiB, 12345);
+      const fromGet = getGpuCapabilities();
+      assert.equal(fromGet.vramMiB, 12345);
+      assert.equal(fromGet.physicalCores, 9);
+      assert.doesNotThrow(() => checkSetup());
+
+      // 2. Driver / GPU key change -> cache miss, falls back to live probe
+      fs.writeFileSync(statePath, JSON.stringify({ ...baseState, gpuKey: fp + '\ndrv-updated' }));
+      invalidateGpuCapsCache();
+      assert.equal(readValidatedSetupGpuCaps(), null);
+      const fromLive = getGpuCapabilities();
+      assert.equal(fromLive.vramMiB, liveCaps.vramMiB);
+      assert.notEqual(fromLive.vramMiB, 12345);
+
+      // 3. Memoization: second live-backed call is instant and honors SEEK2MP4_NVENC_ENGINES dynamically
+      const t0 = performance.now();
+      const memoized = getGpuCapabilities();
+      assert.ok(performance.now() - t0 < 25, 'memoized getGpuCapabilities should avoid re-probing native DLLs');
+      assert.equal(memoized.vramMiB, liveCaps.vramMiB);
+      process.env.SEEK2MP4_NVENC_ENGINES = '4';
+      assert.equal(getGpuCapabilities().nvencEngines, 4);
+      delete process.env.SEEK2MP4_NVENC_ENGINES;
+      assert.equal(getGpuCapabilities().nvencEngines, liveCaps.nvencEngines);
+
+      // 4. SEEK2MP4_GPU_CAPS_CACHE=0 opt-out ignores setup cache
+      fs.writeFileSync(statePath, JSON.stringify(baseState));
+      invalidateGpuCapsCache();
+      process.env.SEEK2MP4_GPU_CAPS_CACHE = '0';
+      assert.equal(readValidatedSetupGpuCaps(), null);
+      assert.equal(getGpuCapabilities().vramMiB, liveCaps.vramMiB);
+    } finally {
+      invalidateGpuCapsCache();
+      if (prevState === undefined) delete process.env.SEEK2MP4_SETUP_STATE;
+      else process.env.SEEK2MP4_SETUP_STATE = prevState;
+      if (prevCache === undefined) delete process.env.SEEK2MP4_GPU_CAPS_CACHE;
+      else process.env.SEEK2MP4_GPU_CAPS_CACHE = prevCache;
+      if (prevSkip === undefined) delete process.env.SEEK2MP4_SKIP_SETUP_CHECK;
+      else process.env.SEEK2MP4_SKIP_SETUP_CHECK = prevSkip;
+      if (prevNv === undefined) delete process.env.SEEK2MP4_NVENC_ENGINES;
+      else process.env.SEEK2MP4_NVENC_ENGINES = prevNv;
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+    }
   });
 });

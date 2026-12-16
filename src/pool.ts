@@ -84,6 +84,10 @@ export interface PersistentPoolOptions {
   workers: number;
   tmpDir: string;
   waitReady?: boolean;
+  /** Expected base GPU renderer from cached setup state; worker emits GPU_MISMATCH if actual GPU differs. */
+  expectedGpuRenderer?: string;
+  /** Expected Direct NVENC availability from cached setup state; worker emits GPU_MISMATCH if unavailable. */
+  expectedDirectNvenc?: boolean;
 }
 
 export interface DirectChunkRecord {
@@ -155,11 +159,14 @@ export interface PersistentPool {
   runJob(job: PoolJobOptions): Promise<PoolJobResult>;
   releaseShm(names?: string[]): void;
   close(): Promise<void>;
+  /** Non-blocking shutdown: tells workers to clean up their own temp dirs & cache locks after app.exit, then unrefs all handles. */
+  detachClose(tmpDir?: string): Promise<void>;
 }
 
 export interface PoolOptions extends PersistentPoolOptions {
   segments: SegmentJob[];
   directStream?: DirectStreamConfig;
+  deferShutdown?: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
@@ -168,6 +175,7 @@ export interface PoolOptions extends PersistentPoolOptions {
 export interface PoolResult extends PoolJobResult {
   releaseShm(names?: string[]): void;
   finishShutdown(): Promise<void>;
+  detachShutdown(tmpDir?: string): Promise<void>;
   shutdown: Promise<void>;
 }
 
@@ -583,9 +591,15 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         : opts.chromiumArgs
     };
   };
+  let detachedCleanupActive = false;
   const releaseCacheOnExit = (proc: ChildProcess, lease: CacheLease | null) => {
     if (!lease) return;
-    proc.once('close', () => lease.release());
+    if (typeof proc.pid === 'number' && proc.pid > 0) {
+      lease.transferToPid(proc.pid);
+    }
+    proc.once('close', () => {
+      if (!detachedCleanupActive) lease.release();
+    });
     proc.on('error', () => {
       if (proc.pid === undefined) lease.release();
     });
@@ -1374,7 +1388,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             }
           }
         } else if (ev.type === 'error') {
-          failPool(new Error(ev.message || `Worker ${targetId} failed`));
+          const workerErr = new Error(ev.message || `Worker ${targetId} failed`) as Error & { code?: string };
+          if (typeof ev.code === 'string' && ev.code) workerErr.code = ev.code;
+          failPool(workerErr);
         }
       }
     });
@@ -1414,7 +1430,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   const buildCfg = (
     userDataDir: string,
-    profile: { chromiumArgs: string[]; persistentCache: boolean },
+    profile: { chromiumArgs: string[]; persistentCache: boolean; lease: CacheLease | null },
     workerId: number,
     workerIds: number[]
   ) => ({
@@ -1435,6 +1451,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     chromiumArgs: profile.chromiumArgs,
     persistentCache: profile.persistentCache,
     userDataDir,
+    cacheLockPath: profile.lease?.lockPath || '',
+    cacheLockRand: profile.lease?.rand || '',
+    nodeExecPath: process.execPath,
+    expectedGpuRenderer: opts.expectedGpuRenderer || '',
+    expectedDirectNvenc: Boolean(opts.expectedDirectNvenc),
     ipcPort,
     binPort,
     ipcToken,
@@ -1697,11 +1718,67 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       s.shuttingDown = true;
       try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
     }
-    await Promise.race([
-      Promise.all([...procs].map((p) => p.exitCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once('close', () => r())))),
-      new Promise<void>((r) => setTimeout(r, 400))
-    ]);
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.all([...procs].map((p) => p.exitCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once('close', () => r())))),
+        new Promise<void>((r) => {
+          closeTimer = setTimeout(r, 400);
+          closeTimer.unref();
+        })
+      ]);
+    } finally {
+      if (closeTimer) clearTimeout(closeTimer);
+    }
     hardCleanup();
+  };
+
+  const detachClose = async (cleanupTmpDir?: string): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    detachedCleanupActive = true;
+    const payload = JSON.stringify({
+      type: 'shutdown',
+      detachCleanup: true,
+      tmpDir: cleanupTmpDir || ''
+    }) + '\n';
+    const writeFlushes: Array<Promise<void>> = [];
+    for (const s of slots) {
+      s.shuttingDown = true;
+      const sock = s.sock;
+      if (sock && !sock.destroyed && sock.writable) {
+        writeFlushes.push(new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            try { sock.end(); } catch {}
+            try { sock.unref(); } catch {}
+            resolve();
+          };
+          const t = setTimeout(finish, 50);
+          t.unref();
+          try {
+            sock.write(payload, () => { clearTimeout(t); finish(); });
+          } catch {
+            clearTimeout(t);
+            finish();
+          }
+        }));
+      } else {
+        try { sock?.unref(); } catch {}
+      }
+    }
+    if (writeFlushes.length > 0) {
+      await Promise.all(writeFlushes);
+    }
+    try { server.close(); server.unref(); } catch {}
+    try { binServer.close(); binServer.unref(); } catch {}
+    for (const proc of procs) {
+      try { proc.stdout?.removeAllListeners(); proc.stdout?.destroy(); (proc.stdout as any)?.unref?.(); } catch {}
+      try { proc.stderr?.removeAllListeners(); proc.stderr?.destroy(); (proc.stderr as any)?.unref?.(); } catch {}
+      try { proc.unref(); } catch {}
+    }
   };
 
   return {
@@ -1709,7 +1786,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     get gpuRenderer() { return detectedGpuRenderer; },
     runJob,
     releaseShm,
-    close
+    close,
+    detachClose
   };
 }
 
@@ -1717,14 +1795,14 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
   if (opts.segments.length === 0) {
     return {
       stats: [], avccSegments: [], directSegments: [], headLastSegIndex: -1, headEndOffset: 0,
-      releaseShm: () => {}, finishShutdown: () => Promise.resolve(), shutdown: Promise.resolve()
+      releaseShm: () => {}, finishShutdown: () => Promise.resolve(), detachShutdown: () => Promise.resolve(), shutdown: Promise.resolve()
     };
   }
   if (opts.signal?.aborted) throw new Error('Render aborted');
 
   const workerCount = Math.max(1, Math.min(opts.workers, opts.segments.length));
   const pool = await createPersistentPool({ ...opts, workers: workerCount, waitReady: false });
-  const deferShutdown = Boolean(opts.directStream);
+  const deferShutdown = Boolean(opts.directStream || opts.deferShutdown);
   try {
     const res = await pool.runJob({
       url: opts.url,
@@ -1745,10 +1823,17 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
         }
         return closePromise;
       };
-      return { ...res, releaseShm: pool.releaseShm, finishShutdown, shutdown: Promise.resolve() };
+      const detachShutdown = (cleanupTmpDir?: string) => {
+        if (!closePromise) {
+          pool.releaseShm();
+          closePromise = pool.detachClose(cleanupTmpDir);
+        }
+        return closePromise;
+      };
+      return { ...res, releaseShm: pool.releaseShm, finishShutdown, detachShutdown, shutdown: Promise.resolve() };
     }
     const shutdown = pool.close();
-    return { ...res, releaseShm: pool.releaseShm, finishShutdown: () => shutdown, shutdown };
+    return { ...res, releaseShm: pool.releaseShm, finishShutdown: () => shutdown, detachShutdown: () => shutdown, shutdown };
   } catch (err) {
     await pool.close().catch(() => {});
     throw err;
