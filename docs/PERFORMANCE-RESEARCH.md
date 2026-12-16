@@ -153,6 +153,36 @@ Máy không có Nsight Systems/Compute, `xperf`, GPUView. Tầng shader được
 13. **Kiểm chất lượng so với nguồn, ở độ phân giải đầy đủ.** SHA-256 chỉ chứng minh output không đổi, không chứng minh output đúng; so khớp thu nhỏ không thấy lỗi dưới pixel. Lỗi lệch nửa pixel của video native (vòng 19) tồn tại qua mọi vòng tối ưu vì mọi phép kiểm đều so engine với chính nó. Khi PSNR thấp, nhìn ảnh hiệu trước khi đoán nguyên nhân: lỗi chỉ ở cạnh ngang là dịch hình, không phải sai số giải mã.
 14. **Benchmark phải bắt cả hai nửa của frame làm việc.** Một frame đi qua nửa Chromium (JS, style/layout, raster) rồi nửa ống dẫn (texture → NVENC → MP4). Hai trang benchmark của vòng 0–20 gần như không bắt Chromium vẽ, nên mọi kết luận "hết mức" chỉ là trần của ống dẫn, và các giả thuyết về nửa Chromium bị bác bỏ trên trang nhẹ (Graphite, chung tiến trình) đều lật ngược khi đo trên canvas thật. Trước khi nói "hết mức", hỏi: trang benchmark có giống trang người ta thật sự render không? Một trang chỉ phát MP4 không phải trang HTML.
 
+
+### 2.5. Bộ câu hỏi hai bước và các phép đo bổ sung (từ vòng 27)
+
+Ba câu hỏi gốc của người dùng ("có dữ liệu nào bị copy rồi chuyển đi chỗ khác không?", "có cái gì giữ CPU/GPU không?", "có cái gì thừa không?") tìm ra phần lớn mỏ vàng. Nhưng cả ba đều giả định phần việc chính đã chạy ổn, chỉ cần dọn rác. Từ vòng 27, mỗi vòng khám phá đi theo hai bước:
+
+**Bước 1: khoanh đúng đoạn đang kéo dài thời gian.**
+
+1. **Đường găng và trần phần cứng:** khâu nào quyết định thời gian mỗi frame, và ở khâu đó phần cứng chạm trần gì (một nhân CPU, ALU/shader, băng thông hay độ trễ bộ nhớ, khối cố định như NVENC/OFA)? Phép thử rẻ: đổi độ phân giải (nửa và gấp đôi). Nếu thời gian tỉ lệ theo pixel thì bị chặn bởi pixel; nếu đứng yên thì bị chặn bởi số lệnh vẽ.
+2. **Frame tệ nhất:** so phân bố thời gian từng frame (P50, P95, max), không chỉ trung vị wall time. So một frame chậm nhất với một frame P50 trong trace.
+
+**Bước 2: áp các câu hỏi lên đúng đoạn đó.** Gồm ba câu gốc, cộng thêm:
+
+3. **Bộ nhớ và cache:** dữ liệu chỉ đọc một lần nhưng CPU/GPU có phải nhảy cóc để lấy không (trượt cache, chia sẻ L3, SMT)? Đo IPC và tỉ lệ trượt cache bằng bộ đếm phần cứng.
+4. **Chi phí điều phối:** có đang băm việc thành quá nhiều đơn vị (draw call, `flush`, đổi state, cấp phát mỗi frame) không? Đếm số sự kiện mỗi frame.
+5. **Khuếch đại công việc:** một thay đổi nhỏ có kéo theo công việc tỉ lệ với cả trang không? Đo tỉ số giữa việc thật sự làm và việc tối thiểu cần làm (diện tích raster / diện tích thật sự đổi; số frame encode / số frame thật sự khác). Tỉ số lớn hơn 2–3× là báo động. Vòng 27: 177/177 lớp bị raster lại, diện tích bằng 5,8 lần màn hình.
+6. **Chính xác thừa:** có đang trả giá cho độ chính xác mà output không phân biệt được không? Mọi thay đổi loại này đổi pixel, nên chỉ làm tuỳ chọn cho tới khi người dùng xem ảnh và quyết (vòng 28: `--composite-transforms`).
+
+**Bốn lỗ hổng của quy trình cũ (nhìn lại 27 vòng):**
+
+| Lỗ hổng | Hệ quả | Sửa bằng |
+| --- | --- | --- |
+| Nén cả lượt chạy thành một con số wall time | DVFS lọt tới vòng 17b, cảnh hạt chiếm 78% lọt tới vòng 21, 3 worker ngồi chơi 7 s lọt tới vòng 27 | Gantt từng worker kèm tỉ lệ ngồi chơi của pool, phân bố thời gian từng frame |
+| Quét từng tham số một | Bỏ sót tương tác giữa các tham số | Thí nghiệm đa nhân tố nhỏ (2³) trên các biến tương tác mạnh |
+| Tưởng máy không có công cụ đo hệ điều hành | Vòng 14 và 25 không biết luồng ngủ vì gì | `C:\Windows\System32\wpr.exe` có sẵn: ghi ETW context switch để biết luồng đang chạy, chờ tới lượt hay bị chặn, và ai đánh thức nó. Trích ra text bằng script để agent đọc |
+| Chỉ đo phần mềm đang làm gì, không đo tối thiểu phải làm bao nhiêu | Raster thừa 5,8 lần lọt tới vòng 27 | Tỉ số khuếch đại công việc ở câu 5 |
+
+**Mô hình hoá đường cong số worker:** khớp Universal Scalability Law X(N) = γN / (1 + α(N−1) + βN(N−1)) để tách "xếp hàng một tài nguyên" (α) khỏi "các worker giẫm chân nhau" (β: L3, SMT, VRAM). Ngưỡng phụ thuộc phần cứng (số worker, ngân sách VRAM) phải neo theo thông số truy vấn lúc chạy, không theo con số chỉnh khít cho một máy.
+
+**Rủi ro khi đo sâu hơn:** trace ETW, Nsight hay uProf nặng hàng trăm MB và có thể cộng thêm 5–15% overhead, làm đường găng dịch sang chỗ khác. Lượt lấy wall time sạch luôn tách riêng khỏi lượt gắn profiler. Không bắt mọi vòng phải dùng hết các phương pháp này; chỉ dùng phương pháp trả lời được đúng câu hỏi đang mở.
+
 ---
 
 ## 3. Bộ công cụ đo
