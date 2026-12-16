@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #111827; }
+video { display: none; }
+canvas { display: block; width: 640px; height: 360px; }
+</style></head><body>
+<video id="v" muted playsinline autoplay></video>
+<canvas id="c" width="640" height="360"></canvas>
+<script>
+const params = new URLSearchParams(location.search);
+const v = document.getElementById('v');
+v.src = params.get('src') || 'r42-clip-30fps.mp4';
+const showBar = params.get('bar') === '1';
+const ctx = document.getElementById('c').getContext('2d');
+let t0 = null;
+function tick(now) {
+  if (t0 === null) t0 = now;
+  const t = Math.min(2, (now - t0) / 1000);
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 0, 640, 360);
+  if (v.readyState >= 2) {
+    ctx.drawImage(v, 0, 0, 640, 360);
+  }
+  if (showBar) {
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(20, 336, 40 + (t / 2) * 560, 12);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

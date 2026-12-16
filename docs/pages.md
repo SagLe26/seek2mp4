@@ -41,7 +41,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 - CSS animations/transitions and `Element.prototype.animate()` on `document.timeline` are tracked by birth time and seeked to `(t - birth) * playbackRate` (including negative rates / `reverse()` and explicit `startTime`); CSS Scroll-Driven Animations (`animation-timeline: scroll()/view()`) are skipped so they stay driven by scroll position (both in `window.seek` and virtual-time modes).
 - SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`, including nested `<svg>` roots and elements added during playback) are paused and seeked via `setCurrentTime(t)` on every frame.
 - View Transitions (`document.startViewTransition()`) are supported: seek2mp4 isolates its internal frame markers (`#__mk` / `#__mk2`) from the root view-transition snapshot and hides marker pseudo-animations from `document.getAnimations()`.
-- `<video>` elements on virtual-time pages are seeked alongside virtual time using the existing GPU/WebCodecs video driver.
+- `<video>` elements (visible, `display: none`, or created in JS without attaching to the DOM, including multiple videos) are seeked **before** the virtual-time step and before `window.seek(t)`, and pixel reads via Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`, `texSubImage2D`, `texImage3D`, `texSubImage3D`), and WebGPU (`copyExternalImageToTexture`, `importExternalTexture`) are redirected to the active decoded WebCodecs `VideoFrame` (opt out via `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0`). Pages that only display `<video>` in the DOM continue using the native NVDEC / overlay path unchanged.
 - `document.hidden = false`, `document.visibilityState = 'visible'`, and a seeded PRNG (`sfc32` for `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, opt out via `SEEK2MP4_SEED_RANDOM=0`) are always active.
 
 **Verified libraries:**
@@ -56,7 +56,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 **Limits:**
 - Time inside Web Workers / `OffscreenCanvas` workers and `AudioContext.currentTime` is not virtualized.
 - Transient `IntersectionObserver` / `ResizeObserver` callbacks triggered only during the fast-forward window before a parallel worker's segment starts are not fired during JS fast-forward (Blink only dispatches IO/RO notifications on rendering lifecycle frames). When a virtual-time page constructs an `IntersectionObserver` or `ResizeObserver` with `--workers > 1`, seek2mp4 emits a one-line warning on `stderr` and in `--stats`; pass `--workers 1` if observer-driven state diverges across workers.
-- `<video>` elements drawn onto a `<canvas>` (`ctx.drawImage(video)`) or WebGL texture (`texImage2D`) are not yet updated by the WebCodecs overlay driver (planned for the next round; standalone/DOM `<video>` playback works normally).
+
 - Parallel workers fast-forward from `t = 0` to their segment start `t0`. Terminal 2D/WebGL draws are skipped during fast-forward (~10–15 ms per second of skipped video); pixel read-back (`getImageData`, `readPixels`, `toDataURL`, `toBlob`), canvas-to-canvas draws, non-null WebGL framebuffers, or trail canvases that never clear automatically disable draw-skipping for correctness.
 - `Date.now()` returns integer milliseconds; with `--subframes > 1`, sub-millisecond steps may share an integer `Date.now()` value.
 - Stateful virtual-time pages cannot rewind; out-of-order rewinds fail loudly rather than rendering stale state.

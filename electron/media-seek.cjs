@@ -3,6 +3,13 @@
 // Zero-dependency ISO-BMFF (MP4/MOV) video track demuxer + WebCodecs sequential GPU decoder
 // and pluggable seek adapter (window.seek, Remotion, Hyperframes, HTML5 <video>, Web Animations).
 
+const videoRedirectMod = require('./video-source-redirect.cjs');
+
+function getVideoSrcUrl(v) {
+  if (!v) return '';
+  return v.currentSrc || v.src || (v.querySelector && v.querySelector('source') && v.querySelector('source').src) || '';
+}
+
 function parseMp4VideoTrack(buf) {
   const u8 = buf instanceof Uint8Array
     ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
@@ -330,41 +337,60 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     if (!sup || !sup.supported) return null;
   }
 
+  const redirectEnabled = videoRedirectMod.isVideoSourceRedirectEnabled();
+  const videoRedirect = redirectEnabled && typeof window !== 'undefined'
+    ? videoRedirectMod.getWindowState(window)
+    : null;
+
   // Keep <video> in layout so flex/grid/CSS selectors and JS listeners keep working,
-  // while painting decoded GPU VideoFrames into an exact-geometry overlay <canvas>.
+  // while painting decoded GPU VideoFrames into an exact-geometry overlay <canvas>
+  // (skipped for display:none / detached videos when source redirect is active).
   videoEl.pause();
   videoEl.removeAttribute('autoplay');
   videoEl.style.visibility = 'hidden';
   try { videoEl.play = () => Promise.resolve(); } catch {}
 
-  const cv = document.createElement('canvas');
-  cv.setAttribute('data-seek2mp4-video-overlay', '1');
-  cv.style.cssText = 'position:fixed;pointer-events:none;margin:0;padding:0;border:0;display:block;';
-  document.documentElement.appendChild(cv);
-  const ctx = cv.getContext('2d', { alpha: true });
+  let cv = null;
+  let ctx = null;
+  const ensureOverlayCanvas = () => {
+    if (cv) return cv;
+    cv = document.createElement('canvas');
+    cv.setAttribute('data-seek2mp4-video-overlay', '1');
+    cv.style.cssText = 'position:fixed;pointer-events:none;margin:0;padding:0;border:0;display:block;';
+    document.documentElement.appendChild(cv);
+    ctx = cv.getContext('2d', { alpha: true });
+    return cv;
+  };
+  if (!redirectEnabled) {
+    ensureOverlayCanvas();
+  }
 
   let virtualTime = 0;
-  try {
-    Object.defineProperty(videoEl, 'currentTime', {
-      configurable: true,
-      get: () => virtualTime,
-      set: (v) => { virtualTime = Number(v) || 0; }
-    });
-    Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => true });
-    Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
-    if (!Number.isFinite(videoEl.duration)) {
-      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => track.durationSec });
+  let lastAutoSeekT = -1;
+  let userDrivesTime = false;
+  let currentFrame = null;
+
+  const clampVideoTime = (tSec) => {
+    const raw = Math.max(0, Number(tSec) || 0);
+    if (track.durationSec <= 0) return 0;
+    const maxT = Math.max(0, track.durationSec - 1e-4);
+    if (redirectEnabled && videoEl.loop && raw >= track.durationSec) {
+      return Math.min(maxT, raw % track.durationSec);
     }
-  } catch {}
+    return Math.min(maxT, raw);
+  };
 
   let boxDirty = true;
   let cachedBox = null;
+  const HIDDEN_BOX = { hidden: true };
   let resizeObs = null;
   let mutObs = null;
   const markBoxDirty = () => { boxDirty = true; };
   try {
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObs = new ResizeObserver(markBoxDirty);
+    const NativeRO = (typeof window !== 'undefined' && window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.ResizeObserver)
+      || (typeof ResizeObserver !== 'undefined' ? ResizeObserver : null);
+    if (NativeRO) {
+      resizeObs = new NativeRO(markBoxDirty);
       resizeObs.observe(videoEl);
     }
     if (typeof MutationObserver !== 'undefined') {
@@ -376,10 +402,27 @@ async function createWebCodecsVideoDriver(videoEl, track) {
 
   const syncOverlayBox = () => {
     const animated = typeof videoEl.getAnimations === 'function' && videoEl.getAnimations().length > 0;
-    if (!boxDirty && !animated && cachedBox) return cachedBox;
+    if (!boxDirty && !animated && cachedBox) {
+      if (cachedBox.hidden) return null;
+      return cachedBox;
+    }
     boxDirty = false;
+    if (redirectEnabled && !videoEl.isConnected) {
+      if (cv) cv.style.display = 'none';
+      cachedBox = HIDDEN_BOX;
+      return null;
+    }
     const r = videoEl.getBoundingClientRect();
     const cs = getComputedStyle(videoEl);
+    if (redirectEnabled) {
+      if (cs.display === 'none' || r.width <= 0 || r.height <= 0) {
+        if (cv) cv.style.display = 'none';
+        cachedBox = HIDDEN_BOX;
+        return null;
+      }
+      ensureOverlayCanvas();
+      cv.style.display = 'block';
+    }
     const w = Math.max(1, Math.round(r.width));
     const h = Math.max(1, Math.round(r.height));
     if (cv.width !== w || cv.height !== h) {
@@ -408,7 +451,6 @@ async function createWebCodecsVideoDriver(videoEl, track) {
   let waiters = [];
   let feedIdx = 0;
   let flushed = false;
-  let currentFrame = null;
   let currentFrameEndUs = -1;
   let lastDrawnPtsUs = -Infinity;
   let lastBoxW = 0;
@@ -486,8 +528,9 @@ async function createWebCodecsVideoDriver(videoEl, track) {
   };
 
   const drawFrame = (vf) => {
-    const { w, h, fit } = syncOverlayBox();
-    if (!vf) return;
+    const box = syncOverlayBox();
+    if (!box || !vf || !ctx) return;
+    const { w, h, fit } = box;
     if (vf.timestamp === lastDrawnPtsUs && w === lastBoxW && h === lastBoxH) return;
     const rect = computeObjectFitRect(fit, vf.displayWidth || track.codedWidth, vf.displayHeight || track.codedHeight, w, h);
     const fullCover = rect.dx <= 0 && rect.dy <= 0 && (rect.dx + rect.dw) >= w && (rect.dy + rect.dh) >= h;
@@ -498,10 +541,12 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     lastBoxH = h;
   };
 
-  const finishSeekSync = () => {
+  const finishSeekSync = (dispatchEvents = true) => {
     drawFrame(currentFrame);
-    videoEl.dispatchEvent(new Event('timeupdate'));
-    videoEl.dispatchEvent(new Event('seeked'));
+    if (dispatchEvents) {
+      videoEl.dispatchEvent(new Event('timeupdate'));
+      videoEl.dispatchEvent(new Event('seeked'));
+    }
   };
 
   const tryConsumeSync = (targetUs) => {
@@ -558,13 +603,17 @@ async function createWebCodecsVideoDriver(videoEl, track) {
   };
   window.__seek2mp4SyncNativeVideoRect = syncRect;
 
-  const seekTo = (tSec) => {
-    const clamped = Math.max(0, Math.min(Math.max(0, track.durationSec - 1e-4), Number(tSec) || 0));
+  const seekToInternal = (tSec, fromUserSet = false) => {
+    if (!fromUserSet) {
+      lastAutoSeekT = Math.max(0, Number(tSec) || 0);
+      if (userDrivesTime) return;
+    }
+    const clamped = clampVideoTime(tSec);
     virtualTime = clamped;
     const targetUs = Math.round(clamped * 1e6);
 
     if (currentFrame && targetUs >= currentFrame.timestamp - 1500 && targetUs < currentFrameEndUs - 1500) {
-      finishSeekSync();
+      finishSeekSync(!fromUserSet);
       return;
     }
 
@@ -582,14 +631,72 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     if (!decErr) {
       feedMore();
       if (tryConsumeSync(targetUs)) {
-        finishSeekSync();
+        finishSeekSync(!fromUserSet);
         return;
       }
     }
     return seekToAsync(targetUs);
   };
 
+  const seekTo = (tSec) => seekToInternal(tSec, false);
+
+  try {
+    Object.defineProperty(videoEl, 'currentTime', {
+      configurable: true,
+      get: () => virtualTime,
+      set: (v) => {
+        const num = Math.max(0, Number(v) || 0);
+        if (!redirectEnabled) {
+          virtualTime = num;
+          return;
+        }
+        if (lastAutoSeekT >= 0 && Math.abs(num - lastAutoSeekT) > 1e-3) {
+          userDrivesTime = true;
+        }
+        const clamped = clampVideoTime(num);
+        if (Math.abs(clamped - virtualTime) > 1e-5 || !currentFrame) {
+          const p = seekToInternal(num, true);
+          if (p && typeof p.then === 'function') {
+            p.catch(() => {});
+          } else {
+            queueMicrotask(() => {
+              videoEl.dispatchEvent(new Event('timeupdate'));
+              videoEl.dispatchEvent(new Event('seeked'));
+            });
+          }
+        } else {
+          queueMicrotask(() => {
+            videoEl.dispatchEvent(new Event('timeupdate'));
+            videoEl.dispatchEvent(new Event('seeked'));
+          });
+        }
+      }
+    });
+    Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => true });
+    Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+    if (redirectEnabled) {
+      Object.defineProperty(videoEl, 'videoWidth', {
+        configurable: true,
+        get: () => (currentFrame && currentFrame.displayWidth) || track.codedWidth
+      });
+      Object.defineProperty(videoEl, 'videoHeight', {
+        configurable: true,
+        get: () => (currentFrame && currentFrame.displayHeight) || track.codedHeight
+      });
+    }
+    if (!Number.isFinite(videoEl.duration)) {
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => track.durationSec });
+    }
+  } catch {}
+
+  if (videoRedirect) {
+    videoRedirect.registerVideoSource(videoEl, () => currentFrame);
+  }
+
   const destroy = () => {
+    if (videoRedirect) {
+      videoRedirect.unregisterVideoSource(videoEl);
+    }
     if (currentFrame) { try { currentFrame.close(); } catch {} currentFrame = null; }
     for (const vf of decoded) { try { vf.close(); } catch {} }
     decoded = [];
@@ -597,7 +704,14 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     try { if (resizeObs) resizeObs.disconnect(); } catch {}
     try { if (mutObs) mutObs.disconnect(); } catch {}
     try { window.removeEventListener('resize', markBoxDirty); } catch {}
-    try { cv.remove(); } catch {}
+    try { if (cv) cv.remove(); } catch {}
+    if (redirectEnabled) {
+      try { delete videoEl.currentTime; } catch {}
+      try { delete videoEl.paused; } catch {}
+      try { delete videoEl.readyState; } catch {}
+      try { delete videoEl.videoWidth; } catch {}
+      try { delete videoEl.videoHeight; } catch {}
+    }
   };
 
   // Prime first frame so layout & decoder are validated up front.
@@ -621,6 +735,10 @@ function isNativeD3D11VideoEligible(videoEl, totalVideos) {
   if (totalVideos !== 1) return false;
   if (window !== window.top || !window.__seek2mp4NativeVideo) return false;
   if (typeof process !== 'undefined' && process.env && process.env.SEEK2MP4_NATIVE_VIDEO === '0') return false;
+  if (videoRedirectMod.isVideoSourceRedirectEnabled()) {
+    const vr = videoRedirectMod.getWindowState(window);
+    if (vr && vr.hasCanvasOrPixelRead()) return false;
+  }
   const r = videoEl.getBoundingClientRect();
   if (r.width < 16 || r.height < 16) return false;
   const cs = getComputedStyle(videoEl);
@@ -850,12 +968,13 @@ function hyperframesCompositionSeek() {
   };
 }
 
-async function createVideoDrivers(videos) {
+async function createVideoDrivers(videos, opts = {}) {
+  const forceWebCodecs = Boolean(opts && opts.forceWebCodecs);
   const videoDrivers = [];
   for (const v of videos) {
-    const srcUrl = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+    const srcUrl = getVideoSrcUrl(v);
     let drv = null;
-    if (srcUrl) {
+    if (srcUrl && !forceWebCodecs) {
       drv = await createNativeD3D11VideoDriver(v, srcUrl, videos.length);
     }
     if (!drv && srcUrl) {
@@ -875,6 +994,86 @@ async function createVideoDrivers(videos) {
   return videoDrivers;
 }
 
+function collectManagedVideos(videoRedirect, requireSrcForAll = false) {
+  const domVideos = Array.from(document.querySelectorAll('video'));
+  const list = requireSrcForAll ? domVideos.filter((v) => Boolean(getVideoSrcUrl(v))) : domVideos;
+  if (videoRedirect) {
+    const seen = new Set(list);
+    for (const v of videoRedirect.getTrackedVideos()) {
+      if (!seen.has(v) && getVideoSrcUrl(v)) {
+        seen.add(v);
+        list.push(v);
+      }
+    }
+  }
+  return list;
+}
+
+async function createDynamicVideoManager(initialVideos, videoRedirect, opts = {}) {
+  const driven = new WeakSet();
+  const drivers = [];
+  let lastTrackedVersion = videoRedirect ? videoRedirect.trackedVersion : 0;
+
+  if (initialVideos.length > 0) {
+    for (const v of initialVideos) driven.add(v);
+    const created = await createVideoDrivers(initialVideos, opts);
+    for (const d of created) drivers.push(d);
+  }
+
+  const syncNewVideos = () => {
+    if (!videoRedirect || videoRedirect.trackedVersion === lastTrackedVersion) return null;
+    lastTrackedVersion = videoRedirect.trackedVersion;
+    const candidates = collectManagedVideos(videoRedirect, true);
+    const added = [];
+    for (const v of candidates) {
+      if (!driven.has(v)) {
+        driven.add(v);
+        added.push(v);
+      }
+    }
+    if (added.length === 0) return null;
+    return createVideoDrivers(added, { forceWebCodecs: true }).then((created) => {
+      for (const d of created) drivers.push(d);
+    });
+  };
+
+  const seekDrivers = (t) => {
+    if (drivers.length === 0) return undefined;
+    if (drivers.length === 1) {
+      const p = drivers[0].seekTo(t);
+      return (p && typeof p.then === 'function') ? p : undefined;
+    }
+    let pending = null;
+    for (const d of drivers) {
+      const p = d.seekTo(t);
+      if (p && typeof p.then === 'function') {
+        if (!pending) pending = [p];
+        else pending.push(p);
+      }
+    }
+    return pending ? Promise.all(pending) : undefined;
+  };
+
+  const seekAll = (t) => {
+    const sp = syncNewVideos();
+    if (sp) return sp.then(() => seekDrivers(t));
+    return seekDrivers(t);
+  };
+
+  return {
+    hasWork: () => drivers.length > 0 || (videoRedirect !== null && videoRedirect.trackedVersion !== lastTrackedVersion),
+    count: () => drivers.length,
+    kinds: () => drivers.map((d) => d.kind),
+    seekAll,
+    destroy: () => {
+      for (const d of drivers) {
+        try { d.destroy(); } catch {}
+      }
+      drivers.length = 0;
+    }
+  };
+}
+
 async function installSeekAdapter(opts = {}) {
   const parsed = require('./page-hosts.cjs').parseSeekMode(opts.mode);
   const mode = parsed.mode;
@@ -882,10 +1081,65 @@ async function installSeekAdapter(opts = {}) {
   const subframes = Math.max(1, Number(opts.subframes) || 1);
   const allowStatic = Boolean(opts.allowStatic || parsed.allowStatic);
   const vt = typeof window !== 'undefined' ? window.__seek2mp4VT : null;
+  const redirectEnabled = videoRedirectMod.isVideoSourceRedirectEnabled();
+  const videoRedirect = redirectEnabled && typeof window !== 'undefined'
+    ? videoRedirectMod.getWindowState(window)
+    : null;
 
   // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
   if (typeof window.seek === 'function') {
     if (vt) vt.disarm();
+    if (redirectEnabled) {
+      const seekVideosInit = collectManagedVideos(videoRedirect, true);
+      if (seekVideosInit.length > 0) {
+        const mgr = await createDynamicVideoManager(seekVideosInit, videoRedirect, { forceWebCodecs: true });
+        const origSeek = window.seek;
+        window.seek = (t) => {
+          const vp = mgr.seekAll(t);
+          if (vp && typeof vp.then === 'function') {
+            return vp.then(() => origSeek(t));
+          }
+          return origSeek(t);
+        };
+        return {
+          installed: true,
+          driver: `window.seek+media(${mgr.kinds().join(',')})`,
+          destroy: () => mgr.destroy()
+        };
+      } else if (videoRedirect) {
+        let mgr = null;
+        let mgrPromise = null;
+        let lastVer = videoRedirect.trackedVersion;
+        const origSeek = window.seek;
+        window.seek = (t) => {
+          if (!mgr && !mgrPromise && videoRedirect.trackedVersion === lastVer) return origSeek(t);
+          if (!mgr) {
+            if (!mgrPromise) {
+              lastVer = videoRedirect.trackedVersion;
+              const found = collectManagedVideos(videoRedirect, true);
+              if (found.length === 0) return origSeek(t);
+              mgrPromise = createDynamicVideoManager(found, videoRedirect, { forceWebCodecs: true }).then((m) => {
+                mgr = m;
+                mgrPromise = null;
+                return m;
+              }, (err) => {
+                mgrPromise = null;
+                throw err;
+              });
+            }
+            return mgrPromise.then((m) => {
+              const vp = m.seekAll(t);
+              if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
+              return origSeek(t);
+            });
+          }
+          const vp = mgr.seekAll(t);
+          if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
+          return origSeek(t);
+        };
+        return { installed: true, driver: 'window.seek', destroy: () => { if (mgr) mgr.destroy(); } };
+      }
+    }
     return { installed: true, driver: 'window.seek', destroy: () => {} };
   }
   if (mode === 'custom') {
@@ -956,7 +1210,9 @@ async function installSeekAdapter(opts = {}) {
     && (smilCols[0].length | smilCols[1].length | smilCols[2].length | smilCols[3].length | smilCols[4].length) > 0;
 
   const isDocTimelineAnim = (a) => Boolean(a && a.timeline === document.timeline);
-  const videos = Array.from(document.querySelectorAll('video'));
+  const videos = redirectEnabled
+    ? collectManagedVideos(videoRedirect, false)
+    : Array.from(document.querySelectorAll('video'));
   const anims = typeof document.getAnimations === 'function'
     ? document.getAnimations().filter(isDocTimelineAnim)
     : [];
@@ -970,38 +1226,54 @@ async function installSeekAdapter(opts = {}) {
     }
     if (mode === 'virtual-time' || m.rafCalls > 0 || m.timerCalls > 0) {
       vt.markBootstrapDone();
-      const videoDrivers = videos.length > 0 ? await createVideoDrivers(videos) : [];
-      const seekVideos = (t) => {
-        if (videoDrivers.length === 1) {
-          const p = videoDrivers[0].seekTo(t);
-          return (p && typeof p.then === 'function') ? p : undefined;
-        }
-        let pending = null;
-        for (const d of videoDrivers) {
-          const p = d.seekTo(t);
-          if (p && typeof p.then === 'function') {
-            if (!pending) pending = [p];
-            else pending.push(p);
+      if (!redirectEnabled) {
+        const videoDrivers = videos.length > 0 ? await createVideoDrivers(videos) : [];
+        const seekVideos = (t) => {
+          if (videoDrivers.length === 1) {
+            const p = videoDrivers[0].seekTo(t);
+            return (p && typeof p.then === 'function') ? p : undefined;
           }
-        }
-        return pending ? Promise.all(pending) : undefined;
-      };
+          let pending = null;
+          for (const d of videoDrivers) {
+            const p = d.seekTo(t);
+            if (p && typeof p.then === 'function') {
+              if (!pending) pending = [p];
+              else pending.push(p);
+            }
+          }
+          return pending ? Promise.all(pending) : undefined;
+        };
+        window.seek = (t) => {
+          const vtPromise = vt.seekTo(t, fps, subframes);
+          if (videoDrivers.length === 0) return vtPromise;
+          if (vtPromise && typeof vtPromise.then === 'function') {
+            return vtPromise.then(() => seekVideos(t));
+          }
+          return seekVideos(t);
+        };
+        return {
+          installed: true,
+          driver: videoDrivers.length > 0 ? `virtual-time+media(${videoDrivers.map((d) => d.kind).join(',')})` : 'virtual-time',
+          destroy: () => {
+            for (const d of videoDrivers) {
+              try { d.destroy(); } catch {}
+            }
+          }
+        };
+      }
+      const mgr = await createDynamicVideoManager(videos, videoRedirect);
       window.seek = (t) => {
-        const vtPromise = vt.seekTo(t, fps, subframes);
-        if (videoDrivers.length === 0) return vtPromise;
-        if (vtPromise && typeof vtPromise.then === 'function') {
-          return vtPromise.then(() => seekVideos(t));
+        if (!mgr.hasWork()) return vt.seekTo(t, fps, subframes);
+        const vp = mgr.seekAll(t);
+        if (vp && typeof vp.then === 'function') {
+          return vp.then(() => vt.seekTo(t, fps, subframes));
         }
-        return seekVideos(t);
+        return vt.seekTo(t, fps, subframes);
       };
       return {
         installed: true,
-        driver: videoDrivers.length > 0 ? `virtual-time+media(${videoDrivers.map((d) => d.kind).join(',')})` : 'virtual-time',
-        destroy: () => {
-          for (const d of videoDrivers) {
-            try { d.destroy(); } catch {}
-          }
-        }
+        driver: mgr.count() > 0 ? `virtual-time+media(${mgr.kinds().join(',')})` : 'virtual-time',
+        destroy: () => mgr.destroy()
       };
     }
   }

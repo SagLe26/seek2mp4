@@ -78,6 +78,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_IDLE_PUMP=0` | Disable the on-demand 20 Hz OSR idle-period pump during page load / `window.ready` for `requestIdleCallback`, delegated `OffscreenCanvas.convertToBlob`, and delegated `toBlob` calls |
 | `SEEK2MP4_RIC_CAPTURE=0` | Disable deterministic macrotask delivery of `requestIdleCallback` during active capture / `window.seek(t)` (delegates directly to Chromium's native `requestIdleCallback`, which may starve at high OSR paint rates) |
 | `SEEK2MP4_EAGER_IMAGES=0` | Disable flipping `<img loading="lazy">` elements to `loading="eager"` and awaiting `img.decode()` (with a 5 s timeout) before capture begins |
+| `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Disable redirecting `<video>` pixel reads in Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`/`texSubImage2D`/`texImage3D`/`texSubImage3D`), and WebGPU (`copyExternalImageToTexture`/`importExternalTexture`) to the active decoded WebCodecs `VideoFrame` (also restores original `window.seek` / virtual-time video seek ordering) |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |

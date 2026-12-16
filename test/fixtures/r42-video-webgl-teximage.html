@@ -1,0 +1,93 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #000; }
+video { display: none; }
+canvas { display: block; width: 640px; height: 360px; }
+</style></head><body>
+<video id="v" muted playsinline></video>
+<canvas id="c" width="640" height="360"></canvas>
+<script>
+const params = new URLSearchParams(location.search);
+const v = document.getElementById('v');
+v.src = params.get('src') || 'r42-clip-60fps.mp4';
+const useGl2 = params.get('gl') === '2';
+const useSub = params.get('mode') === 'sub';
+const useVt = params.get('vt') === '1';
+const c = document.getElementById('c');
+const gl = c.getContext(useGl2 ? 'webgl2' : 'webgl', { preserveDrawingBuffer: true, antialias: false });
+
+const vsSrc = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+const fsSrc = `
+precision mediump float;
+uniform sampler2D uTex;
+varying vec2 vUv;
+void main() {
+  gl_FragColor = texture2D(uTex, vUv);
+}`;
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'aPos');
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+let allocated = false;
+
+function draw() {
+  gl.viewport(0, 0, 640, 360);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (v.readyState >= 2) {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (useSub) {
+      if (!allocated) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 640, 360, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        allocated = true;
+      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, v);
+    } else if (useGl2) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 640, 360, 0, gl.RGBA, gl.UNSIGNED_BYTE, v);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+
+if (useVt) {
+  function tick() {
+    draw();
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+} else {
+  window.seek = () => { draw(); };
+}
+</script></body></html>

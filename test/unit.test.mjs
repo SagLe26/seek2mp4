@@ -1897,3 +1897,163 @@ describe('virtual-time round 41: ScrollTimeline skip, SMIL sync, observer tracki
     assert.equal(fakeWin.ResizeObserver, FakeRO);
   });
 });
+
+describe('video source redirect (round 42)', () => {
+  const { installVideoSourceRedirect, isVideoSourceRedirectEnabled, getWindowState } = require('../electron/video-source-redirect.cjs');
+
+  it('redirects Canvas2D, OffscreenCanvas2D, WebGL1/2, WebGPU, and createImageBitmap with clone/close lifetime', async () => {
+    class FakeVideo { constructor() { this.nodeType = 1; this.tagName = 'VIDEO'; this._src = ''; } }
+    class FakeC2D {}
+    class FakeOffC2D {}
+    class FakeGL1 {}
+    class FakeGL2 {}
+    class FakeGPUQueue {}
+    class FakeGPUDevice {}
+    class FakeDoc {}
+    class FakeMedia {}
+
+    const calls = [];
+    FakeC2D.prototype.drawImage = function (...a) { calls.push(['c2d.drawImage', a[0], a.length]); return 'ok-draw'; };
+    FakeC2D.prototype.createPattern = function (src, rep) { calls.push(['c2d.createPattern', src, rep]); return 'ok-pat'; };
+    FakeOffC2D.prototype.drawImage = function (...a) { calls.push(['off.drawImage', a[0]]); };
+    FakeOffC2D.prototype.createPattern = function (src, rep) { calls.push(['off.createPattern', src, rep]); };
+    FakeGL1.prototype.texImage2D = function (...a) { calls.push(['gl1.texImage2D', a[a.length - 1], a.length]); };
+    FakeGL1.prototype.texSubImage2D = function (...a) { calls.push(['gl1.texSubImage2D', a[a.length - 1], a.length]); };
+    FakeGL2.prototype.texImage2D = function (...a) { calls.push(['gl2.texImage2D', a[a.length - 1], a.length]); };
+    FakeGL2.prototype.texSubImage2D = function (...a) { calls.push(['gl2.texSubImage2D', a[a.length - 1], a.length]); };
+    FakeGL2.prototype.texImage3D = function (...a) { calls.push(['gl2.texImage3D', a[a.length - 1], a.length]); };
+    FakeGL2.prototype.texSubImage3D = function (...a) { calls.push(['gl2.texSubImage3D', a[a.length - 1], a.length]); };
+    FakeGPUQueue.prototype.copyExternalImageToTexture = function (src, dst, sz) { calls.push(['gpu.copy', src.source, dst, sz]); };
+    FakeGPUDevice.prototype.importExternalTexture = function (desc) { calls.push(['gpu.import', desc.source]); return 'ext-tex'; };
+    FakeDoc.prototype.createElement = function (tag) { return tag.toLowerCase() === 'video' ? new FakeVideo() : { tagName: tag.toUpperCase() }; };
+    FakeDoc.prototype.createElementNS = function (_ns, tag) { return tag.toLowerCase() === 'video' ? new FakeVideo() : { tagName: tag.toUpperCase() }; };
+    FakeMedia.prototype.play = function () { return Promise.resolve(); };
+    FakeMedia.prototype.load = function () {};
+    Object.defineProperty(FakeMedia.prototype, 'src', {
+      configurable: true,
+      get() { return this._src; },
+      set(v) { this._src = v; }
+    });
+    Object.setPrototypeOf(FakeVideo.prototype, FakeMedia.prototype);
+
+    let failNextBitmap = false;
+    const fakeWin = {
+      HTMLVideoElement: FakeVideo,
+      HTMLMediaElement: FakeMedia,
+      Document: FakeDoc,
+      CanvasRenderingContext2D: FakeC2D,
+      OffscreenCanvasRenderingContext2D: FakeOffC2D,
+      WebGLRenderingContext: FakeGL1,
+      WebGL2RenderingContext: FakeGL2,
+      GPUQueue: FakeGPUQueue,
+      GPUDevice: FakeGPUDevice,
+      document: Object.assign(new FakeDoc(), { querySelector: () => null }),
+      createImageBitmap: (src) => {
+        calls.push(['cib', src]);
+        if (failNextBitmap) return Promise.reject(new Error('boom'));
+        return Promise.resolve({ bmpFrom: src });
+      }
+    };
+
+    const st = installVideoSourceRedirect(fakeWin);
+    assert.ok(st);
+    assert.equal(getWindowState(fakeWin), st);
+    assert.equal(st.managedCount, 0);
+
+    // Track JS-created video without attaching to DOM
+    const v1 = fakeWin.document.createElement('video');
+    const div = fakeWin.document.createElement('div');
+    assert.ok(div);
+    v1.src = 'file:///clip.mp4';
+    assert.equal(st.getTrackedVideos().length, 1);
+    assert.equal(st.getTrackedVideos()[0], v1);
+
+    let clonesClosed = 0;
+    const makeFrame = (id) => ({
+      id,
+      codedWidth: 640,
+      closed: false,
+      clone() {
+        const c = { id: `${id}-clone`, codedWidth: 640, closed: false, close() { this.closed = true; clonesClosed++; } };
+        return c;
+      },
+      close() { this.closed = true; }
+    });
+
+    let activeFrame = makeFrame('f1');
+    st.registerVideoSource(v1, () => activeFrame);
+    assert.equal(st.managedCount, 1);
+
+    // Canvas 2D + OffscreenCanvas 2D
+    const c2d = new FakeC2D();
+    const off = new FakeOffC2D();
+    assert.equal(c2d.drawImage(v1, 0, 0, 640, 360), 'ok-draw');
+    assert.equal(c2d.createPattern(v1, 'no-repeat'), 'ok-pat');
+    off.drawImage(v1, 0, 0);
+    off.createPattern(v1, 'repeat');
+
+    // WebGL 1 & 2 overloads
+    const gl1 = new FakeGL1();
+    const gl2 = new FakeGL2();
+    gl1.texImage2D(1, 0, 2, 3, 4, v1);
+    gl1.texSubImage2D(1, 0, 0, 0, 3, 4, v1);
+    gl2.texImage2D(1, 0, 2, 640, 360, 0, 3, 4, v1);
+    gl2.texSubImage2D(1, 0, 0, 0, 640, 360, 3, 4, v1);
+    gl2.texImage3D(1, 0, 2, 640, 360, 1, 0, 3, 4, v1);
+    gl2.texSubImage3D(1, 0, 0, 0, 0, 640, 360, 1, 3, 4, v1);
+
+    // WebGPU
+    const q = new FakeGPUQueue();
+    const d = new FakeGPUDevice();
+    const srcDesc = { source: v1, flipY: true };
+    q.copyExternalImageToTexture(srcDesc, { texture: 't' }, [640, 360]);
+    assert.equal(srcDesc.source, v1, 'must not mutate caller descriptor');
+    assert.equal(d.importExternalTexture({ source: v1 }), 'ext-tex');
+
+    // createImageBitmap resolve + reject both close cloned VideoFrame
+    const bmp = await fakeWin.createImageBitmap(v1);
+    assert.equal(bmp.bmpFrom.id, 'f1-clone');
+    assert.equal(clonesClosed, 1);
+    assert.equal(activeFrame.closed, false);
+
+    failNextBitmap = true;
+    await assert.rejects(() => fakeWin.createImageBitmap(v1), /boom/);
+    assert.equal(clonesClosed, 2);
+
+    // Verify all calls received activeFrame (or its clone for cib)
+    assert.equal(calls.find((c) => c[0] === 'c2d.drawImage')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'c2d.createPattern')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'off.drawImage')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'off.createPattern')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl1.texImage2D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl1.texSubImage2D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl2.texImage2D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl2.texSubImage2D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl2.texImage3D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gl2.texSubImage3D')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gpu.copy')[1], activeFrame);
+    assert.equal(calls.find((c) => c[0] === 'gpu.import')[1], activeFrame);
+
+    // Closed VideoFrame falls back to original source; unregister resets managedCount
+    activeFrame = { codedWidth: 0 };
+    c2d.drawImage(v1, 0, 0);
+    assert.equal(calls[calls.length - 1][1], v1);
+    st.unregisterVideoSource(v1);
+    assert.equal(st.managedCount, 0);
+  });
+
+  it('respects SEEK2MP4_VIDEO_SOURCE_REDIRECT=0 opt-out without patching prototypes', () => {
+    const prev = process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
+    try {
+      process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT = '0';
+      assert.equal(isVideoSourceRedirectEnabled(), false);
+      const origDraw = () => {};
+      const fakeWin = { CanvasRenderingContext2D: { prototype: { drawImage: origDraw } } };
+      assert.equal(installVideoSourceRedirect(fakeWin), null);
+      assert.equal(fakeWin.CanvasRenderingContext2D.prototype.drawImage, origDraw);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
+      else process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT = prev;
+    }
+  });
+});

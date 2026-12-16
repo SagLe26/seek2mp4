@@ -1,0 +1,58 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #111827; }
+#vHidden { display: none; }
+canvas { display: block; width: 640px; height: 360px; }
+</style></head><body>
+<video id="vHidden" src="r42-clip-30fps.mp4" muted playsinline></video>
+<canvas id="c" width="640" height="360"></canvas>
+<script>
+// Video 1: in-DOM display:none; Video 2: created by JS and NEVER attached to DOM.
+const vHidden = document.getElementById('vHidden');
+const vDetached = document.createElement('video');
+vDetached.src = 'r42-clip-60fps.mp4';
+vDetached.muted = true;
+vDetached.playsInline = true;
+
+const ctx = document.getElementById('c').getContext('2d');
+const params = new URLSearchParams(location.search);
+const api = params.get('api') || 'all';
+
+window.seek = async (t) => {
+  ctx.clearRect(0, 0, 640, 360);
+  if (api === 'bitmap') {
+    if (vDetached.readyState >= 2) {
+      const bmp = await createImageBitmap(vDetached);
+      ctx.drawImage(bmp, 0, 0, 640, 360);
+      bmp.close();
+    }
+    return;
+  }
+  if (api === 'pattern') {
+    if (vHidden.readyState >= 2) {
+      const pat = ctx.createPattern(vHidden, 'no-repeat');
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, 640, 360);
+    }
+    return;
+  }
+  // Default 'all': top-left drawImage(vHidden), top-right drawImage(vDetached),
+  // bottom-left createPattern(vHidden), bottom-right createImageBitmap(vDetached).
+  if (vHidden.readyState >= 2) {
+    ctx.drawImage(vHidden, 0, 0, 320, 180, 0, 0, 320, 180);
+    const pat = ctx.createPattern(vHidden, 'no-repeat');
+    ctx.save();
+    ctx.translate(0, 180);
+    ctx.fillStyle = pat;
+    ctx.fillRect(0, 0, 320, 180);
+    ctx.restore();
+  }
+  if (vDetached.readyState >= 2) {
+    ctx.drawImage(vDetached, 0, 0, 320, 180, 320, 0, 320, 180);
+    const bmp = await createImageBitmap(vDetached, 0, 0, 320, 180);
+    ctx.drawImage(bmp, 320, 180, 320, 180);
+    bmp.close();
+  }
+};
+</script></body></html>

@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #000; }
+#v { position: absolute; left: 0; top: 0; width: 320px; height: 360px; object-fit: fill; }
+#c { position: absolute; left: 320px; top: 0; width: 320px; height: 360px; display: block; }
+</style></head><body>
+<video id="v" src="r42-clip-30fps.mp4" muted playsinline autoplay></video>
+<canvas id="c" width="320" height="360"></canvas>
+<script>
+const v = document.getElementById('v');
+const ctx = document.getElementById('c').getContext('2d');
+function tick() {
+  ctx.clearRect(0, 0, 320, 360);
+  if (v.readyState >= 2) {
+    ctx.drawImage(v, 0, 0, 320, 360);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

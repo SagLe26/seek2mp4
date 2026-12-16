@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
 import { electronRuntimeStatus } from '../dist/env.js';
@@ -2214,5 +2214,170 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
     assert.doesNotMatch(r1.stderr, /IntersectionObserver|ResizeObserver/, 'workers=1 must not warn');
     assert.match(r2.stderr, /IntersectionObserver\/ResizeObserver.*workers=2/, 'workers=2 stderr must warn');
     assert.match(r2.stdout, /IntersectionObserver\/ResizeObserver.*workers=2/, 'workers=2 --stats must include warning');
+  });
+});
+
+describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS videos, and VT', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const fixUrl = (name, qs = '') => pathToFileURL(path.join(rootDir, 'test', 'fixtures', name)).href + qs;
+  const clip30 = path.join(rootDir, 'test', 'fixtures', 'r42-clip-30fps.mp4');
+  const clip60 = path.join(rootDir, 'test', 'fixtures', 'r42-clip-60fps.mp4');
+  let tmpDir;
+  let ffmpegBin;
+
+  before(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-r42-'));
+    ffmpegBin = resolveFfmpeg();
+    if (!fs.existsSync(clip30)) {
+      execFileSync(ffmpegBin, [
+        '-y', '-v', 'error', '-f', 'lavfi',
+        '-i', "color=c=#182030:s=640x360:r=30:d=2,geq=r='clip(40+200*sin(2*PI*(X/640+T/2)),0,255)':g='clip(40+200*sin(2*PI*(Y/360+T/1.5+0.33)),0,255)':b='clip(40+200*sin(2*PI*((X+Y)/1000-T/1.2+0.66)),0,255)'",
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', '10', '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+        '-g', '30', '-movflags', '+faststart', clip30
+      ], { windowsHide: true });
+    }
+    if (!fs.existsSync(clip60)) {
+      execFileSync(ffmpegBin, [
+        '-y', '-v', 'error', '-f', 'lavfi',
+        '-i', "color=c=#182030:s=640x360:r=60:d=2,geq=r='clip(40+200*cos(2*PI*(X/640-T/1.4)),0,255)':g='clip(40+200*sin(2*PI*(Y/360+T/1.1)),0,255)':b='clip(40+200*cos(2*PI*((X-Y)/640+T/1.7)),0,255)'",
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', '10', '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+        '-g', '60', '-movflags', '+faststart', clip60
+      ], { windowsHide: true });
+    }
+  });
+
+  after(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function extractFrameRgb(mp4Path, frameIdx, cropFilter = null) {
+    const vf = cropFilter ? `select=eq(n\\,${frameIdx}),${cropFilter}` : `select=eq(n\\,${frameIdx})`;
+    return execFileSync(ffmpegBin, [
+      '-v', 'error', '-i', mp4Path,
+      '-vf', vf, '-fps_mode', 'passthrough', '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+    ], { maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+  }
+
+  function computePsnr(a, b) {
+    assert.equal(a.length, b.length, `buffer length mismatch: ${a.length} vs ${b.length}`);
+    let mse = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i] - b[i];
+      mse += d * d;
+    }
+    mse /= a.length;
+    return mse === 0 ? 99 : 10 * Math.log10((255 * 255) / mse);
+  }
+
+  function assertMatchesRefAt3Times(outMp4, refMp4, srcFps, renFps, label) {
+    for (const t of [0.25, 1.0, 1.75]) {
+      const renIdx = Math.round(t * renFps);
+      const actualT = renIdx / renFps;
+      const srcIdx = Math.floor(actualT * srcFps + 1e-3);
+      const got = extractFrameRgb(outMp4, renIdx);
+      const ref = extractFrameRgb(refMp4, srcIdx);
+      const p = computePsnr(got, ref);
+      assert.ok(p >= 40, `${label} at t=${t}s (ren f=${renIdx}, src f=${srcIdx}): expected PSNR >= 40 dB, got ${p.toFixed(2)} dB`);
+    }
+  }
+
+  it('redirects 2D ctx.drawImage(<video>) on window.seek across matching and mismatched FPS with w1 == w2 and opt-out', async () => {
+    const o1 = path.join(tmpDir, 'r42-2d-30in30-w1.mp4');
+    const o2 = path.join(tmpDir, 'r42-2d-30in30-w2.mp4');
+    await render({ entry: fixUrl('r42-video-2d-drawimage.html', '?src=r42-clip-30fps.mp4'), output: o1, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-2d-drawimage.html', '?src=r42-clip-30fps.mp4'), output: o2, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), '2D drawImage must be byte-identical w1 == w2');
+    assertMatchesRefAt3Times(o1, clip30, 30, 30, '2D drawImage 30in30');
+
+    // Mismatched FPS: 30 fps source rendered at 60 fps, and 60 fps source rendered at 30 fps
+    const o30in60 = path.join(tmpDir, 'r42-2d-30in60.mp4');
+    await render({ entry: fixUrl('r42-video-2d-drawimage.html', '?src=r42-clip-30fps.mp4'), output: o30in60, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assertMatchesRefAt3Times(o30in60, clip30, 30, 60, '2D drawImage 30in60');
+
+    const o60in30 = path.join(tmpDir, 'r42-2d-60in30.mp4');
+    await render({ entry: fixUrl('r42-video-2d-drawimage.html', '?src=r42-clip-60fps.mp4'), output: o60in30, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assertMatchesRefAt3Times(o60in30, clip60, 60, 30, '2D drawImage 60in30');
+
+    // Opt-out SEEK2MP4_VIDEO_SOURCE_REDIRECT=0 disables video source redirection
+    const oOff = path.join(tmpDir, 'r42-2d-optout.mp4');
+    const prev = process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
+    try {
+      process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT = '0';
+      await render({ entry: fixUrl('r42-video-2d-drawimage.html', '?src=r42-clip-30fps.mp4'), output: oOff, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
+      else process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT = prev;
+    }
+    assert.notEqual(sha256File(oOff), sha256File(o1), 'SEEK2MP4_VIDEO_SOURCE_REDIRECT=0 must disable redirect');
+  });
+
+  it('redirects WebGL1/WebGL2 texImage2D and texSubImage2D(<video>) accurately with w1 == w2', async () => {
+    const g1 = path.join(tmpDir, 'r42-gl1-w1.mp4');
+    const g2 = path.join(tmpDir, 'r42-gl1-w2.mp4');
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-60fps.mp4'), output: g1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-60fps.mp4'), output: g2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(g1), sha256File(g2), 'WebGL1 texImage2D must be byte-identical w1 == w2');
+    assertMatchesRefAt3Times(g1, clip60, 60, 60, 'WebGL1 texImage2D 60in60');
+
+    const gSub = path.join(tmpDir, 'r42-gl1-sub.mp4');
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-30fps.mp4&mode=sub'), output: gSub, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assertMatchesRefAt3Times(gSub, clip30, 30, 30, 'WebGL1 texSubImage2D 30in30');
+
+    const g2Out = path.join(tmpDir, 'r42-gl2-30in60.mp4');
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-30fps.mp4&gl=2'), output: g2Out, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assertMatchesRefAt3Times(g2Out, clip30, 30, 60, 'WebGL2 texImage2D 30in60');
+  });
+
+  it('redirects hidden (display:none) and detached JS-created multiple <video> via drawImage, createPattern, and createImageBitmap', async () => {
+    const m1 = path.join(tmpDir, 'r42-multi-w1.mp4');
+    const m2 = path.join(tmpDir, 'r42-multi-w2.mp4');
+    await render({ entry: fixUrl('r42-video-hidden-js.html'), output: m1, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-hidden-js.html'), output: m2, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(m1), sha256File(m2), 'hidden + detached JS multi-video must be byte-identical w1 == w2');
+
+    for (const idx30 of [8, 30, 52]) {
+      const ref30 = extractFrameRgb(clip30, idx30, 'crop=320:180:0:0');
+      const ref60 = extractFrameRgb(clip60, idx30 * 2, 'crop=320:180:0:0');
+      const qTL = extractFrameRgb(m1, idx30, 'crop=320:180:0:0');
+      const qBL = extractFrameRgb(m1, idx30, 'crop=320:180:0:180');
+      const qTR = extractFrameRgb(m1, idx30, 'crop=320:180:320:0');
+      const qBR = extractFrameRgb(m1, idx30, 'crop=320:180:320:180');
+      assert.ok(computePsnr(qTL, ref30) >= 40, `f=${idx30} drawImage(hidden) PSNR < 40 dB`);
+      assert.ok(computePsnr(qBL, ref30) >= 40, `f=${idx30} createPattern(hidden) PSNR < 40 dB`);
+      assert.ok(computePsnr(qTR, ref60) >= 40, `f=${idx30} drawImage(detached) PSNR < 40 dB`);
+      assert.ok(computePsnr(qBR, ref60) >= 40, `f=${idx30} createImageBitmap(detached) PSNR < 40 dB`);
+    }
+  });
+
+  it('seeks <video> before virtual-time step on VT 2D, VT WebGL, and visible-<video>+canvas pages with w1 == w2', async () => {
+    const v1 = path.join(tmpDir, 'r42-vt-w1.mp4');
+    const v2 = path.join(tmpDir, 'r42-vt-w2.mp4');
+    await render({ entry: fixUrl('r42-video-vt.html', '?src=r42-clip-30fps.mp4'), output: v1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-vt.html', '?src=r42-clip-30fps.mp4'), output: v2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(v1), sha256File(v2), 'VT drawImage must be byte-identical w1 == w2');
+    assertMatchesRefAt3Times(v1, clip30, 30, 60, 'VT 2D drawImage 30in60');
+
+    const vg1 = path.join(tmpDir, 'r42-vt-gl-w1.mp4');
+    const vg2 = path.join(tmpDir, 'r42-vt-gl-w2.mp4');
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-60fps.mp4&vt=1'), output: vg1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-webgl-teximage.html', '?src=r42-clip-60fps.mp4&vt=1'), output: vg2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(vg1), sha256File(vg2), 'VT WebGL texImage2D must be byte-identical w1 == w2');
+    assertMatchesRefAt3Times(vg1, clip60, 60, 60, 'VT WebGL texImage2D 60in60');
+
+    // Visible <video> (left half) + 2D <canvas> drawImage(v) (right half) must show the same frame
+    const vis1 = path.join(tmpDir, 'r42-vis-w1.mp4');
+    const vis2 = path.join(tmpDir, 'r42-vis-w2.mp4');
+    await render({ entry: fixUrl('r42-video-visible-and-canvas.html'), output: vis1, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fixUrl('r42-video-visible-and-canvas.html'), output: vis2, width: 640, height: 360, fps: 30, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(vis1), sha256File(vis2), 'visible <video> + canvas must be byte-identical w1 == w2');
+    for (const idx of [8, 30, 52]) {
+      const left = extractFrameRgb(vis1, idx, 'crop=320:360:0:0');
+      const right = extractFrameRgb(vis1, idx, 'crop=320:360:320:0');
+      const p = computePsnr(left, right);
+      assert.ok(p >= 40, `visible video left vs canvas right at f=${idx}: expected PSNR >= 40 dB, got ${p.toFixed(2)} dB`);
+    }
   });
 });

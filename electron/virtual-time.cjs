@@ -574,6 +574,7 @@ function install(win) {
   }
   if (typeof win.ResizeObserver === 'function') {
     const OrigRO = win.ResizeObserver;
+    natives.ResizeObserver = OrigRO;
     patchedMethods.push([win, 'ResizeObserver', OrigRO]);
     win.ResizeObserver = new Proxy(OrigRO, {
       construct(target, args, newTarget) {

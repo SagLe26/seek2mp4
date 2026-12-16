@@ -60,14 +60,22 @@ if (typeof window !== 'undefined' && ipcRenderer) {
       try { ipcRenderer.send('seek2mp4-sdft-text', { segGen: curSegGen }); } catch {}
     }
   };
+  const videoRedirect = require('./video-source-redirect.cjs').installVideoSourceRedirect(window, {
+    deferCanvas2dPatch: true
+  });
   const watchWebgl = (Ctor) => {
     if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
     const orig = Ctor.prototype.getContext;
     Ctor.prototype.getContext = function (type) {
       const res = orig.apply(this, arguments);
-      if (!webglNotified && res && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
-        webglNotified = true;
-        try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
+      if (res) {
+        if (videoRedirect && !isInternalOverlayCanvas(this)) {
+          videoRedirect.markCanvasContextUsed();
+        }
+        if (!webglNotified && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
+          webglNotified = true;
+          try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
+        }
       }
       return res;
     };
@@ -75,14 +83,33 @@ if (typeof window !== 'undefined' && ipcRenderer) {
   const watchCanvas2dProto = (Ctor) => {
     if (!Ctor || !Ctor.prototype) return;
     const proto = Ctor.prototype;
-    for (const method of ['drawImage', 'createPattern']) {
-      if (typeof proto[method] === 'function') {
-        const orig = proto[method];
-        proto[method] = function (source) {
-          noteCanvasToCanvas(this, source);
-          return orig.apply(this, arguments);
-        };
-      }
+    if (typeof proto.drawImage === 'function') {
+      const orig = proto.drawImage;
+      proto.drawImage = function (source) {
+        if (videoRedirect && videoRedirect.managedCount > 0 && arguments.length >= 3) {
+          const vf = videoRedirect.resolveVideoFrame(source);
+          if (vf) {
+            const args = Array.prototype.slice.call(arguments);
+            args[0] = vf;
+            return orig.apply(this, args);
+          }
+        }
+        noteCanvasToCanvas(this, source);
+        return orig.apply(this, arguments);
+      };
+    }
+    if (typeof proto.createPattern === 'function') {
+      const orig = proto.createPattern;
+      proto.createPattern = function (source, repetition) {
+        if (videoRedirect && videoRedirect.managedCount > 0 && arguments.length >= 2) {
+          const vf = videoRedirect.resolveVideoFrame(source);
+          if (vf) {
+            return orig.call(this, vf, repetition);
+          }
+        }
+        noteCanvasToCanvas(this, source);
+        return orig.apply(this, arguments);
+      };
     }
     for (const method of ['fillText', 'strokeText']) {
       if (typeof proto[method] === 'function') {
