@@ -48,6 +48,16 @@ export interface SegmentStats {
   /** Time from the last frame to encoder finishing the segment file. */
   drainMs: number;
   totalMs: number;
+  /** Segment dispatch timestamp relative to job start (ms). */
+  startMs: number;
+  /** Capture completion timestamp relative to job start (ms). */
+  captureEndMs: number;
+  /** Full segment completion timestamp including encoder drain relative to job start (ms). */
+  endMs: number;
+  /** Worker idle gap before starting this segment (ms; 0 for the worker's first segment). */
+  idleBeforeMs: number;
+  /** Per-frame capture durations in milliseconds (0-based frame index within this segment). */
+  frameMs: number[];
   gpuRenderer: string;
   rawH264?: boolean;
   inMemoryAvcc?: boolean;
@@ -251,6 +261,10 @@ interface ActiveJobState {
   headLastSegIndex: number;
   headEndOffset: number;
   tailShmEstBytes: number;
+  jobStartMs: number;
+  segTiming: Map<number, { startMs: number; captureEndMs: number; endMs: number; idleBeforeMs: number }>;
+  workerLastCapEndMs: Map<number, number>;
+  workerActiveSeg: Map<number, number>;
   segDirectTarget: Map<number, string>;
   segFrameProgress: number[];
   results: SegmentStats[];
@@ -456,6 +470,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     slot.busy = true;
     slot.pendingSegs.add(seg.index);
+    const dispatchRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
+    const prevCapEnd = activeJob.workerLastCapEndMs.get(slot.id);
+    const idleBeforeMs = prevCapEnd !== undefined ? Number(Math.max(0, dispatchRel - prevCapEnd).toFixed(2)) : 0;
+    activeJob.segTiming.set(seg.index, { startMs: dispatchRel, captureEndMs: -1, endMs: -1, idleBeforeMs });
+    activeJob.workerActiveSeg.set(slot.id, seg.index);
     let outMode = 0;
     let directTarget = '';
     let directOffset = -1;
@@ -587,6 +606,15 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           activeJob.segFrameProgress[ev.segIndex] = ev.frame;
           emitProgress(activeJob);
         } else if (ev.type === 'seg-captured') {
+          if (activeJob) {
+            const capRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
+            const capSegIdx = typeof ev.segIndex === 'number' ? ev.segIndex : activeJob.workerActiveSeg.get(targetId);
+            if (typeof capSegIdx === 'number') {
+              const rec = activeJob.segTiming.get(capSegIdx);
+              if (rec && rec.captureEndMs < 0) rec.captureEndMs = capRel;
+            }
+            activeJob.workerLastCapEndMs.set(targetId, capRel);
+          }
           slot.busy = false;
           dispatchNext(slot);
         } else if (ev.type === 'seg-chunk' && activeJob && activeJob.onLiveChunk && ev.chunk) {
@@ -607,6 +635,17 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         } else if (ev.type === 'seg-done' && activeJob && typeof ev.segIndex === 'number') {
           slot.pendingSegs.delete(ev.segIndex);
           const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+          const endRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
+          const timing = activeJob.segTiming.get(ev.segIndex);
+          const startMs = timing ? timing.startMs : 0;
+          const captureEndMs = timing ? (timing.captureEndMs >= 0 ? timing.captureEndMs : endRel) : endRel;
+          if (timing) {
+            timing.endMs = endRel;
+            if (timing.captureEndMs < 0) timing.captureEndMs = endRel;
+          }
+          const frameMs: number[] = Array.isArray(ev.frameMs)
+            ? ev.frameMs.map((v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0))
+            : [];
           activeJob.results[ev.segIndex] = {
             segIndex: ev.segIndex,
             worker: targetId,
@@ -623,6 +662,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             overheadMs: Math.max(0, num(ev.preDrainTotalMs) - num(ev.runMs)),
             drainMs: num(ev.drainMs),
             totalMs: num(ev.totalMs),
+            startMs,
+            captureEndMs,
+            endMs: endRel,
+            idleBeforeMs: timing ? timing.idleBeforeMs : 0,
+            frameMs,
             gpuRenderer: String(ev.gpuRenderer || ''),
             ...(ev.rawH264 ? { rawH264: true } : {}),
             ...(ev.inMemoryAvcc ? { inMemoryAvcc: true } : {})
@@ -734,7 +778,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sub: opts.subframes,
     seekMode: currentSeekMode,
     atlas: Boolean(opts.atlas),
-    compositeTransforms: Boolean(opts.compositeTransforms),
+    compositeTransforms: opts.compositeTransforms !== false,
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
     encoder: opts.encoder || 'nvenc',
@@ -817,9 +861,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     await waitAllReady();
   }
 
+  // Same URL and seek mode still sends `navigate`: each worker then reloads only if its page holds
+  // state that cannot rewind (virtual time already stepped), so warm/daemon re-renders of
+  // rAF/timer pages start from t=0 like a cold render. Other pages skip the reload.
   const navigateAll = async (url: string, seekMode: string): Promise<void> => {
     await waitAllReady();
-    if (url === currentUrl && seekMode === currentSeekMode) return;
     currentUrl = url;
     currentSeekMode = seekMode;
     navWaiters = new Map();
@@ -842,7 +888,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (jobOpts.signal?.aborted) throw new Error('Render aborted');
 
     const nextSeek = jobOpts.seekMode || 'auto';
-    if (jobOpts.url && (jobOpts.url !== currentUrl || nextSeek !== currentSeekMode)) {
+    if (jobOpts.url) {
       await navigateAll(jobOpts.url, nextSeek);
     }
 
@@ -866,6 +912,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         headLastSegIndex: schedule.headLastSegIndex,
         headEndOffset: jobOpts.directStream?.mode === 'direct-file' ? jobOpts.directStream.reserveBytes : 0,
         tailShmEstBytes: 0,
+        jobStartMs: performance.now(),
+        segTiming: new Map(),
+        workerLastCapEndMs: new Map(),
+        workerActiveSeg: new Map(),
         segDirectTarget: new Map(),
         segFrameProgress: new Array<number>(jobOpts.segments.length).fill(0),
         results: new Array<SegmentStats>(jobOpts.segments.length),

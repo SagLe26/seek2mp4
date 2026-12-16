@@ -8,6 +8,14 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultQpFor } from './qp.js';
 import {
+  computePoolTelemetry,
+  formatPoolTelemetryLines,
+  type PoolTelemetry,
+  type SlowFrameEntry,
+  type WorkerGanttRow,
+  type WorkerGanttSegment
+} from './stats.js';
+import {
   assertSupportedPlatform,
   DITHER_SEED,
   ensureElectronRuntime,
@@ -102,6 +110,7 @@ export type ResolvedMuxer = 'direct-stream' | 'fmp4-stream' | 'native-mp4' | 'ff
 export interface GpuDeviceCapability {
   name: string;
   nvencEngines: number;
+  vramMiB: number;
 }
 
 export interface GpuCapabilities {
@@ -110,9 +119,26 @@ export interface GpuCapabilities {
   nvencEngines: number;
   nvencEnginesSource: 'env' | 'nvml' | 'dxgi' | 'none';
   physicalGpus: number;
+  vramMiB: number;
+  physicalCores: number;
   gpus: GpuDeviceCapability[];
   nvofAvailable: boolean;
   nvofApiVersion: string;
+}
+
+export interface DefaultWorkersInput {
+  /** Physical CPU core count (<= 0 if unavailable). */
+  physicalCores?: number;
+  /** Logical CPU thread count (e.g. os.cpus().length). */
+  logicalCores: number;
+  /** Dedicated GPU VRAM in MiB (<= 0 if unavailable). */
+  vramMiB?: number;
+  /** Detected NVENC engine count (0 for non-NVENC encoders or unknown). */
+  nvencEngines: number;
+  /** Resolved video encoder. */
+  encoder: ResolvedEncoder;
+  /** Optional segment count upper bound. */
+  segments?: number;
 }
 
 export interface RenderOptions {
@@ -147,10 +173,9 @@ export interface RenderOptions {
   /**
    * Automatically promote JS-animated DOM elements (inline `style.transform !== 'none'`) with
    * `will-change: transform` so Chromium composites cached GPU tiles instead of re-rasterizing
-   * them every frame. Faster on heavy DOM/CSS pages, but pixels differ (~39-42 dB PSNR vs default)
-   * because moving layers are sampled bilinearly from cached rasters instead of re-rastered at
-   * each subpixel/scale delta. Skips elements scaled >2x, perspective/preserve-3d, and caps
-   * promoted layer area to protect VRAM. Off by default.
+   * them every frame. On by default; set to `false` (`--no-composite-transforms`) to force
+   * per-frame DOM re-rasterization. Skips elements scaled >2x, perspective/preserve-3d, and caps
+   * promoted layer area to protect VRAM.
    */
   compositeTransforms?: boolean;
   /**
@@ -198,6 +223,8 @@ export interface RenderResult {
   gpuRenderer: string;
   /** Per-segment timings and counters, in segment order. */
   segmentStats: SegmentStats[];
+  /** Pool scheduling Gantt, idle ratios, and per-frame duration percentiles. */
+  poolStats: PoolTelemetry;
 }
 
 export interface RendererOptions {
@@ -382,8 +409,14 @@ export function getGpuCapabilities(): GpuCapabilities {
         nvencEngines: Number(c.nvencEngines) || 0,
         nvencEnginesSource: (c.nvencEnginesSource || 'none') as GpuCapabilities['nvencEnginesSource'],
         physicalGpus: Number(c.physicalGpus) || 0,
+        vramMiB: Number(c.vramMiB) || 0,
+        physicalCores: Number(c.physicalCores) || 0,
         gpus: Array.isArray(c.gpus)
-          ? c.gpus.map((g: any) => ({ name: String(g.name || ''), nvencEngines: Number(g.nvencEngines) || 0 }))
+          ? c.gpus.map((g: any) => ({
+            name: String(g.name || ''),
+            nvencEngines: Number(g.nvencEngines) || 0,
+            vramMiB: Number(g.vramMiB) || 0
+          }))
           : [],
         nvofAvailable: Boolean(c.nvofAvailable),
         nvofApiVersion: String(c.nvofApiVersion || '')
@@ -398,10 +431,47 @@ export function getGpuCapabilities(): GpuCapabilities {
     nvencEngines: envEngines,
     nvencEnginesSource: envEngines > 0 ? 'env' : 'none',
     physicalGpus: 0,
+    vramMiB: 0,
+    physicalCores: 0,
     gpus: [],
     nvofAvailable: false,
     nvofApiVersion: ''
   };
+}
+
+export function computeDefaultWorkers(input: DefaultWorkersInput): number {
+  const physicalCores = Number(input.physicalCores) || 0;
+  const logicalCores = Math.max(1, Number(input.logicalCores) || 1);
+  const vramMiB = Number(input.vramMiB) || 0;
+  const nvencEngines = input.encoder === 'nvenc' ? Math.max(1, Number(input.nvencEngines) || 1) : 0;
+  const minForNvenc = input.encoder === 'nvenc' ? nvencEngines : 1;
+
+  let workers: number;
+  if (physicalCores > 0 || vramMiB > 0) {
+    // Hardware-aware cap (round 29 USL + VRAM study):
+    // - Reserve 1 physical core for OS/Electron main/NVENC/mux (avoids +47% SMT sibling penalty).
+    // - Keep 20% VRAM headroom + 1024 MiB desktop baseline, ~700 MiB per heavy worker.
+    // - Scale NVENC cap at max(4, nvencEngines * 4).
+    const cpuCap = physicalCores > 0
+      ? Math.max(1, physicalCores - 1)
+      : Math.max(1, Math.floor(logicalCores / 2));
+    const vramCap = vramMiB > 0
+      ? Math.max(1, Math.floor((vramMiB * 0.8 - 1024) / 700))
+      : Infinity;
+    const nvencCap = Math.max(4, nvencEngines * 4);
+    const hwCap = Math.min(cpuCap, vramCap);
+    const floor = Math.min(Math.max(2, minForNvenc), hwCap);
+    workers = Math.max(floor, Math.min(hwCap, nvencCap));
+  } else {
+    // Fallback when physical core / VRAM queries are unavailable.
+    const maxAutoWorkers = Math.max(4, minForNvenc * 2);
+    workers = Math.max(minForNvenc, Math.min(maxAutoWorkers, Math.floor(logicalCores / 2)));
+  }
+
+  if (typeof input.segments === 'number' && input.segments > 0) {
+    workers = Math.min(workers, input.segments);
+  }
+  return Math.max(1, workers);
 }
 
 function hasNativeNvencFast(): boolean {
@@ -1105,9 +1175,13 @@ function resolveRuntimeConfig(opts: {
   }
 
   const detectedNvencEngines = encoder === 'nvenc' ? Math.max(1, gpuCaps.nvencEngines || 1) : 0;
-  const minForNvenc = encoder === 'nvenc' ? detectedNvencEngines : 1;
-  const maxAutoWorkers = Math.max(4, minForNvenc * 2);
-  const defaultWorkers = Math.max(minForNvenc, Math.min(maxAutoWorkers, Math.floor(os.cpus().length / 2)));
+  const defaultWorkers = computeDefaultWorkers({
+    physicalCores: gpuCaps.physicalCores,
+    logicalCores: os.cpus().length,
+    vramMiB: gpuCaps.vramMiB,
+    nvencEngines: detectedNvencEngines,
+    encoder
+  });
   const requestedWorkers = opts.workers ?? defaultWorkers;
 
   return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers };
@@ -1198,7 +1272,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       poolResult = await runWorkerPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
-        compositeTransforms: Boolean(options.compositeTransforms),
+        compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, segments, directStream,
@@ -1253,7 +1327,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       audio: Boolean(audioTrack),
       ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
       gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
-      segmentStats: poolResult.stats
+      segmentStats: poolResult.stats,
+      poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers)
     };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -1291,7 +1366,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
-        compositeTransforms: Boolean(options.compositeTransforms),
+        compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, waitReady: false
@@ -1335,7 +1410,8 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         segments: segments.length,
         workers: effectiveWorkers,
         gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
-        segmentStats: res.stats
+        segmentStats: res.stats,
+        poolStats: computePoolTelemetry(res.stats, effectiveWorkers)
       };
     } catch (err) {
       if (pool) { try { pool.releaseShm(); await pool.close(); } catch {} }
@@ -1373,7 +1449,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
-      compositeTransforms: Boolean(options.compositeTransforms),
+      compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
       tmpDir, waitReady: true
@@ -1503,7 +1579,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           audio: Boolean(audioTrack),
           ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
           gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
-          segmentStats: res.stats
+          segmentStats: res.stats,
+          poolStats: computePoolTelemetry(res.stats, Math.min(pool.workerCount, segments.length))
         };
       } finally {
         fmp4Emitter?.dispose();
@@ -1574,7 +1651,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             segments: segments.length,
             workers: Math.min(pool.workerCount, segments.length),
             gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
-            segmentStats: res.stats
+            segmentStats: res.stats,
+            poolStats: computePoolTelemetry(res.stats, Math.min(pool.workerCount, segments.length))
           };
         } catch (err) {
           pool.releaseShm();
@@ -1613,6 +1691,14 @@ export {
   type Fmp4MediaSegmentOptions
 } from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';
+export {
+  computePoolTelemetry,
+  formatPoolTelemetryLines,
+  type PoolTelemetry,
+  type SlowFrameEntry,
+  type WorkerGanttRow,
+  type WorkerGanttSegment
+} from './stats.js';
 export { startDaemon, stopDaemon, getDaemonStatus, renderViaDaemon, type DaemonStatus } from './daemon.js';
 
 export { extractMp4AudioTrack, type ExtractedAudioTrack } from './mp4-muxer.js';

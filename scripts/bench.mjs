@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRenderer, getGpuCapabilities, render, renderStream } from '../dist/index.js';
+import { computeDefaultWorkers, createRenderer, getGpuCapabilities, render, renderStream } from '../dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
@@ -38,10 +38,11 @@ Options:
   --shutter <n>              Shutter angle fraction, 0-1 (default: 0.5)
   --blur-mode <mode>         subframe | optical-flow (default: subframe)
   --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
-  --workers <n>              Parallel Electron workers (default: max(2, detected NVENC engines))
+  --workers <n>              Parallel Electron workers (default: hardware-aware cap from cores, VRAM, NVENC)
   --segment-seconds <sec|auto> Segment length in seconds (default: 2); auto = one segment per worker
   --graphite                 Experimental Skia Graphite raster (faster heavy canvas, not byte-repeatable)
-  --composite-transforms     Promote JS-animated style.transform elements with will-change: transform
+  --no-composite-transforms  Disable automatic will-change: transform promotion (on by default)
+  --composite-transforms     Explicitly enable automatic transform compositing (default)
   --atlas                    Subframe Atlas (--subframes 2+) or Temporal Frame Atlas (sub=1 / --nvof)
   --encoder <mode>           auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>            NVENC preset: fast | balanced | quality (default: balanced)
@@ -76,7 +77,7 @@ function parseArgs(argv) {
   let output = '';
   let atlas = false;
   let graphite = false;
-  let compositeTransforms = false;
+  let compositeTransforms = true;
 
   const take = (i, flag) => {
     if (i + 1 >= argv.length) throw new Error(`Missing value for ${flag}`);
@@ -113,6 +114,7 @@ function parseArgs(argv) {
     else if (a === '--atlas') atlas = true;
     else if (a === '--graphite') graphite = true;
     else if (a === '--composite-transforms') compositeTransforms = true;
+    else if (a === '--no-composite-transforms') compositeTransforms = false;
     else if (a === '--ffmpeg') ffmpegPath = take(i++, a);
     else if (a === '-o' || a === '--output') output = path.resolve(take(i++, a));
     else throw new Error(`Unknown option: ${a}`);
@@ -152,7 +154,13 @@ function printStatsTable(res) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const caps = getGpuCapabilities();
-  const effectiveWorkers = opts.workers ?? Math.max(2, caps.nvencEngines || 1);
+  const effectiveWorkers = opts.workers ?? computeDefaultWorkers({
+    physicalCores: caps.physicalCores,
+    logicalCores: os.cpus().length,
+    vramMiB: caps.vramMiB,
+    nvencEngines: caps.nvencEngines,
+    encoder: opts.encoder === 'auto' ? (caps.nvencAvailable ? 'nvenc' : 'x264') : opts.encoder
+  });
   const tmpDir = opts.output ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-bench-'));
   const outPath = opts.output || path.join(tmpDir, 'bench.mp4');
 
@@ -161,7 +169,7 @@ async function main() {
   const nvLabel = caps.nvencEngines > 0 ? `, nvencEngines=${caps.nvencEngines}` : '';
   console.log(
     `Benchmarking ${relEntry} (${opts.width}x${opts.height} @ ${opts.fps} fps, `
-    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${opts.graphite ? ', graphite' : ''}${opts.compositeTransforms ? ', composite-transforms' : ''}${nvLabel})`
+    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${opts.graphite ? ', graphite' : ''}${!opts.compositeTransforms ? ', no-composite-transforms' : ''}${nvLabel})`
   );
 
   try {

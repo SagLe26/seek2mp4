@@ -6,7 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { render, resolveFfmpeg } from '../dist/index.js';
+import { createRenderer, render, resolveFfmpeg } from '../dist/index.js';
 
 const ffmpegBin = resolveFfmpeg();
 
@@ -130,4 +130,21 @@ test('virtual-time: l-slow-start renders motion after 2s without false positive'
   const f0 = buf.subarray(0, frameBytes);
   const fLast = buf.subarray(buf.length - frameBytes);
   assert.notEqual(Buffer.compare(f0, fLast), 0, 'Slow-start page must animate after 2s');
+});
+
+test('virtual-time: warm renderer re-renders the same page from t=0 (no rewind error) byte-identically to cold', async () => {
+  const entry = path.join(fixturesDir, 'g-canvas-particles.html');
+  const cold = path.join(tmpDir, 'g-cold.mp4');
+  const warm1 = path.join(tmpDir, 'g-warm1.mp4');
+  const warm2 = path.join(tmpDir, 'g-warm2.mp4');
+  await render({ entry, output: cold, width: 1920, height: 1080, fps: 60, duration: 4, subframes: 1, workers: 2 });
+  const renderer = await createRenderer({ entry, width: 1920, height: 1080, fps: 60, workers: 2 });
+  try {
+    await renderer.render({ output: warm1, duration: 4 });
+    await renderer.render({ output: warm2, duration: 4 });
+  } finally {
+    await renderer.close();
+  }
+  assert.equal(sha256(warm1), sha256(cold), 'first warm render must match cold');
+  assert.equal(sha256(warm2), sha256(cold), 'second warm render of the same page must match cold');
 });

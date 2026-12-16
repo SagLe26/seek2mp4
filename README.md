@@ -2,7 +2,7 @@
 
 Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.seek(t)`, a pure function of time `t` in seconds, and seek2mp4 renders every frame on the GPU.
 
-- **Fast:** frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. On an RTX 3060 Laptop with a warm renderer, a 24 s 1080x1920 DOM motion page renders in 1.8 s and a heavy 15 s 1080p60 canvas reel (9,000 particles, 3D mesh) in 5.7 s (2.2 s with `--graphite`). Against 6 parallel Playwright browsers taking screenshots into ffmpeg, it is 4x faster without blur and 12x faster with 8-subframe blur, both cold ([benchmarks](docs/benchmarks.md#compared-with-playwright-screenshots--ffmpeg)).
+- **Fast:** frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. On an RTX 3060 Laptop with a warm renderer, a 24 s 1080x1920 DOM motion page renders in 1.8 s, a heavy 15 s 1080p60 DOM/SVG page (`motion-dom`) in 3.5 s (with automatic transform compositing on by default), and a heavy 15 s 1080p60 canvas reel (9,000 particles, 3D mesh) in 5.4 s (2.2 s with `--graphite`). Against 6 parallel Playwright browsers taking screenshots into ffmpeg, it is 4x faster without blur and 12x faster with 8-subframe blur, both cold ([benchmarks](docs/benchmarks.md#compared-with-playwright-screenshots--ffmpeg)).
 - **Deterministic:** light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts; heavy DOM/SVG, CSS-filter and GPU-canvas pages can differ by ~1 grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB, invisible; see [pages](docs/pages.md)).
 - **Motion blur:** real subframe blur, or hardware optical-flow blur from one capture per frame (`--nvof`).
 - **More than a file:** live fragmented MP4 streaming, audio pass-through from the page's video, and a warm renderer for many renders in a row.
@@ -79,8 +79,10 @@ More in [writing pages](docs/pages.md), including determinism, fonts and the `10
 | `--qp N` | `11` | Quality and size. Higher means smaller files |
 | `-o -` | — | Stream fragmented MP4 to stdout while rendering |
 | `--daemon` | off | Keep a warm renderer between CLI renders |
+| `--no-composite-transforms` | compositing on | Disable automatic `will-change: transform` compositing for JS-animated DOM transforms |
+| `--stats` | off | Print per-segment table, pool Gantt, idle ratios, and frame latency percentiles |
 
-All options, commands and environment variables are in [options](docs/options.md).
+Default worker count scales automatically from physical CPU cores, dedicated GPU VRAM, and detected NVENC engines. All options, commands and environment variables are in [options](docs/options.md).
 
 ## Documentation
 

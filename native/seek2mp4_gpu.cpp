@@ -902,13 +902,34 @@ static int detect_nvenc_engines_for_name(const char* rawName) {
   return 1;
 }
 
-struct GpuInfoEntry { std::string name; int nvencEngines = 0; };
+static int detect_physical_cpu_cores() {
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+  if (len == 0) return 0;
+  std::vector<uint8_t> buf(len);
+  if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) {
+    return 0;
+  }
+  int cores = 0;
+  DWORD off = 0;
+  while (off < len) {
+    auto* info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
+    if (info->Size == 0) break;
+    if (info->Relationship == RelationProcessorCore) cores++;
+    off += info->Size;
+  }
+  return cores;
+}
+
+struct GpuInfoEntry { std::string name; int nvencEngines = 0; int vramMiB = 0; };
 struct GpuCaps {
   std::string gpuRenderer;
   bool nvencAvailable = false;
   int nvencEngines = 0;
   std::string nvencEnginesSource = "none";
   int physicalGpus = 0;
+  int vramMiB = 0;
+  int physicalCores = 0;
   std::vector<GpuInfoEntry> gpus;
   bool nvofAvailable = false;
   std::string nvofApiVersion;
@@ -932,6 +953,7 @@ struct SharedGpu {
 
   std::string gpuRenderer;
   std::string adapterName;
+  int adapterVramMiB = 0;
   LUID adapterLuid = {};
   bool hasAdapterLuid = false;
   std::mutex nvofMtx; // NVOF lifecycle (create/init/register/unregister/destroy) across engines
@@ -1010,6 +1032,7 @@ struct SharedGpu {
           char nameBuf[256] = {};
           WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, nameBuf, sizeof(nameBuf), nullptr, nullptr);
           adapterName = nameBuf;
+          adapterVramMiB = (int)(ad.DedicatedVideoMemory / (1024ULL * 1024ULL));
           gpuRenderer = std::string("D3D11 Native (") + nameBuf + ")";
           adapterLuid = ad.AdapterLuid;
           hasAdapterLuid = true;
@@ -1029,6 +1052,8 @@ struct SharedGpu {
     std::string initErr;
     bool d3dOk = ensureInit(initErr);
     caps.gpuRenderer = d3dOk ? gpuRenderer : "";
+    caps.vramMiB = d3dOk ? adapterVramMiB : 0;
+    caps.physicalCores = detect_physical_cpu_cores();
     caps.nvencAvailable = ensureNvencApi();
     caps.nvofAvailable = d3dOk ? ensureNvofApi() : false;
     if (nvofApiLoaded && nvofApiVersion > 0) {
@@ -1043,19 +1068,30 @@ struct SharedGpu {
       auto pCount = (PFN_nvmlDeviceGetCount_v2)GetProcAddress(nvml, "nvmlDeviceGetCount_v2");
       auto pHandle = (PFN_nvmlDeviceGetHandleByIndex_v2)GetProcAddress(nvml, "nvmlDeviceGetHandleByIndex_v2");
       auto pName = (PFN_nvmlDeviceGetName)GetProcAddress(nvml, "nvmlDeviceGetName");
+      auto pMem = (PFN_nvmlDeviceGetMemoryInfo)GetProcAddress(nvml, "nvmlDeviceGetMemoryInfo");
       if (pInit && pShut && pCount && pHandle && pName && pInit() == 0) {
         unsigned int count = 0;
         if (pCount(&count) == 0 && count > 0) {
           caps.physicalGpus = (int)count;
           int totalEngines = 0;
+          int maxVramMiB = 0;
           for (unsigned int i = 0; i < count; i++) {
             void* hDev = nullptr; char name[128] = {};
             if (pHandle(i, &hDev) == 0 && hDev && pName(hDev, name, sizeof(name)) == 0) {
               int eng = detect_nvenc_engines_for_name(name);
-              caps.gpus.push_back({ name, eng });
+              int gpuVramMiB = 0;
+              if (pMem) {
+                nvmlMemory_t mem = {};
+                if (pMem(hDev, &mem) == 0 && mem.total > 0) {
+                  gpuVramMiB = (int)(mem.total / (1024ULL * 1024ULL));
+                }
+              }
+              if (gpuVramMiB > maxVramMiB) maxVramMiB = gpuVramMiB;
+              caps.gpus.push_back({ name, eng, gpuVramMiB });
               totalEngines += eng;
             }
           }
+          if (maxVramMiB > 0) caps.vramMiB = maxVramMiB;
           caps.nvencEngines = totalEngines;
           caps.nvencEnginesSource = "nvml";
         }
@@ -1066,7 +1102,7 @@ struct SharedGpu {
     if (caps.physicalGpus == 0 && !adapterName.empty()) {
       int eng = detect_nvenc_engines_for_name(adapterName.c_str());
       if (eng > 0) {
-        caps.physicalGpus = 1; caps.gpus.push_back({ adapterName, eng });
+        caps.physicalGpus = 1; caps.gpus.push_back({ adapterName, eng, adapterVramMiB });
         caps.nvencEngines = eng; caps.nvencEnginesSource = "dxgi";
       }
     }
@@ -3472,6 +3508,8 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
   set_prop_int(env, out, "nvencEngines", caps.nvencEngines);
   set_prop_str(env, out, "nvencEnginesSource", caps.nvencEnginesSource.c_str());
   set_prop_int(env, out, "physicalGpus", caps.physicalGpus);
+  set_prop_int(env, out, "vramMiB", caps.vramMiB);
+  set_prop_int(env, out, "physicalCores", caps.physicalCores);
   set_prop_bool(env, out, "nvofAvailable", caps.nvofAvailable);
   set_prop_str(env, out, "nvofApiVersion", caps.nvofApiVersion.c_str());
   napi_value arr = nullptr;
@@ -3480,6 +3518,7 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
     napi_value item = nullptr; p_create_object(env, &item);
     set_prop_str(env, item, "name", caps.gpus[i].name.c_str());
     set_prop_int(env, item, "nvencEngines", caps.gpus[i].nvencEngines);
+    set_prop_int(env, item, "vramMiB", caps.gpus[i].vramMiB);
     p_set_element(env, arr, (uint32_t)i, item);
   }
   p_set_named_property(env, out, "gpus", arr);

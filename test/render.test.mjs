@@ -1396,23 +1396,33 @@ window.seek(0);
     const usedWorkers = new Set(resHeavy.segmentStats.map((s) => s.worker));
     assert.equal(usedWorkers.size, 4, `all 4 workers must participate (used: ${[...usedWorkers].join(',')})`);
 
-    // Verify light page byte-identical output across w=1, w=2, w=4 (and opt-in compositeTransforms)
+    // Verify light page byte-identical output across w=1, w=2, w=4 (default compositeTransforms ON)
+    // and verify compositeTransforms: false (--no-composite-transforms) reproduces the non-composited bytes.
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
     const outW1 = path.join(tmpDir, 'sched-dom-w1.mp4');
     const outW2 = path.join(tmpDir, 'sched-dom-w2.mp4');
     const outW4 = path.join(tmpDir, 'sched-dom-w4.mp4');
-    const outCt1 = path.join(tmpDir, 'sched-dom-ct-w1.mp4');
-    const outCt2 = path.join(tmpDir, 'sched-dom-ct-w2.mp4');
-    await render({ entry: domHtml, output: outW1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1 });
+    const outNoCt1 = path.join(tmpDir, 'sched-dom-noct-w1.mp4');
+    const outNoCt2 = path.join(tmpDir, 'sched-dom-noct-w2.mp4');
+    const resW1 = await render({ entry: domHtml, output: outW1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1 });
     await render({ entry: domHtml, output: outW2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2 });
-    await render({ entry: domHtml, output: outW4, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 4 });
+    const resW4 = await render({ entry: domHtml, output: outW4, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 4 });
     const h1 = sha256File(outW1);
     assert.equal(sha256File(outW2), h1, 'dom-motion w=2 must match w=1 byte-for-byte');
     assert.equal(sha256File(outW4), h1, 'dom-motion w=4 must match w=1 byte-for-byte');
 
-    await render({ entry: domHtml, output: outCt1, width: 320, height: 180, fps: 30, duration: 2, segmentSeconds: 1, workers: 1, compositeTransforms: true });
-    await render({ entry: domHtml, output: outCt2, width: 320, height: 180, fps: 30, duration: 2, segmentSeconds: 1, workers: 2, compositeTransforms: true });
-    assert.equal(sha256File(outCt2), sha256File(outCt1), 'compositeTransforms w=2 must match w=1 byte-for-byte on dom-motion');
+    // Verify RenderResult poolStats + per-segment Gantt/frameMs telemetry shape
+    assert.ok(resW4.poolStats, 'RenderResult must include poolStats');
+    assert.equal(resW4.poolStats.frameCount, resW4.frames);
+    assert.equal(resW4.poolStats.workerGantt.length, resW4.workers);
+    assert.ok(resW4.poolStats.slowestFrames.length === 5);
+    assert.ok(resW1.segmentStats.every((s) => s.frameMs.length === s.frames && s.captureEndMs >= s.startMs && s.endMs >= s.captureEndMs));
+
+    await render({ entry: domHtml, output: outNoCt1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1, compositeTransforms: false });
+    await render({ entry: domHtml, output: outNoCt2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2, compositeTransforms: false });
+    const hNoCt = sha256File(outNoCt1);
+    assert.equal(sha256File(outNoCt2), hNoCt, 'compositeTransforms:false w=2 must match w=1 byte-for-byte on dom-motion');
+    assert.notEqual(hNoCt, h1, 'default compositeTransforms:true must differ from compositeTransforms:false on animated DOM transforms');
   });
 });

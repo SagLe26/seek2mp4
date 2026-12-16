@@ -91,7 +91,7 @@ const pageSeekModes = new Map();
 ipcMain.on('seek2mp4-page-config', (ev) => {
   ev.returnValue = {
     seekMode: pageSeekModes.get(ev.sender.id) || null,
-    compositeTransforms: Boolean(cfg.compositeTransforms)
+    compositeTransforms: cfg.compositeTransforms !== false
   };
 });
 
@@ -242,6 +242,32 @@ async function runWorkerSlot(slotId) {
   let totalTexCaptured = 0;
   let totalTexReleased = 0;
   let maxActiveTextures = 0;
+  let segFrameMs = [];
+  let segPrevFrameTs = 0;
+  let segFrameStep = 1;
+  let segAtlasCells = 0;
+  const recordFrameAck = (ackId) => {
+    if (!segFrameMs.length || ackId <= 0) return;
+    const now = performance.now();
+    if (segAtlasCells > 1 && segFrameStep === 1) {
+      const startF = (ackId - 1) * segAtlasCells;
+      const endF = Math.min(segFrameMs.length, startF + segAtlasCells);
+      const batch = endF - startF;
+      if (batch > 0) {
+        const dt = Number(((now - segPrevFrameTs) / batch).toFixed(2));
+        for (let f = startF; f < endF; f++) segFrameMs[f] = dt;
+      }
+      segPrevFrameTs = now;
+      return;
+    }
+    if (ackId % segFrameStep === 0) {
+      const frameIdx = (ackId / segFrameStep) - 1;
+      if (frameIdx >= 0 && frameIdx < segFrameMs.length) {
+        segFrameMs[frameIdx] = Number((now - segPrevFrameTs).toFixed(2));
+      }
+      segPrevFrameTs = now;
+    }
+  };
 
   const releaseCaptureToken = (tokenId, source) => {
     const entry = activeTextures.get(tokenId);
@@ -411,6 +437,7 @@ async function runWorkerSlot(slotId) {
       });
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
+          recordFrameAck(res.id);
           wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
@@ -669,6 +696,7 @@ async function runWorkerSlot(slotId) {
       onPaintResult: (res) => {
         if (!res || slotClosing || globalClosing || wc.isDestroyed()) return;
         if (res.status === 'ok') {
+          recordFrameAck(res.id);
           wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
@@ -731,6 +759,7 @@ async function runWorkerSlot(slotId) {
       if (ev.sender !== accWc) return;
       if (!m || slotClosing || globalClosing || wc.isDestroyed()) return;
       if (m.status === 'ok') {
+        recordFrameAck(m.id);
         wc.send('ctrl', { type: 'ack', id: m.id, epoch: m.epoch, done: m.done });
       } else if (m.status === 'copied') {
         wc.send('ctrl', { type: 'copied', id: m.id, epoch: m.epoch });
@@ -1072,7 +1101,11 @@ async function runWorkerSlot(slotId) {
     }
     pendingPaintReq = null;
     capturing = true;
+    segFrameMs = new Array(segFrames).fill(0);
+    segFrameStep = atlas ? atlas.steps : sub;
+    segAtlasCells = (atlas && sub === 1) ? atlas.cells : 0;
     const tRun = performance.now();
+    segPrevFrameTs = tRun;
     let streamStats;
     try {
       streamStats = await Promise.race([
@@ -1125,7 +1158,8 @@ async function runWorkerSlot(slotId) {
       accumMs: fin.accumMs,
       readMs: fin.readMs,
       preDrainTotalMs: performance.now() - segStarted,
-      seekAvgMs: streamStats?.seekAvgMs ?? 0
+      seekAvgMs: streamStats?.seekAvgMs ?? 0,
+      frameMs: segFrameMs.slice()
     };
     pendingDrainMeta.set(drainEpoch, segMeta);
     emit({ type: 'seg-captured', segIndex: cmd.segIndex, memMB: workerMemMB() });

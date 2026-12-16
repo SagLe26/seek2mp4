@@ -116,7 +116,7 @@ function rendererConfigKey(opts: RenderOptions): string {
     blurMode: opts.blurMode ?? 'subframe',
     atlas: Boolean(opts.atlas),
     graphite: Boolean(opts.graphite),
-    compositeTransforms: Boolean(opts.compositeTransforms),
+    compositeTransforms: opts.compositeTransforms !== false,
     encoder: opts.encoder ?? 'auto',
     preset: opts.preset ?? 'balanced',
     qp: opts.qp ?? null,

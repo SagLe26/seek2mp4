@@ -95,3 +95,9 @@ typedef int (*PFN_nvmlShutdown)();
 typedef int (*PFN_nvmlDeviceGetCount_v2)(unsigned int*);
 typedef int (*PFN_nvmlDeviceGetHandleByIndex_v2)(unsigned int, void**);
 typedef int (*PFN_nvmlDeviceGetName)(void*, char*, unsigned int);
+typedef struct nvmlMemory_st {
+  unsigned long long total;
+  unsigned long long free;
+  unsigned long long used;
+} nvmlMemory_t;
+typedef int (*PFN_nvmlDeviceGetMemoryInfo)(void*, nvmlMemory_t*);

@@ -353,6 +353,7 @@ function install(win) {
   let isFastForwarding = false;
   let noOpUnsafe = false;
   const allowNoOp = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_NOOP_FF !== '0');
+  const allowSyncSeek = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VT_SYNC !== '0');
   const canvasClearedState = new WeakMap(); // ctx -> { cleared: boolean, draws: number }
 
   function noteCanvas2dDraw(ctx, isClear) {
@@ -511,6 +512,14 @@ function install(win) {
     }
   }
 
+  function hasDueTimer(targetMs) {
+    if (timers.size === 0) return false;
+    for (const item of timers.values()) {
+      if (item.due <= targetMs + 1e-6) return true;
+    }
+    return false;
+  }
+
   async function stepSingleFrame(frameIdx, stepFps) {
     const targetMs = (frameIdx / stepFps) * 1000;
     const timersFired = await drainTimersUpTo(targetMs);
@@ -531,19 +540,30 @@ function install(win) {
     lastSteppedFrame = frameIdx;
   }
 
-  async function seekTo(tSec, fps, subframes) {
-    bootstrapDone = true;
-    const stepFps = (Number(fps) || 60) * Math.max(1, Number(subframes) || 1);
-    const targetFrame = Math.max(0, Math.round((Number(tSec) || 0) * stepFps));
-    if (targetFrame < lastSteppedFrame) {
-      throw new Error(
-        `Virtual-time mode cannot rewind from step ${lastSteppedFrame} to ${targetFrame} `
-        + `(t=${Number(tSec).toFixed(4)}s). Stateful pages must render monotonically forward.`
-      );
+  function stepSingleFrameSync(frameIdx, stepFps) {
+    const targetMs = (frameIdx / stepFps) * 1000;
+    virtualNow = targetMs;
+    flushRaf(targetMs);
+    flushIdle();
+    if (messageChannelUsed) {
+      // A rAF/idle callback just used MessageChannel for the first time; finish asynchronously.
+      return yieldMacrotask().then(() => {
+        if (win.document && win.document.documentElement) {
+          void win.document.documentElement.offsetHeight;
+        }
+        syncWaapi(targetMs);
+        lastSteppedFrame = frameIdx;
+      });
     }
-    if (targetFrame === lastSteppedFrame) return;
+    if (win.document && win.document.documentElement) {
+      void win.document.documentElement.offsetHeight;
+    }
+    syncWaapi(targetMs);
+    lastSteppedFrame = frameIdx;
+    return undefined;
+  }
 
-    const framesToSkip = targetFrame - lastSteppedFrame - 1;
+  async function seekToAsync(targetFrame, framesToSkip, stepFps) {
     if (framesToSkip > 0) {
       const ffStart = natives.perfNow();
       isFastForwarding = true;
@@ -560,6 +580,28 @@ function install(win) {
       };
     }
     await stepSingleFrame(targetFrame, stepFps);
+  }
+
+  function seekTo(tSec, fps, subframes) {
+    bootstrapDone = true;
+    const stepFps = (Number(fps) || 60) * Math.max(1, Number(subframes) || 1);
+    const targetFrame = Math.max(0, Math.round((Number(tSec) || 0) * stepFps));
+    if (targetFrame < lastSteppedFrame) {
+      return Promise.reject(new Error(
+        `Virtual-time mode cannot rewind from step ${lastSteppedFrame} to ${targetFrame} `
+        + `(t=${Number(tSec).toFixed(4)}s). Stateful pages must render monotonically forward.`
+      ));
+    }
+    if (targetFrame === lastSteppedFrame) return undefined;
+
+    const framesToSkip = targetFrame - lastSteppedFrame - 1;
+    if (framesToSkip === 0 && !messageChannelUsed && allowSyncSeek) {
+      const targetMs = (targetFrame / stepFps) * 1000;
+      if (!hasDueTimer(targetMs)) {
+        return stepSingleFrameSync(targetFrame, stepFps);
+      }
+    }
+    return seekToAsync(targetFrame, framesToSkip, stepFps);
   }
 
   function flushQueuedToNative() {

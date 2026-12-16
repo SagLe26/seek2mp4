@@ -22,8 +22,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (NVIDIA hardware optical flow) |
 | `atlas` | `--atlas` | off | Paint several subframes or frames per Chromium paint (local files only; use only on very light pages — 2–2.8x slower on heavy DOM/CSS pages) |
 | `graphite` | `--graphite` | off | Experimental: rasterize with Chromium's Skia Graphite. Faster on heavy canvas 2D and CSS effects, 8–16% slower on heavy DOM/SVG; output is not byte-repeatable on heavy pages |
-| `compositeTransforms` | `--composite-transforms` | off | Automatically add `will-change: transform` to JS-animated elements (inline `style.transform !== 'none'`). Much faster on heavy DOM/CSS pages, but pixels differ (~35–45 dB RGB24 / ~39–42 dB YUV vs default) because moving layers are sampled bilinearly from cached GPU tiles instead of re-rastered every frame. Skips >2x scale-up, `perspective`/`preserve-3d`, and bounds total layer area to protect VRAM |
-| `workers` | `--workers` | auto | Parallel workers. The default scales with CPU cores (`cores / 2`, at most 4) and with the number of NVENC engines |
+| `compositeTransforms` | `--no-composite-transforms` / `--composite-transforms` | **on** (`true`) | Automatically add `will-change: transform` to JS-animated elements (inline `style.transform !== 'none'`) so Chromium composites cached GPU tiles instead of re-rasterizing every frame (~2.9× faster on `motion-dom`, ~1.5× on `effects`, lower peak VRAM). Guards skip/demote elements scaled `>1.25×`, `<0.5×`, zoomed `>1.25×` above promoted scale, 3D `perspective`/`preserve-3d`/`rotateX`/`rotateY`/`rotate3d`, and cap total promoted layer area (32 Mpx/worker) to protect VRAM. Pass `--no-composite-transforms` (`compositeTransforms: false`) to disable and force per-frame DOM re-rasterization |
+| `workers` | `--workers` | auto | Parallel workers. Default uses a hardware-aware cap from physical CPU cores, dedicated GPU VRAM, and NVENC engines: `min(physicalCores - 1, floor((vramMiB * 0.8 - 1024) / 700), max(4, nvencEngines * 4))`, floored to `max(2, nvencEngines)` where hardware allows and clamped to `<= segments` (e.g. 6C/6 GB/1 NVENC → 4; 16C/24 GB/2 NVENC → 8; 4C/4 GB/1 NVENC → 3). Falls back to `floor(logicalCores / 2)` if hardware queries fail |
 | `segmentSeconds` | `--segment-seconds` | `2` | Segment length in seconds, or `'auto'`: split MP4 file renders evenly across workers (frame counts differ by at most 1); live streams keep 2 s |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, `'hyperframes'` or `'virtual-time'` ([pages](pages.md#pages-without-windowseek)) |
 | `allowStatic` | `--allow-static` | `false` | Render a static page even when no `window.seek`, rAF, timer, WAAPI, or `<video>` driver is detected |
@@ -34,7 +34,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `crf` | `--crf` | `16` | `libx264` CRF (fixed `-threads 2`) |
 | `audio` | `--audio` | `'none'` | `'auto'` (AAC track of the page's local `<video>`/`<audio>` MP4), an explicit `.mp4`/`.m4a` path, or `'none'`. A bare `--audio` means `auto` |
 | `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` |
-| — | `--stats` | off | Print per-segment timings |
+| — | `--stats` | off | Print per-segment timings plus pool scheduling Gantt, `idle(unstarted)` / `idle(tail)` ratios, per-frame `p50`/`p95`/`p99`/`max`, `segStart p50`, `firstAfterIdle`, and the slowest 5 frames with `(seg:localFrame, worker)` |
 | `onProgress` | — | — | `(completedFrames, totalFrames) => void` |
 | `signal` | — | — | `AbortSignal` to cancel a render |
 
@@ -46,8 +46,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | Smaller files | `--qp 18` … `--qp 22` | QP 22 is about 40% of the size of QP 11 (≈ 52 → 48.6 dB PSNR) |
 | Motion blur, fast | `--nvof` | One capture per frame; blur from optical flow, about 47 dB against real 8-subframe blur |
 | Motion blur, exact | `--subframes 8` (+ `--atlas`) | About 8x the paint work; `--atlas` wins back 1.5–2x on very light pages without `<video>`, but is 2–2.8x slower on heavy DOM/CSS pages |
-| Heavy canvas 2D / CSS effects | `--graphite` | Canvas reel 5.8 → 2.3 s (2.5x), CSS effects 9–21% faster; **8–16% slower on heavy DOM/SVG** (`motion-dom`). Light DOM and WebGL stay byte-identical within Graphite, but heavy pages change run to run (worst frame 47 dB apart on canvas, not visible) and Graphite can mis-draw paths: in the reel's 9,000-particle scene a few stray lines appear |
-| Heavy JS-animated DOM / CSS | `--composite-transforms` | Much faster on heavy JS-animated DOM/CSS (`motion-dom` w=4: 8.78 → 2.71 s, −69%; `effects` w=4: 4.34 → 3.14 s, −28%) and uses 550–1,100 MiB less peak VRAM. Trade-off: pixels differ (~35–45 dB RGB24 / ~39–42 dB YUV vs default) because moving layers are sampled bilinearly from a cached GPU raster instead of re-rastered on every subpixel/scale change; skips >2x scale-up and `perspective`/`preserve-3d`. Off by default |
+| Heavy canvas 2D / CSS effects | `--graphite` | Canvas reel 5.4 → 2.3 s (2.3x), CSS effects ~29% faster; **~20% slower on heavy DOM/SVG** (`motion-dom`). Light DOM and WebGL stay byte-identical within Graphite, but heavy pages change run to run (worst frame 47 dB apart on canvas, not visible) and Graphite can mis-draw paths: in the reel's 9,000-particle scene a few stray lines appear |
+| Exact per-frame DOM re-raster | `--no-composite-transforms` | Automatic transform compositing is **on by default** (2.85× faster on `motion-dom`, 1.49× faster on `effects`, lower peak VRAM, no visible difference under guards). Pass `--no-composite-transforms` if you need exact pre-composited per-frame DOM re-rasterization bytes |
 | Heavy DOM/SVG page | `--workers 6` (about the number of physical CPU cores) | After the shared dynamic queue (round 28), w=4 already drops `motion-dom` from 14.67 → 8.8–10.3 s (−30%); `--workers 6` trims another ~8% (9.1 s / 8.0 s). Not a free win everywhere: CSS-effects pages can be ~10% slower at 6, light and `<video>` pages are flat, and more workers increase RAM/VRAM and cold start |
 | Faster single render | `--segment-seconds auto` | Output then depends on `--workers`. Can be slower on `<video>` pages when the split lands mid-GOP |
 | Many renders in a row | `--daemon` / `createRenderer()` | Skips about 0.7 s of Electron startup per render; holds RAM/VRAM until idle |
@@ -74,6 +74,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
 | `SEEK2MP4_SEED_RANDOM=0` | Disable the default deterministic seeded PRNG (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) |
+| `SEEK2MP4_VT_SYNC=0` | Always use the asynchronous virtual-time seek (one extra BeginMainFrame per frame). Escape hatch only: the synchronous path is byte-identical and up to 2x faster at 1 worker |
 | `SEEK2MP4_NVENC_PRESET=p1..p7` | Override the NVENC preset level |
 | `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | NVENC tuning |
 | `SEEK2MP4_NVENC_ENGINES=<n>` | Override the detected NVENC engine count |

@@ -8,13 +8,14 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { createSharedSchedule, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
 const { parseTransformMaxScale, createCompositeTransformPromoter } = require(path.join(root, 'electron', 'composite-transforms.cjs'));
+const { install: installVirtualTime } = require(path.join(root, 'electron', 'virtual-time.cjs'));
 const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 
@@ -854,5 +855,185 @@ describe('composite-transforms promoter', () => {
     promoter.inspectElement(hidden);
     assert.equal(hidden.style.willChange, 'transform');
     assert.deepEqual(promoter.getStats(), { promotedCount: 2, promotedPixels: 50_000 });
+  });
+
+  it('guards ancestor perspective, 3D rotateY, low initial scale, and relative scale-up ratio', () => {
+    const mkEl = (id, tf, w, h, extra = {}) => ({
+      nodeType: 1,
+      id,
+      tagName: extra.tagName || 'DIV',
+      offsetWidth: w,
+      offsetHeight: h,
+      parentElement: extra.parent || null,
+      style: { transform: tf, willChange: extra.willChange || '', transformStyle: extra.transformStyle || '' },
+      _cs: { transformStyle: extra.transformStyle || 'flat', perspective: extra.perspective || 'none' }
+    });
+    const html = mkEl('', '', 1920, 1080, { tagName: 'HTML' });
+    const body = mkEl('', '', 1920, 1080, { tagName: 'BODY' });
+    const perspParent = mkEl('pp', '', 400, 300, { perspective: '800px' });
+    const childUnderPersp = mkEl('cp', 'translate3d(10px,0,0)', 200, 200, { parent: perspParent });
+    const rotY = mkEl('ry', 'rotateY(30deg)', 200, 200);
+    const smallStart = mkEl('sm', 'scale(0.2)', 200, 100);
+    const overMax = mkEl('om', 'scale(1.3)', 200, 100);
+    const zoomUp = mkEl('zu', 'scale(0.6)', 200, 100);
+
+    const all = [childUnderPersp, rotY, smallStart, overMax, zoomUp];
+    const fakeWin = {
+      document: { documentElement: html, body, querySelectorAll: () => all },
+      getComputedStyle: (el) => el._cs || { transformStyle: 'flat', perspective: 'none' }
+    };
+    const promoter = createCompositeTransformPromoter(fakeWin);
+    promoter.flush();
+
+    assert.equal(childUnderPersp.style.willChange, '', 'child of perspective ancestor must be skipped');
+    assert.equal(rotY.style.willChange, '', 'rotateY element must be skipped');
+    assert.equal(smallStart.style.willChange, '', 'scale < 0.5 must not lock low-res raster');
+    assert.equal(overMax.style.willChange, '', 'scale > 1.25 must be skipped');
+    assert.equal(zoomUp.style.willChange, 'transform', 'scale 0.6 is eligible');
+
+    // Zooming >1.25x above promoted scale (0.6 -> 0.8 = 1.33x) must demote to stay sharp.
+    zoomUp.style.transform = 'scale(0.8)';
+    promoter.inspectElement(zoomUp);
+    assert.equal(zoomUp.style.willChange, '');
+
+    // Once smallStart reaches normal scale (1.0), it can be promoted (was not permanently skipped).
+    smallStart.style.transform = 'scale(1.0)';
+    promoter.inspectElement(smallStart);
+    assert.equal(smallStart.style.willChange, 'transform');
+  });
+});
+
+describe('virtual-time sync fast path', () => {
+  it('returns synchronously for consecutive rAF frames and falls back to async for due timers, MessageChannel, and fast-forward', async () => {
+    const fakeWin = {
+      Date,
+      Math: { random: Math.random },
+      addEventListener() {},
+      performance: { now: () => 0 },
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      requestAnimationFrame: (cb) => setTimeout(() => cb(0), 16),
+      cancelAnimationFrame: clearTimeout,
+      MessageChannel: class FakeMC {
+        constructor() {
+          this.port1 = { onmessage: null, postMessage() {} };
+          this.port2 = { postMessage: () => setImmediate(() => { if (this.port1.onmessage) this.port1.onmessage(); }) };
+        }
+      },
+      document: { documentElement: { offsetHeight: 0 }, getAnimations: () => [] }
+    };
+    const vt = installVirtualTime(fakeWin);
+    const rafTimes = [];
+    const onRaf = (ts) => {
+      rafTimes.push(ts);
+      fakeWin.requestAnimationFrame(onRaf);
+    };
+    fakeWin.requestAnimationFrame(onRaf);
+
+    // Frame 0 and Frame 1 with no timers/MessageChannel must return synchronously (undefined, not Promise).
+    const r0 = vt.seekTo(0, 60, 1);
+    assert.equal(r0, undefined);
+    const r1 = vt.seekTo(1 / 60, 60, 1);
+    assert.equal(r1, undefined);
+    assert.equal(vt.seekTo(1 / 60, 60, 1), undefined, 'same-frame seek is sync no-op');
+    assert.equal(rafTimes.length, 2);
+    assert.ok(Math.abs(rafTimes[1] - 1000 / 60) < 1e-6);
+
+    // Schedule a timer due at frame 3 (50 ms): frame 2 is still sync, frame 3 must go async and fire the timer.
+    let timerFiredAt = -1;
+    fakeWin.setTimeout(() => { timerFiredAt = fakeWin.performance.now(); }, 33);
+    const r2 = vt.seekTo(2 / 60, 60, 1);
+    assert.equal(r2, undefined, 'frame 2 before timer due stays synchronous');
+    assert.equal(timerFiredAt, -1);
+
+    const r3 = vt.seekTo(3 / 60, 60, 1);
+    assert.ok(r3 && typeof r3.then === 'function', 'frame 3 with due timer must use async path');
+    await r3;
+    assert.ok(timerFiredAt >= 49 && timerFiredAt <= 50.1, `expected timer to fire at ~49.67ms, got ${timerFiredAt}`);
+
+    // Fast-forward (skipping frames) uses async path.
+    const rFf = vt.seekTo(6 / 60, 60, 1);
+    assert.ok(rFf && typeof rFf.then === 'function');
+    await rFf;
+    assert.equal(vt.getMetrics().lastSteppedFrame, 6);
+
+    // Rewind rejects loudly.
+    await assert.rejects(() => vt.seekTo(2 / 60, 60, 1), /cannot rewind/i);
+
+    // Once MessageChannel is used, consecutive seeks use async path.
+    new fakeWin.MessageChannel();
+    const rMc = vt.seekTo(7 / 60, 60, 1);
+    assert.ok(rMc && typeof rMc.then === 'function');
+    await rMc;
+    assert.equal(vt.getMetrics().lastSteppedFrame, 7);
+  });
+});
+
+describe('computeDefaultWorkers hardware-aware formula', () => {
+  it('matches locked laptop tuple (6C/12T, 6GB, 1 NVENC -> 4) and mocked hardware tuples', () => {
+    assert.equal(computeDefaultWorkers({ physicalCores: 6, logicalCores: 12, vramMiB: 6144, nvencEngines: 1, encoder: 'nvenc' }), 4);
+    assert.equal(computeDefaultWorkers({ physicalCores: 16, logicalCores: 32, vramMiB: 24576, nvencEngines: 2, encoder: 'nvenc' }), 8);
+    assert.equal(computeDefaultWorkers({ physicalCores: 4, logicalCores: 8, vramMiB: 4096, nvencEngines: 1, encoder: 'nvenc' }), 3);
+    assert.equal(computeDefaultWorkers({ physicalCores: 8, logicalCores: 16, vramMiB: 8192, nvencEngines: 1, encoder: 'nvenc' }), 4);
+    assert.equal(computeDefaultWorkers({ physicalCores: 8, logicalCores: 16, vramMiB: 8192, nvencEngines: 2, encoder: 'nvenc' }), 7);
+    assert.equal(computeDefaultWorkers({ physicalCores: 12, logicalCores: 24, vramMiB: 4096, nvencEngines: 1, encoder: 'nvenc' }), 3);
+    assert.equal(computeDefaultWorkers({ physicalCores: 2, logicalCores: 4, vramMiB: 2048, nvencEngines: 1, encoder: 'nvenc' }), 1);
+    assert.equal(computeDefaultWorkers({ physicalCores: 6, logicalCores: 12, vramMiB: 6144, nvencEngines: 1, encoder: 'nvenc', segments: 2 }), 2);
+    // Fallback when physicalCores/vramMiB queries are unavailable
+    assert.equal(computeDefaultWorkers({ physicalCores: 0, logicalCores: 12, vramMiB: 0, nvencEngines: 1, encoder: 'nvenc' }), 4);
+    assert.equal(computeDefaultWorkers({ physicalCores: 0, logicalCores: 16, vramMiB: 0, nvencEngines: 3, encoder: 'nvenc' }), 6);
+  });
+
+  it('getGpuCapabilities exposes physicalCores and vramMiB numbers', () => {
+    const caps = getGpuCapabilities();
+    assert.equal(typeof caps.physicalCores, 'number');
+    assert.equal(typeof caps.vramMiB, 'number');
+    assert.ok(caps.physicalCores >= 0);
+    assert.ok(caps.vramMiB >= 0);
+  });
+});
+
+describe('pool telemetry and --stats formatting', () => {
+  it('computes pool idle ratios, worker Gantt, percentiles, and formats the 4 summary blocks', () => {
+    const segStats = [
+      {
+        segIndex: 0, worker: 0, frames: 3, subframes: 3, rewinds: 0, captureGaps: 0, staleCaptures: 0,
+        markerDisagreements: 0, runMs: 1000, seekAvgMs: 1, accumMs: 5, readMs: 5, overheadMs: 10, drainMs: 20, totalMs: 1030,
+        startMs: 0, captureEndMs: 1000, endMs: 1020, idleBeforeMs: 0,
+        frameMs: [100, 10, 12], gpuRenderer: 'TestGPU'
+      },
+      {
+        segIndex: 1, worker: 1, frames: 3, subframes: 3, rewinds: 0, captureGaps: 0, staleCaptures: 0,
+        markerDisagreements: 0, runMs: 500, seekAvgMs: 1, accumMs: 5, readMs: 5, overheadMs: 10, drainMs: 20, totalMs: 530,
+        startMs: 0, captureEndMs: 500, endMs: 520, idleBeforeMs: 0,
+        frameMs: [80, 15, 20], gpuRenderer: 'TestGPU'
+      },
+      {
+        segIndex: 2, worker: 1, frames: 2, subframes: 2, rewinds: 0, captureGaps: 0, staleCaptures: 0,
+        markerDisagreements: 0, runMs: 400, seekAvgMs: 1, accumMs: 5, readMs: 5, overheadMs: 10, drainMs: 20, totalMs: 430,
+        startMs: 800, captureEndMs: 1200, endMs: 1220, idleBeforeMs: 300,
+        frameMs: [150, 25], gpuRenderer: 'TestGPU'
+      }
+    ];
+    const stats = computePoolTelemetry(segStats, 2);
+    assert.equal(stats.frameCount, 8);
+    assert.equal(stats.idleWhileUnstartedMs, 300); // w1 idle [500..800] while s2 hadn't started yet
+    assert.equal(stats.tailIdleMs, 200); // w0 idle [1000..1200] at tail
+    assert.equal(stats.frameMaxMs, 150);
+    assert.equal(stats.firstAfterIdleCount, 1);
+    assert.equal(stats.firstAfterIdleP50Ms, 150);
+    assert.equal(stats.slowestFrames[0].globalFrame, 6);
+    assert.equal(stats.slowestFrames[0].segIndex, 2);
+    assert.equal(stats.slowestFrames[0].localFrame, 0);
+    assert.equal(stats.slowestFrames[0].worker, 1);
+
+    const lines = formatPoolTelemetryLines(1250, stats);
+    assert.ok(lines[0].startsWith('Pool: wall=1.25s | idle(unstarted)=0.30s'));
+    assert.ok(lines.some((l) => l.includes('w0: s0[0.00-1.00s]')));
+    assert.ok(lines.some((l) => l.includes('w1: s1[0.00-0.50s] s2[0.80-1.20s]')));
+    assert.ok(lines.some((l) => l.startsWith('Frames (n=8): p50=')));
+    assert.ok(lines.some((l) => l.startsWith('Slowest 5: f6(s2:0,w1)=150ms')));
   });
 });

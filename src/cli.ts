@@ -2,7 +2,20 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { render, renderStream, type AudioOption, type BlurMode, type EncoderChoice, type NvencPreset, type OutputFormat, type RenderResult, type SeekMode, type SegmentStats } from './index.js';
+import {
+  computePoolTelemetry,
+  formatPoolTelemetryLines,
+  render,
+  renderStream,
+  type AudioOption,
+  type BlurMode,
+  type EncoderChoice,
+  type NvencPreset,
+  type OutputFormat,
+  type RenderResult,
+  type SeekMode,
+  type SegmentStats
+} from './index.js';
 import { applyGpuPreference, checkSetup, packageVersion, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
 import { packageRoot } from './env.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
@@ -50,7 +63,7 @@ Render options:
   --shutter <n>               Shutter angle fraction, 0-1 (default: 0.5)
   --blur-mode <mode>          subframe | optical-flow (default: subframe)
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
-  --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
+  --workers <n>               Parallel workers (default: hardware-aware cap from physical cores, VRAM, NVENC)
   --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
@@ -61,8 +74,9 @@ Render options:
                               (local files only; slower on <video> pages)
   --graphite                  Experimental: rasterize with Skia Graphite. Heavy canvas 2D is ~2.5x
                               faster, but output is not byte-repeatable and some paths can mis-draw
-  --composite-transforms      Promote JS-animated style.transform elements with will-change: transform
-                              (faster on heavy DOM/CSS; pixels differ ~39-42 dB vs default)
+  --no-composite-transforms   Disable automatic will-change: transform promotion (on by default;
+                              pass this to force per-frame DOM re-rasterization)
+  --composite-transforms      Explicitly enable automatic transform compositing (default)
   --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
   --audio [auto|none|<path>]  Pass-through mux AAC/MP4 audio without FFmpeg (default: none; bare --audio = auto)
@@ -157,7 +171,7 @@ function parseArgs(argv: string[]) {
   let stats = false;
   let atlas = false;
   let graphite = false;
-  let compositeTransforms = false;
+  let compositeTransforms = true;
   let daemon = false;
   let chunkFrames: number | undefined;
 
@@ -204,6 +218,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--atlas') { atlas = true; }
     else if (a === '--graphite') { graphite = true; }
     else if (a === '--composite-transforms') { compositeTransforms = true; }
+    else if (a === '--no-composite-transforms') { compositeTransforms = false; }
     else if (a === '--daemon') { daemon = true; }
     else if (a === '--chunk-frames') { chunkFrames = Number(take(i++, a)); }
     else if (a.startsWith('-')) {
@@ -248,6 +263,10 @@ function printStats(res: RenderResult): void {
   console.log(`Mux: ${res.muxMs} ms (${res.muxer})`);
   console.log(`Busiest worker: ${secs(busiest)} of ${secs(res.wallMs)} wall `
     + `(startup, mux and idle: ${secs(Math.max(0, res.wallMs - busiest))})`);
+  const poolStats = res.poolStats ?? computePoolTelemetry(res.segmentStats, res.workers);
+  for (const l of formatPoolTelemetryLines(res.wallMs, poolStats)) {
+    console.log(l);
+  }
 }
 
 async function main(): Promise<void> {

@@ -8,18 +8,22 @@
 //
 // Guards:
 // - Never touches #__mk/#__mk2, <html>/<body>, non-root SVG shapes, or author-defined will-change.
-// - Skips/demotes elements scaled above maxScale (default 2.0x) so scaled-up content stays sharp.
-// - Skips/demotes elements using perspective(...) or transform-style: preserve-3d.
+// - Skips/demotes elements scaled above maxScale (default 1.25x), below minScale (default 0.5x),
+//   or zoomed more than maxScaleRatio (default 1.25x) above their promoted scale so text stays sharp.
+// - Skips/demotes elements using 3D perspective/rotateX/rotateY/rotate3d or preserve-3d (including
+//   when perspective or preserve-3d is set on an ancestor).
 // - Bounds total promoted layer area (default 32 Mpx ~ 128 MB RGBA8 per worker) and single-layer
 //   area (8.5 Mpx) to protect VRAM on pages with many huge animated surfaces.
 
-const DEFAULT_MAX_SCALE = 2.0;
+const DEFAULT_MAX_SCALE = 1.25;
+const DEFAULT_MIN_SCALE = 0.5;
+const DEFAULT_MAX_SCALE_RATIO = 1.25;
 const DEFAULT_MAX_LAYERS = 512;
 const DEFAULT_MAX_SINGLE_PIXELS = 8_500_000;
 const DEFAULT_MAX_TOTAL_PIXELS = 32_000_000;
 
 const TF_FN_RE = /([a-z0-9]+)\s*\(([^)]*)\)/gi;
-const PERSPECTIVE_FN_RE = /\bperspective\s*\(/i;
+const PERSPECTIVE_FN_RE = /\b(?:perspective|rotate[xy]|rotate3d)\s*\(/i;
 
 function parseTransformMaxScale(tf) {
   if (!tf || tf === 'none') return 1;
@@ -81,6 +85,8 @@ function measureLayoutArea(el) {
 
 function createCompositeTransformPromoter(win, opts = {}) {
   const maxScale = Number(opts.maxScale) > 0 ? Number(opts.maxScale) : DEFAULT_MAX_SCALE;
+  const minScale = Number(opts.minScale) > 0 ? Number(opts.minScale) : DEFAULT_MIN_SCALE;
+  const maxScaleRatio = Number(opts.maxScaleRatio) > 0 ? Number(opts.maxScaleRatio) : DEFAULT_MAX_SCALE_RATIO;
   const maxLayers = Number(opts.maxLayers) > 0 ? Number(opts.maxLayers) : DEFAULT_MAX_LAYERS;
   const maxSinglePixels = Number(opts.maxSinglePixels) > 0 ? Number(opts.maxSinglePixels) : DEFAULT_MAX_SINGLE_PIXELS;
   const maxTotalPixels = Number(opts.maxTotalPixels) > 0 ? Number(opts.maxTotalPixels) : DEFAULT_MAX_TOTAL_PIXELS;
@@ -106,21 +112,21 @@ function createCompositeTransformPromoter(win, opts = {}) {
     try {
       const cs = getCS(el);
       if (cs.transformStyle === 'preserve-3d' || (cs.perspective && cs.perspective !== 'none')) return true;
-      const parent = el.parentElement;
-      if (parent) {
+      let parent = el.parentElement;
+      for (let depth = 0; parent && depth < 4; depth++, parent = parent.parentElement) {
         const pcs = getCS(parent);
-        if (pcs.transformStyle === 'preserve-3d') return true;
+        if (pcs.transformStyle === 'preserve-3d' || (pcs.perspective && pcs.perspective !== 'none')) return true;
       }
     } catch {}
     return false;
   };
 
   const demote = (el) => {
-    const area = ourPromoted.get(el);
-    if (area === undefined) return;
+    const rec = ourPromoted.get(el);
+    if (!rec) return;
     ourPromoted.delete(el);
     promotedCount = Math.max(0, promotedCount - 1);
-    promotedPixels = Math.max(0, promotedPixels - area);
+    promotedPixels = Math.max(0, promotedPixels - rec.area);
     try {
       if (el.style && el.style.willChange === 'transform') el.style.willChange = '';
     } catch {}
@@ -134,8 +140,16 @@ function createCompositeTransformPromoter(win, opts = {}) {
     const tf = st.transform;
 
     if (ourPromoted.has(el)) {
-      if (tf && tf !== 'none' && (parseTransformMaxScale(tf) > maxScale || PERSPECTIVE_FN_RE.test(tf))) {
-        demote(el);
+      if (tf && tf !== 'none') {
+        const curScale = parseTransformMaxScale(tf);
+        const rec = ourPromoted.get(el);
+        if (
+          curScale > maxScale
+          || (rec && rec.scale > 0 && curScale > rec.scale * maxScaleRatio)
+          || PERSPECTIVE_FN_RE.test(tf)
+        ) {
+          demote(el);
+        }
       }
       return;
     }
@@ -159,8 +173,13 @@ function createCompositeTransformPromoter(win, opts = {}) {
       return;
     }
 
-    if (parseTransformMaxScale(tf) > maxScale) {
+    const scale = parseTransformMaxScale(tf);
+    if (scale > maxScale) {
       skipped.add(el);
+      return;
+    }
+    if (scale < minScale) {
+      // Heavily scaled down right now; do not lock a low-res raster in case it scales up later.
       return;
     }
 
@@ -180,7 +199,7 @@ function createCompositeTransformPromoter(win, opts = {}) {
     }
 
     st.willChange = 'transform';
-    ourPromoted.set(el, area);
+    ourPromoted.set(el, { area, scale });
     promotedCount++;
     promotedPixels += area;
   };
@@ -242,6 +261,8 @@ module.exports = {
   createCompositeTransformPromoter,
   installCompositeTransforms,
   DEFAULT_MAX_SCALE,
+  DEFAULT_MIN_SCALE,
+  DEFAULT_MAX_SCALE_RATIO,
   DEFAULT_MAX_LAYERS,
   DEFAULT_MAX_SINGLE_PIXELS,
   DEFAULT_MAX_TOTAL_PIXELS
