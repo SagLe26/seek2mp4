@@ -295,6 +295,7 @@ interface CoopChunkState {
   lockedForFeed: boolean;
   truncating: boolean;
   renderDone: boolean;
+  nonSplittable?: boolean;
 }
 
 interface PendingTruncate {
@@ -640,7 +641,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           recentMsPerFrame: c.doneFrames >= 4
             ? Math.max(c.recentMsPerFrame, now - c.lastProgMs)
             : c.recentMsPerFrame,
-          splittable: !c.renderDone && !c.lockedForFeed && !c.truncating
+          splittable: !c.renderDone && !c.lockedForFeed && !c.truncating && !c.nonSplittable
         });
       }
     }
@@ -686,7 +687,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (!hasIdle) return;
     let hasSplittable = false;
     for (const chunks of job.coopSegments.values()) {
-      if (chunks.some((c) => !c.renderDone && !c.lockedForFeed && !c.truncating)) { hasSplittable = true; break; }
+      if (chunks.some((c) => !c.renderDone && !c.lockedForFeed && !c.truncating && !c.nonSplittable)) { hasSplittable = true; break; }
     }
     if (!hasSplittable) return;
     job.coopReprobeTimer = setTimeout(() => {
@@ -705,7 +706,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const toProbe: Array<{ slot: WorkerSlot; segIndex: number; chunkId: number }> = [];
     for (const chunks of job.coopSegments.values()) {
       for (const c of chunks) {
-        if (c.renderDone || c.lockedForFeed || c.truncating) continue;
+        if (c.renderDone || c.lockedForFeed || c.truncating || c.nonSplittable) continue;
         if (now - c.startMs < 400) continue;
         const wSlot = slots[c.workerId];
         if (wSlot && wSlot.sock && !wSlot.exited) {
@@ -944,6 +945,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               c.doneFrames = Number(ev.doneFrames) || c.doneFrames;
               c.recentMsPerFrame = Number(ev.recentMsPerFrame) || c.recentMsPerFrame;
               c.lastProgMs = performance.now();
+              if (ev.splittable === false) c.nonSplittable = true;
             } else {
               c.renderDone = true;
             }
@@ -961,7 +963,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           activeJob.pendingTruncates.delete(ev.reqId);
           const chunks = activeJob.coopSegments.get(pt.segIndex);
           const victimChunk = chunks?.find((c) => c.chunkId === pt.chunkId);
-          if (victimChunk) victimChunk.truncating = false;
+          if (victimChunk) {
+            victimChunk.truncating = false;
+            if (ev.nonSplittable) victimChunk.nonSplittable = true;
+          }
           if (!ev.accepted || !victimChunk || !chunks || typeof ev.splitFrame !== 'number') {
             pt.helperSlot.busy = false;
             tryFeedOwner(activeJob, pt.segIndex);

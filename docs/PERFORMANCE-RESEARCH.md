@@ -923,6 +923,44 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
   - **Kiểm tra tự động:** **89/89 PASS** (`unit` + `virtual-time` + `render`, gồm 3 unit test mới cho `selectCoopStealTarget` và 1 test tích hợp tất định straggler `w=2 == w=4 == repeat`), `scripts/ai-corpus.mjs` **9/9 PASS**, `npm pack --dry-run` sạch, 0 tiến trình `electron.exe` tồn dư.
 - **Kiểm lại của orchestrator sau vòng 33: số −19,3% trên `canvas-reel` không giữ được tính tất định.** Render lạnh `canvas-reel` 4 lần với cướp việc bật: 3 lần ra `6839957d…`, 1 lần ra hash khác (118 frame lệch, frame 362–480, tức segment bị cướp, PSNR 81–90 dB). Tắt (`SEEK2MP4_COOP_STEAL=0`): 4/4 trùng `6839957d…`. Nguyên nhân là cơ chế 2 của vòng 32: canvas 2D vẽ bằng GPU lệch 1–2 LSB tuỳ lịch sử bộ đệm Skia của tiến trình, nên frame do tiến trình phụ vẽ không trùng byte với frame do chủ segment vẽ, và việc có cướp hay không phụ thuộc thời gian chạy. Người dùng chọn giữ tính tất định: preload phát hiện `getContext('2d')` (như cách phát hiện WebGL của vòng 31) và worker báo `coop-supported: false`, nên trang canvas 2D không bao giờ bị cướp việc. Sau sửa: `canvas-reel` 4/4 trùng `6839957d…` (không còn nhanh hơn), `motion-dom` vẫn nhanh hơn (A/B/B/A ấm: 2,90–3,01 s so với 3,11–3,21 s). Trang DOM tất định giữa các số worker thì cũng tất định khi bị cướp việc, vì frame không phụ thuộc tiến trình vẽ.
 
+### Vòng 34 — Giải quyết tận gốc không tất định GPU Canvas 2D (`w=1 == w=2 == w=4` `EXACT`) & mở lại cướp việc hợp tác trên `canvas-reel` (−17,46%)
+
+- **Cô lập hai cơ chế độc lập của Skia Ganesh trên Chromium 156 (Electron 45.0.0):**
+  1. **Lệch liên-segment / liên-tiến-trình (`w=1 != w=4` trên `seg 1, 2, 5, 6, 7` của `canvas-reel`, bắt đầu tại `f132, f243, f658, f720, f840`):**
+     - Cô lập tối thiểu 20 dòng (`fs_300_r.html`, hệ thống `Arial`, không clip, không canvas phụ) + ma trận primitive + Perfetto `disabled-by-default-skia.gpu`: `arc`, `stroke`, `Path2D`, `gradients`, `shadowBlur`, `filter`, `globalCompositeOperation`, và chữ `<= 162 px` đều **0 px lệch**; chữ `163..~470 px` (`fillText` và `strokeText`, kể cả không xoay ở toạ độ nguyên) lệch `1–76 px` (`maxAbs 1–3`); `>= 480 px` chuyển sang `PathSubRun` (`Device::drawPath`) lại **0 px lệch**.
+     - Nguyên nhân: Skia Ganesh dùng **Signed Distance Field Text (`SDFT`)** qua `AtlasTextOp` + `GrDrawOpAtlas` (`GrAtlasManager` sống bền vững trong `SharedContextState` của tiến trình GPU, không mất khi reload hay mở `BrowserWindow` mới). Các glyph vẽ trước (kể cả chữ nhỏ HUD hay `measureO()`/`initParticles()` trong `window.READY`) làm dịch toạ độ `(u, v)` trong atlas A8 `2048×2048`, thay đổi làm tròn ULP float32 khi phóng đại SDF (`GrDistanceFieldA8TextGeoProc`) trên cả ANGLE D3D11 lẫn ANGLE GL.
+     - Tại sao CDP `Memory.simulatePressureNotification('critical')` ở vòng 21 thất bại: Chromium 156 bật mặc định **`kStatefulMemoryPressure`** (`MemoryPressureListenerRegistry::SetMemoryPressureLevel`), nên các lệnh `'critical'` lặp lại (`CRITICAL → CRITICAL`) từ segment 1 trở đi bị bỏ qua trong im lặng; đồng thời gọi trước khi compositor xả xong bị đua với `resetCompositorForNextSegment` / `warmupAt`.
+     - **Các cờ Chromium / cơ chế bị bác bỏ:** `--gpu-rasterization-msaa-sample-count=0/4`, `--disable-gpu-driver-bug-workarounds`, `--disable-canvas-aa`, `--disable-2d-canvas-clip-aa`, `--skia-font-cache-limit-mb=0`, `--skia-resource-cache-limit-mb=0`, `--disable-skia-runtime-opts`, `--disable-partial-raster`, `--disable-features=CanvasOopRasterization,UseDMSAAForTiles,Canvas2DHibernation,Canvas2DReclaimUnusedResources,Canvas2dDeferredFlush,DiscardMSAADepthStencilBuffers`, bỏ `--disable-lcd-text`, `--use-angle=gl`, `reload`, mở `BrowserWindow` mới, làm tràn atlas. Chỉ `--disable-accelerated-2d-canvas` khắc phục được nhưng chậm `+141,4%` (vòng 32).
+  2. **Đua đường ống nội-segment (`f=362`, `seg 3 local=2`, 118 frame, PSNR `89,50 dB`):**
+     - Phát hiện bất ngờ: lỗi `3/4` lạnh sau vòng 33 ở `f=362..480` **không phải do cướp việc**. Ngay trên HEAD `835ab1d` nguyên bản với `SEEK2MP4_COOP_STEAL=0` và `w=1` chỉ chạy `seg 3` (`mr_seg3_only.html`), `f=362` vẫn nhảy ngẫu nhiên `20–30%` giữa hai hash rời rạc (`6bdeb9e4` vs `a8586f97`, 2 macroblock cuối `twoBars` trên offscreen `scr` vẽ sang `out` bằng `drawImage`), và cũng không phải NVENC (`SEEK2MP4_NVENC_SYNC=1/2` và `ffmpeg` đều vẫn lệch `3–4/10`).
+     - Quét `paintRate` trên `mr_seg3_only`: `720 Hz` lệch `3/10`, `480 Hz` lệch `4/20`, `360 Hz` lệch `1/20`, **`240 Hz` đạt `10/10` `EXACT`** (giữ nguyên `maxInFlight=3`, tránh gộp 2 frame offscreen `scr` vào cùng 1 flush làm tràn `GrAtlasPathRenderer` và tránh phạt `+10,65%` của `maxInFlight=2`).
+- **Tái lập kế hoạch bằng tín hiệu tất định (Option A):**
+  - Áp cứng `paintRate = 240 Hz` cho mọi trang `getContext('2d')` bị bác bỏ vì đánh vào trần nhịp `120 × 4,17 ms = 500 ms` trên trang canvas đơn nhẹ (A/B/B/A ấm `w=4`: `g-canvas-particles` `570 → 650 ms` **`+14,04%`**, `examples/canvas.html` `430 → 535 ms` **`+24,42%`**).
+  - **Giải pháp triển khai mặc định (`src/env.ts`, `electron/sdft-gate.cjs`, `electron/paint-rate.cjs`, `electron/preload.cjs`, `electron/worker.cjs`, `src/pool.ts`):**
+    1. Thêm `--disable-features=StatefulMemoryPressure` vào `GPU_RASTER_ARGS` và hợp nhất (không ghi đè) các cờ `--disable-features` / `--enable-features` hiện có qua `collectChromiumSwitches()`.
+    2. **Hạ `paintRate = 240 Hz` chỉ khi phát hiện vẽ canvas-sang-canvas** (`drawImage` / `createPattern` với nguồn `HTMLCanvasElement` hoặc `OffscreenCanvas`, bỏ qua overlay nội bộ `data-seek2mp4-video-overlay`). Thứ tự ưu tiên `resolvePaintRate()`: `SEEK2MP4_PAINT_RATE` > `atlas 480` > `canvas-to-canvas 240` > `WebGL multi-worker 360` > `720` (đo thực tế trên `webgl` 15 s `w=4`: `240 Hz` = `1.619 ms` vs `360 Hz` = `1.641 ms`, cùng SHA-256 `79cbc091669347fd`, nên khi kết hợp cả WebGL và canvas-to-canvas thì `240 Hz` an toàn hơn và không chậm đi). Trang canvas đơn (`g-canvas-particles`, `examples/canvas.html`) giữ nguyên `720 Hz`. Nếu cờ mới kích giữa segment thì áp dụng từ segment kế tiếp.
+    3. **Xả bộ nhớ GPU có điều kiện (`purgeGpuMemory`) theo cờ bẩn cấp tiến trình (`processGpuAtlasDirty`):** chỉ chạy trước `warmupAt(t0)` khi tiến trình đã vẽ chữ SDFT (`deviceFontPx > 160`, có nhân hệ số phóng của ma trận biến đổi `getMatrixMaxScale` trong `sdft-gate.cjs`, hoặc chữ nhỏ tiếp theo trên một trang đã dùng SDFT — giữ trạng thái bẩn qua reload/navigate vì `GrAtlasManager` sống ở tiến trình GPU). Rút gọn chuỗi xả xuống `1 nraf` (dùng `natives.raf` khi Virtual Time bật) + CDP `Memory.simulatePressureNotification({ level: 'critical' })` + `5 ms` + `1 nraf`. Trang không vẽ chữ `> 160 px` tốn `0 ms`.
+    4. **Thay lệnh cấm cướp việc toàn trang Canvas 2D bằng cổng SDFT theo từng segment:** segment nào vẽ chữ `> 160 px` (hoặc không phân tích chắc cỡ chữ/biến đổi) bị đánh dấu `nonSplittable` (báo qua `coop-probe-ack` và kiểm đồng bộ lần hai trong `preload.cjs` trước khi nhận `truncate`), vẫn giữ loại trừ Virtual Time. Lưu ý cài hook `preload.cjs` **trước** `virtual-time.cjs` để `virtual-time.disable()` trên trang `window.seek` không khôi phục đè mất wrapper.
+- **Số liệu kiểm chứng sau triển khai (so trực tiếp với HEAD `835ab1d` trong git worktree):**
+  - **Đo xen kẽ A/B/B/A ấm (`createRenderer`, `w=4`, 1 warmup + 3 lượt đo × 2 nhánh = 6 lượt/phía, GPU rỗi 17%):**
+    - `canvas-reel` (15 s): **5.230 ms `[5.199..5.316]` → 4.317 ms `[4.283..4.377]` (−17,46%)**, 6/6 trùng `w=1` (`31c9ad60ca3b5b17`).
+    - `g-canvas-particles` (6 s): **525 ms `[509..548]` → 525 ms `[508..528]` (+0,00%)**, 6/6 `EXACT` == HEAD (`ff859ebba258cc03`).
+    - `examples/canvas.html` (6 s): **432 ms `[427..438]` → 428 ms `[426..436]` (−0,93%)**, 6/6 `EXACT` (`0b1754efaebf48d2`).
+    - `motion-dom` (15 s): **2.968 ms `[2.882..3.020]` → 2.937 ms `[2.913..3.069]` (−1,04%)**.
+    - `effects` (15 s): **3.223 ms `[3.189..3.261]` → 3.232 ms `[3.204..3.245]` (+0,28%)**.
+    - `dom-motion` (15 s): **1.078 ms `[1.077..1.096]` → 1.078 ms `[1.074..1.087]` (+0,00%)**, `EXACT` == HEAD.
+    - `webgl` (15 s): **1.609 ms `[1.590..1.626]` → 1.608 ms `[1.593..1.618]` (−0,06%)**, `EXACT` == HEAD.
+    - `a-gsap` (6 s): **480 ms `[476..484]` → 472 ms `[470..491]` (−1,67%)**, `EXACT` == HEAD.
+  - **Ma trận tính tất định SHA-256 (GPU 7%):**
+    - `canvas-reel` lạnh: **2/2 `w=1` + 8/8 `w=4`** cùng 1 hash **`31c9ad60ca3b5b17`** (trung vị lạnh `w=4`: `6.214 ms [6.032..6.444]`).
+    - `mr_seg3_only`: **10/10 `EXACT`** (`6bdeb9e4cf8b82c3`).
+    - `g-canvas-particles`: **`w=1 == w=2 == w=4 == HEAD`** (`ff859ebba258cc03`).
+    - Trang đối kháng `.tmp/r34/adv-sdft-steal.html` (segment chậm có chữ `300 px` xoay mỗi frame): **`w=1 == w=4` ×3 `EXACT`** (`39f130d3dc6ec7c4`).
+    - Trang không phải canvas vs HEAD `835ab1d` (`w=4`): `dom-motion`, `webgl`, `a-gsap`, `c-threejs`, `f-anime` đều **5/5 `EXACT`**.
+  - **Dung lượng file vs HEAD (`w=4`):** `canvas-reel` `116.346.519 B` vs `116.358.961 B` (**−0,0107%**); `g-canvas-particles` `27.432.736 B` vs `27.432.736 B` (**+0,0000%**).
+  - **Kiểm tra tự động:** **96/96 PASS** (`unit` + `virtual-time` + `render`, gồm unit test mới cho `resolvePaintRate`, `collectChromiumSwitches`, `sdft-gate` và test tích hợp 2 segment chữ `> 162 px` `w=1 == w=2` đã chứng minh FAIL trên HEAD `835ab1d`: `9d1730266f5b1ec2 != 8f2389787d639e71` và PASS trên bản mới), `scripts/ai-corpus.mjs` **9/9 PASS**, `npm pack --dry-run` sạch, 0 tiến trình `electron.exe` tồn dư.
+- **Kiểm lại của orchestrator sau vòng 34:** `canvas-reel` lạnh, 1 worker một lần và 4 worker 5 lần liên tiếp: cả 6 file trùng `31c9ad60…`, tức lần đầu tiên reel canvas ra cùng byte bất kể số worker. Render lạnh 4 worker mất 5,99–6,15 s, so với 6,76–7,02 s trước vòng này. Bộ test pass 96/96, không còn Electron sót lại.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -971,6 +1009,8 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
 | `EnableDrDc` trên Chromium 156 tách luồng GPU trên Windows D3D11 | Bật được `drdc: enabled_on` nhưng crash GPU process (`0x80000003`) trên cả Ganesh và Graphite | 32 |
 | Lưới IDR cố định mịn (`1,0 s` / `0,5 s`) giải quyết straggler trong ngân sách dung lượng `<= +1,5%` | `1,0 s` chỉ giảm `canvas-reel` −5,9% mà phình 12/14 trang tới **+84,12%** (`i-slides-timers`); `0,5 s` phình 14/14 trang tới **+254,58%** (`canvas-reel` +2,25%) | 33 |
 | Tách commit Blink/Viz = 1 (chờ `wc.on('paint')`) khỏi pipeline D3D11/NVENC = 3 giúp `motion-dom`/`effects` `w1==w1` `EXACT` với chi phí `< 5%` | Vẫn **DIFF** trên cả 4 tổ hợp `motion-dom`/`effects` (`ct=false/true`) và chậm `motion-dom` **+8,0%**, `canvas-reel` **+22,1%** ở `w=4` | 33 |
+| Các cờ Skia/Chromium (`msaa=0/4`, `--disable-canvas-aa`, `--skia-font-cache-limit-mb=0`, `--skia-resource-cache-limit-mb=0`, `--disable-skia-runtime-opts`, tắt `CanvasOopRasterization`/`UseDMSAAForTiles`/`Canvas2dDeferredFlush`, `--use-angle=gl`) hoặc reload/mở `BrowserWindow` mới loại bỏ được lệch GPU Canvas 2D | Tất cả vẫn giữ nguyên `33 px` lệch SDFT (ANGLE GL: `30 px`) và `2–3/10` lệch `f=362` vì `GrAtlasManager` tồn tại trong GPU `SharedContextState` | 34 |
+| Hạ `paintRate = 240 Hz` cho toàn bộ trang `getContext('2d')` có chi phí không đáng kể | Gây trần nhịp `4,17 ms/frame` làm chậm nặng trang canvas nhẹ (A/B/B/A ấm `w=4`: `g-canvas-particles` **+14,04%**, `examples/canvas.html` **+24,42%**); chỉ nên cổng theo tín hiệu `canvas-to-canvas` (`drawImage`/`createPattern`) | 34 |
 
 ---
 
@@ -1099,7 +1139,7 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | Biến | Tác dụng |
 | --- | --- |
 | `SEEK2MP4_CHROMIUM_ARGS` | Thêm cờ Chromium (cách nhau bằng dấu cách) |
-| `SEEK2MP4_PAINT_RATE` | Ghi đè paint rate OSR (mặc định 720 Hz non-atlas / 480 Hz atlas / 360 Hz khi WebGL + `activeWorkers >= 3` + `sub=1`) |
+| `SEEK2MP4_PAINT_RATE` | Ghi đè paint rate OSR (mặc định 720 Hz non-atlas / 480 Hz atlas / 240 Hz khi canvas-to-canvas + `sub=1` / 360 Hz khi WebGL + `activeWorkers >= 3` + `sub=1`) |
 | `SEEK2MP4_MAX_IN_FLIGHT` | Số subframe đang trong ống |
 | `SEEK2MP4_BACKEND=webgl` | Ép dùng đường WebGL2 `acc.html` cũ |
 | `SEEK2MP4_NVENC=ffmpeg` | D3D11 YUV420p → FFmpeg thay vì Direct NVENC |

@@ -6,7 +6,7 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
-const { resolvePaintRate } = require('./paint-rate.cjs');
+const { resolvePaintRate, collectChromiumSwitches } = require('./paint-rate.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const emitRaw = (obj) => {
@@ -34,12 +34,16 @@ const extraEnvChromiumArgs = String(process.env.SEEK2MP4_CHROMIUM_ARGS || '')
   .trim()
   .split(/\s+/)
   .filter((a) => a.startsWith('--'));
-for (const arg of [...(cfg.chromiumArgs || []), ...compositorSyncArgs, ...extraEnvChromiumArgs]) {
-  const m = /^--([^=]+)(?:=(.*))?$/.exec(arg);
-  if (m) {
-    if (m[2] !== undefined) app.commandLine.appendSwitch(m[1], m[2]);
-    else app.commandLine.appendSwitch(m[1]);
-  }
+const existingFeatureSwitches = {
+  'disable-features': app.commandLine.getSwitchValue('disable-features'),
+  'enable-features': app.commandLine.getSwitchValue('enable-features')
+};
+for (const sw of collectChromiumSwitches(
+  [...(cfg.chromiumArgs || []), ...compositorSyncArgs, ...extraEnvChromiumArgs],
+  existingFeatureSwitches
+)) {
+  if (sw.value !== undefined) app.commandLine.appendSwitch(sw.name, sw.value);
+  else app.commandLine.appendSwitch(sw.name);
 }
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 app.commandLine.appendSwitch('disable-checker-imaging');
@@ -66,6 +70,10 @@ const resolveEnvMaxInFlight = (fallback) => {
 };
 
 let globalClosing = false;
+// Tracks whether this Electron process's GPU GrDrawOpAtlas may hold SDFT/text state that must be
+// purged before the next segment. Persists across navigation/reload because the atlas lives in the
+// GPU process; cleared only after a successful CDP critical memory pressure purge.
+let processGpuAtlasDirty = false;
 const activeCleanups = new Set();
 const nativeVideoHandlers = new Map();
 ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
@@ -260,7 +268,8 @@ async function runWorkerSlot(slotId) {
       reqId: meta.reqId,
       segIndex: meta.segIndex,
       chunkId: meta.chunkId,
-      accepted: false
+      accepted: false,
+      ...(msg && msg.nonSplittable ? { nonSplittable: true } : {})
     });
   };
   ipcMain.on('seek2mp4-truncate-apply', onTruncateApply);
@@ -338,6 +347,7 @@ async function runWorkerSlot(slotId) {
         acc.destroy();
       }
     } catch {}
+    try { if (src && !src.isDestroyed() && src.webContents.debugger.isAttached()) src.webContents.debugger.detach(); } catch {}
     releaseAllActiveTextures('slotCleanup');
     try { if (src && !src.isDestroyed()) src.destroy(); } catch {}
   };
@@ -376,10 +386,15 @@ async function runWorkerSlot(slotId) {
   src.setContentSize(winW, winH);
   const wc = src.webContents;
   let pageUsesWebgl = false;
+  let pageUsesCanvasToCanvas = false;
+  let pageHasSdftText = false;
+  let activeSegGen = 0;
+  let activeSegUnsplittable = false;
   let activeWorkers = 1;
   let inSegment = false;
   const computePaintRate = () => resolvePaintRate({
     webglUsed: pageUsesWebgl,
+    canvasToCanvas: pageUsesCanvasToCanvas,
     activeWorkers,
     subframes: sub,
     atlas: Boolean(atlas),
@@ -403,13 +418,28 @@ async function runWorkerSlot(slotId) {
     }
   };
   ipcMain.on('seek2mp4-webgl-used', onWebglUsed);
-  let pageUsesCanvas2d = false;
-  const onCanvas2dUsed = (ev) => {
-    if (ev.sender !== wc || pageUsesCanvas2d) return;
-    pageUsesCanvas2d = true;
-    if (!slotClosing && !globalClosing) emit({ type: 'coop-supported', coopSupported: false });
+  // Canvas-to-canvas flag applies from the next segment if first seen mid-segment (never mid-capture).
+  const onCanvasToCanvas = (ev) => {
+    if (ev.sender !== wc || pageUsesCanvasToCanvas) return;
+    pageUsesCanvasToCanvas = true;
   };
-  ipcMain.on('seek2mp4-canvas2d-used', onCanvas2dUsed);
+  ipcMain.on('seek2mp4-canvas-to-canvas', onCanvasToCanvas);
+  const onSdftText = (ev, msg) => {
+    if (ev.sender !== wc) return;
+    pageHasSdftText = true;
+    processGpuAtlasDirty = true;
+    if (msg && msg.segGen === activeSegGen) {
+      activeSegUnsplittable = true;
+    }
+  };
+  ipcMain.on('seek2mp4-sdft-text', onSdftText);
+  const onCanvasText = (ev) => {
+    if (ev.sender !== wc) return;
+    // Once a page uses SDFT text (> 160 px), small text in an intervening segment also occupies
+    // slots in the shared GrDrawOpAtlas and shifts later SDFT glyph UV packing.
+    if (pageHasSdftText) processGpuAtlasDirty = true;
+  };
+  ipcMain.on('seek2mp4-canvas-text', onCanvasText);
   const scheduleIdleThrottle = () => {
     if (idleThrottleTimer) clearTimeout(idleThrottleTimer);
     // Only drop to 30 fps after 2 s of true daemon/pool idle so back-to-back warm renders
@@ -630,7 +660,9 @@ async function runWorkerSlot(slotId) {
     currentUrl = targetUrl;
     currentSeekMode = targetSeekMode || 'auto';
     pageUsesWebgl = false;
-    pageUsesCanvas2d = false;
+    pageUsesCanvasToCanvas = false;
+    pageHasSdftText = false;
+    activeSegUnsplittable = false;
     activeWorkers = 1;
     setPaintRateFast(computePaintRate());
     if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
@@ -881,9 +913,27 @@ async function runWorkerSlot(slotId) {
     }
   };
 
-  const warmupAt = async (t0) => {
+  const waitNativeRaf = () => wc.executeJavaScript(`new Promise((res) => {
+    const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
+    nraf(() => res(1));
+  })`);
+  const purgeGpuMemory = async () => {
+    if (slotClosing || globalClosing || wc.isDestroyed()) return;
+    // resetCompositorForNextSegment already waited 2 native rAFs; 1 drain rAF + critical pressure
+    // + 5 ms async GPU-process settle + 1 rAF clears GrAtlasManager deterministically.
+    await waitNativeRaf();
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+    await wc.debugger.sendCommand('Memory.simulatePressureNotification', { level: 'critical' });
+    await sleep(5);
+    await waitNativeRaf();
+    processGpuAtlasDirty = false;
+  };
+
+  const warmupAt = async (t0, segGen) => {
     const seekArg = Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0));
+    const genNum = Number(segGen) || 0;
     await wc.executeJavaScript(`(async () => {
+      if (typeof window.__seek2mp4ResetSegState === 'function') window.__seek2mp4ResetSegState(${genNum});
       const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
       await Promise.resolve(window.seek(${seekArg}));
@@ -891,6 +941,16 @@ async function runWorkerSlot(slotId) {
       await new Promise((res) => nraf(() => nraf(() => res(1))));
       return 1;
     })()`);
+  };
+
+  const purgeAndWarmupAt = async (t0) => {
+    if (processGpuAtlasDirty) {
+      await withFrameTimeout(purgeGpuMemory(), 'gpu purge');
+    }
+    activeSegGen++;
+    activeSegUnsplittable = false;
+    await withFrameTimeout(warmupAt(t0, activeSegGen), 'warm-up');
+    setPaintRateFast(computePaintRate());
   };
 
   // Seek the DOM to the incoming segment start time t0 BEFORE tearing down and rebuilding
@@ -1009,6 +1069,7 @@ async function runWorkerSlot(slotId) {
               segIndex: fastCmd.segIndex,
               chunkId: fastCmd.chunkId,
               active,
+              splittable: active && !activeSegUnsplittable,
               doneFrames: active ? segDoneFrames : 0,
               recentMsPerFrame
             });
@@ -1019,6 +1080,7 @@ async function runWorkerSlot(slotId) {
               activeCoopChunk
               && capturing
               && nativeAcc
+              && !activeSegUnsplittable
               && activeCoopChunk.segIndex === fastCmd.segIndex
               && activeCoopChunk.chunkId === fastCmd.chunkId
               && !pendingTruncateMeta
@@ -1033,7 +1095,8 @@ async function runWorkerSlot(slotId) {
                 reqId: fastCmd.reqId,
                 segIndex: fastCmd.segIndex,
                 chunkId: fastCmd.chunkId,
-                accepted: false
+                accepted: false,
+                ...(activeSegUnsplittable ? { nonSplittable: true } : {})
               });
             }
             continue;
@@ -1064,7 +1127,6 @@ async function runWorkerSlot(slotId) {
     && !atlas
     && cfg.blurMode !== 'optical-flow'
     && !String(currentSeekDriver || '').startsWith('virtual-time')
-    && !pageUsesCanvas2d
   );
 
   emit({
@@ -1205,7 +1267,7 @@ async function runWorkerSlot(slotId) {
       }
       segSeq++;
       if (chunkTimes.length > 0) {
-        await withFrameTimeout(warmupAt(chunkTimes[0]), 'warm-up');
+        await purgeAndWarmupAt(chunkTimes[0]);
       }
       pendingPaintReq = null;
       capturing = true;
@@ -1336,12 +1398,12 @@ async function runWorkerSlot(slotId) {
       firstWarmupTurn = new Promise((r) => { endTurn = r; });
       try {
         await prevTurn;
-        await withFrameTimeout(warmupAt(runTimes[0]), 'warm-up');
+        await purgeAndWarmupAt(runTimes[0]);
       } finally {
         endTurn();
       }
     } else if (segTimes.length > 0) {
-      await withFrameTimeout(warmupAt(runTimes[0]), 'warm-up');
+      await purgeAndWarmupAt(runTimes[0]);
     }
 
     if (!nativeAcc) {
@@ -1498,9 +1560,12 @@ async function runWorkerSlot(slotId) {
   ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
   ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
-  ipcMain.removeListener('seek2mp4-canvas2d-used', onCanvas2dUsed);
+  ipcMain.removeListener('seek2mp4-canvas-to-canvas', onCanvasToCanvas);
+  ipcMain.removeListener('seek2mp4-sdft-text', onSdftText);
+  ipcMain.removeListener('seek2mp4-canvas-text', onCanvasText);
   ipcMain.removeListener('seek2mp4-truncate-apply', onTruncateApply);
   ipcMain.removeListener('acc-drain-done', onAccDrainDone);
+  try { if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
   try { sock.end(); } catch {}
   await waitActiveTexturesDrained(250);
   releaseAllActiveTextures('persistentShutdown');

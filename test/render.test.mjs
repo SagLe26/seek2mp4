@@ -1461,4 +1461,45 @@ window.seek(0);
     assert.equal(hW4a, hW4b, 'coop straggler w=4 repeat must be byte-identical');
     assert.equal(hW4a, hW2, 'coop straggler w=4 must match w=2 byte-for-byte');
   });
+
+  it('GPU Canvas 2D SDFT text (> 162 px) across two segments is byte-identical between w=1 and w=2', async () => {
+    const sdftHtml = path.join(tmpDir, 'canvas-sdft-2seg.html');
+    fs.writeFileSync(sdftHtml, `<!doctype html><html><body style="margin:0;background:#101820;overflow:hidden">
+      <canvas id="c" width="960" height="540"></canvas>
+      <script>
+        const c = document.getElementById('c').getContext('2d');
+        const seg0Words = ['WXYZQ', 'MNVBP', 'JKHGT'];
+        const seg1Words = ['CLAUDE', 'FRAME', 'SOLID'];
+        window.seek = (t) => {
+          const f = Math.round(t * 30);
+          const words = t < 2 ? seg0Words : seg1Words;
+          c.setTransform(1, 0, 0, 1, 0, 0);
+          c.fillStyle = '#ff5a2c';
+          c.fillRect(0, 0, 960, 540);
+          c.save();
+          c.translate(42.37 + (f % 11) * 0.29, 390.19);
+          c.rotate(0.08 + (f % 15) * 0.006);
+          c.font = '900 300px Arial';
+          c.fillStyle = '#0e0e13';
+          c.fillText(words[f % words.length], 0, 0);
+          c.restore();
+        };
+      </script></body></html>`);
+
+    const common = { entry: sdftHtml, width: 960, height: 540, fps: 30, duration: 4, segmentSeconds: 2, preset: 'fast' };
+    const outW1 = path.join(tmpDir, 'canvas-sdft-w1.mp4');
+    const outW2 = path.join(tmpDir, 'canvas-sdft-w2.mp4');
+    const resW1 = await render({ ...common, output: outW1, workers: 1 });
+    const resW2 = await render({ ...common, output: outW2, workers: 2 });
+
+    assert.equal(resW1.frames, 120);
+    assert.equal(resW2.frames, 120);
+    assert.equal(resW1.segments, 2);
+    assert.equal(resW2.segments, 2);
+    assert.equal(
+      sha256File(outW1),
+      sha256File(outW2),
+      'Canvas 2D > 162 px SDFT text across segments must be byte-identical between w=1 and w=2'
+    );
+  });
 });

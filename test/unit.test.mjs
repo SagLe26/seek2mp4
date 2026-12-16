@@ -18,7 +18,8 @@ const { parseTransformMaxScale, createCompositeTransformPromoter } = require(pat
 const { install: installVirtualTime } = require(path.join(root, 'electron', 'virtual-time.cjs'));
 const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
-const { resolvePaintRate, DEFAULT_PAINT_RATE, ADAPTIVE_ATLAS_PAINT_RATE, WEBGL_MULTI_WORKER_PAINT_RATE } = require(path.join(root, 'electron', 'paint-rate.cjs'));
+const { resolvePaintRate, collectChromiumSwitches, DEFAULT_PAINT_RATE, ADAPTIVE_ATLAS_PAINT_RATE, CANVAS_TO_CANVAS_PAINT_RATE, WEBGL_MULTI_WORKER_PAINT_RATE } = require(path.join(root, 'electron', 'paint-rate.cjs'));
+const { SDFT_DEVICE_FONT_PX_THRESHOLD, parseFontSizePx, getMatrixMaxScale, computeDeviceFontPx, isSdftDeviceFont } = require(path.join(root, 'electron', 'sdft-gate.cjs'));
 
 function loadYuvBufferRing() {
   const html = fs.readFileSync(path.join(root, 'electron', 'acc.html'), 'utf8');
@@ -1070,6 +1071,97 @@ describe('resolvePaintRate (WebGL-gated multi-worker rule)', () => {
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '1921' }), 360);
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '360.5' }), 360);
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: 'abc' }), 360);
+  });
+
+  it('enforces full precedence: env > atlas 480 > canvas-to-canvas 240 > WebGL multi-worker 360 > 720', () => {
+    // Canvas-to-canvas drops to 240 Hz at all worker counts when subframes === 1 and !atlas
+    assert.equal(resolvePaintRate({ canvasToCanvas: true, activeWorkers: 1, subframes: 1, atlas: false }), CANVAS_TO_CANVAS_PAINT_RATE);
+    assert.equal(resolvePaintRate({ canvasToCanvas: true, activeWorkers: 4, subframes: 1, atlas: false }), 240);
+    // Both WebGL multi-worker and canvas-to-canvas -> lower-risk 240 Hz
+    assert.equal(resolvePaintRate({ webglUsed: true, canvasToCanvas: true, activeWorkers: 4, subframes: 1, atlas: false }), 240);
+    // Single-canvas pages without canvas-to-canvas stay at 720 Hz
+    assert.equal(resolvePaintRate({ canvasToCanvas: false, webglUsed: false, activeWorkers: 4, subframes: 1, atlas: false }), DEFAULT_PAINT_RATE);
+    // subframes > 1 stays at 720 Hz even with canvas-to-canvas
+    assert.equal(resolvePaintRate({ canvasToCanvas: true, activeWorkers: 4, subframes: 4, atlas: false }), DEFAULT_PAINT_RATE);
+    // Atlas 480 beats canvas-to-canvas 240
+    assert.equal(resolvePaintRate({ canvasToCanvas: true, webglUsed: true, activeWorkers: 4, subframes: 1, atlas: true }), ADAPTIVE_ATLAS_PAINT_RATE);
+    // Env override beats everything
+    assert.equal(resolvePaintRate({ canvasToCanvas: true, webglUsed: true, activeWorkers: 4, subframes: 1, atlas: true, envPaintRate: '600' }), 600);
+  });
+});
+
+describe('collectChromiumSwitches (feature switch merging)', () => {
+  it('merges --disable-features across existing switches and multiple args without clobbering', () => {
+    const sws = collectChromiumSwitches(
+      [
+        '--use-angle=d3d11',
+        '--disable-features=StatefulMemoryPressure',
+        '--disable-features=FooFeature,StatefulMemoryPressure,BarFeature',
+        '--enable-gpu'
+      ],
+      { 'disable-features': 'PreExisting,FooFeature' }
+    );
+    const disable = sws.filter((s) => s.name === 'disable-features');
+    assert.equal(disable.length, 1);
+    assert.equal(disable[0].value, 'PreExisting,FooFeature,StatefulMemoryPressure,BarFeature');
+    assert.ok(sws.some((s) => s.name === 'use-angle' && s.value === 'd3d11'));
+    assert.ok(sws.some((s) => s.name === 'enable-gpu' && s.value === undefined));
+  });
+
+  it('includes --disable-features=StatefulMemoryPressure in chromiumArgsFor()', () => {
+    assert.ok(chromiumArgsFor({}).includes('--disable-features=StatefulMemoryPressure'));
+  });
+});
+
+describe('sdft-gate (Canvas 2D SDFT device font size detection)', () => {
+  const id = { a: 1, b: 0, c: 0, d: 1 };
+
+  it('parses px, pt, em, rem, physical units, keywords, line-height and style prefixes', () => {
+    assert.equal(parseFontSizePx('160px Arial'), 160);
+    assert.equal(parseFontSizePx('900 300px Arial'), 300);
+    assert.equal(parseFontSizePx('italic small-caps bold 120px/240px "My 300px Font", sans-serif'), 120);
+    assert.equal(parseFontSizePx('oblique 14deg 700 120pt serif'), 160);
+    assert.ok(Math.abs(parseFontSizePx('130pt serif') - (130 * 96 / 72)) < 1e-9);
+    assert.equal(parseFontSizePx('10em sans-serif'), 160);
+    assert.equal(parseFontSizePx('10.5rem sans-serif'), 168);
+    assert.equal(parseFontSizePx('bold 125% 24px Arial'), 24);
+    assert.equal(parseFontSizePx('2in Arial'), 192);
+    assert.equal(parseFontSizePx('11pc Arial'), 176);
+    assert.ok(Math.abs(parseFontSizePx('5cm Arial') - (5 * 96 / 2.54)) < 1e-9);
+    assert.ok(Math.abs(parseFontSizePx('50mm Arial') - (50 * 96 / 25.4)) < 1e-9);
+    assert.equal(parseFontSizePx('xxx-large Arial'), 48);
+  });
+
+  it('returns null (unsure -> conservative SDFT) for unparseable or viewport/calc/var sizes', () => {
+    assert.equal(parseFontSizePx(''), null);
+    assert.equal(parseFontSizePx(null), null);
+    assert.equal(parseFontSizePx('Arial'), null);
+    assert.equal(parseFontSizePx('calc(100px + 100px) Arial'), null);
+    assert.equal(parseFontSizePx('var(--fs) Arial'), null);
+    assert.equal(parseFontSizePx('200% Arial'), null);
+    assert.equal(parseFontSizePx('15vw Arial'), null);
+    assert.equal(parseFontSizePx('larger Arial'), null);
+    assert.equal(isSdftDeviceFont('calc(50px + 50px) Arial', id), true);
+    assert.equal(isSdftDeviceFont('100px Arial', null), true);
+  });
+
+  it('accounts for transform scale (scale, rotate+scale, shear) against the 160 px threshold', () => {
+    assert.equal(SDFT_DEVICE_FONT_PX_THRESHOLD, 160);
+    assert.equal(isSdftDeviceFont('160px Arial', id), false);
+    assert.equal(isSdftDeviceFont('160.5px Arial', id), true);
+    assert.equal(isSdftDeviceFont('100px Arial', { a: 1.5, b: 0, c: 0, d: 1.5 }), false);
+    assert.equal(isSdftDeviceFont('100px Arial', { a: 2, b: 0, c: 0, d: 1 }), true);
+    // 45 deg rotation combined with scale(2, 1): largest singular value is 2
+    const r = Math.SQRT1_2;
+    const rotScale = { a: 2 * r, b: 2 * r, c: -r, d: r };
+    assert.ok(Math.abs(getMatrixMaxScale(rotScale) - 2) < 1e-9);
+    assert.equal(isSdftDeviceFont('81px Arial', rotScale), true);
+    assert.equal(isSdftDeviceFont('80px Arial', rotScale), false);
+    // Shear matrix [[1, 1], [0, 1]]: largest singular value is golden ratio ~1.618
+    const shearScale = getMatrixMaxScale({ a: 1, b: 0, c: 1, d: 1 });
+    assert.ok(Math.abs(shearScale - ((1 + Math.sqrt(5)) / 2)) < 1e-9);
+    assert.ok(computeDeviceFontPx('100px Arial', { a: 1, b: 0, c: 1, d: 1 }) > 161);
+    assert.equal(isSdftDeviceFont('100px Arial', { a: 1, b: 0, c: 1, d: 1 }), true);
   });
 });
 

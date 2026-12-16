@@ -14,7 +14,8 @@ export const GPU_RASTER_ARGS = [
   '--enable-gpu',
   '--ignore-gpu-blocklist',
   '--enable-gpu-rasterization',
-  '--enable-accelerated-2d-canvas'
+  '--enable-accelerated-2d-canvas',
+  '--disable-features=StatefulMemoryPressure'
 ];
 
 export function shutterTimes(

@@ -2,6 +2,104 @@
 const hasElectron = typeof process !== 'undefined' && Boolean(process.versions && process.versions.electron);
 const ipcRenderer = hasElectron ? require('electron').ipcRenderer : null;
 const mediaSeek = hasElectron ? require('./media-seek.cjs') : null;
+
+let curSegGen = 0;
+let segSdftUsed = false;
+let segTextNotified = false;
+
+// Install WebGL and Canvas 2D hooks BEFORE virtual-time.cjs patches CanvasRenderingContext2D.prototype,
+// so virtual-time.disable() restores to our wrappers instead of wiping them out on window.seek pages,
+// and virtual-time fast-forward no-op skips do not trigger false SDFT/canvas-to-canvas signals.
+if (typeof window !== 'undefined' && ipcRenderer) {
+  const sdftGate = require('./sdft-gate.cjs');
+  let webglNotified = false;
+  let canvasToCanvasNotified = false;
+  let lastFontStr = null;
+  let lastFontPx = null;
+  const isInternalOverlayCanvas = (el) => Boolean(
+    el && typeof el.getAttribute === 'function' && el.getAttribute('data-seek2mp4-video-overlay') === '1'
+  );
+  const isCanvasSource = (src) => Boolean(
+    src && (
+      (typeof window.HTMLCanvasElement === 'function' && src instanceof window.HTMLCanvasElement)
+      || (typeof window.OffscreenCanvas === 'function' && src instanceof window.OffscreenCanvas)
+    )
+  );
+  const noteCanvasToCanvas = (ctx, src) => {
+    if (canvasToCanvasNotified || !isCanvasSource(src)) return;
+    if (isInternalOverlayCanvas(ctx && ctx.canvas) || isInternalOverlayCanvas(src)) return;
+    canvasToCanvasNotified = true;
+    try { ipcRenderer.send('seek2mp4-canvas-to-canvas'); } catch {}
+  };
+  const noteCanvasTextDraw = (ctx) => {
+    if (isInternalOverlayCanvas(ctx && ctx.canvas)) return;
+    if (!segTextNotified) {
+      segTextNotified = true;
+      try { ipcRenderer.send('seek2mp4-canvas-text'); } catch {}
+    }
+    if (segSdftUsed) return;
+    let isSdft = true;
+    try {
+      const fontStr = ctx.font;
+      if (fontStr !== lastFontStr) {
+        lastFontStr = fontStr;
+        lastFontPx = sdftGate.parseFontSizePx(fontStr);
+      }
+      if (lastFontPx !== null && typeof ctx.getTransform === 'function') {
+        const scale = sdftGate.getMatrixMaxScale(ctx.getTransform());
+        const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+        if (scale !== null) {
+          isSdft = (lastFontPx * scale * dpr) > sdftGate.SDFT_DEVICE_FONT_PX_THRESHOLD;
+        }
+      }
+    } catch {
+      isSdft = true;
+    }
+    if (isSdft) {
+      segSdftUsed = true;
+      try { ipcRenderer.send('seek2mp4-sdft-text', { segGen: curSegGen }); } catch {}
+    }
+  };
+  const watchWebgl = (Ctor) => {
+    if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
+    const orig = Ctor.prototype.getContext;
+    Ctor.prototype.getContext = function (type) {
+      const res = orig.apply(this, arguments);
+      if (!webglNotified && res && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
+        webglNotified = true;
+        try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
+      }
+      return res;
+    };
+  };
+  const watchCanvas2dProto = (Ctor) => {
+    if (!Ctor || !Ctor.prototype) return;
+    const proto = Ctor.prototype;
+    for (const method of ['drawImage', 'createPattern']) {
+      if (typeof proto[method] === 'function') {
+        const orig = proto[method];
+        proto[method] = function (source) {
+          noteCanvasToCanvas(this, source);
+          return orig.apply(this, arguments);
+        };
+      }
+    }
+    for (const method of ['fillText', 'strokeText']) {
+      if (typeof proto[method] === 'function') {
+        const orig = proto[method];
+        proto[method] = function () {
+          noteCanvasTextDraw(this);
+          return orig.apply(this, arguments);
+        };
+      }
+    }
+  };
+  watchWebgl(window.HTMLCanvasElement);
+  watchWebgl(window.OffscreenCanvas);
+  watchCanvas2dProto(window.CanvasRenderingContext2D);
+  watchCanvas2dProto(window.OffscreenCanvasRenderingContext2D);
+}
+
 const vtMod = (hasElectron && typeof window !== 'undefined') ? require('./virtual-time.cjs') : null;
 const vtInst = vtMod ? vtMod.install(window) : null;
 const nativeRAF = vtInst ? vtInst.natives.raf : ((cb) => requestAnimationFrame(cb));
@@ -335,12 +433,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       const minStopFrames = Math.ceil(curSent / sub) + 2;
       const curTargetFrames = Math.floor(targetCount / sub);
       const clampedFrames = Math.min(curTargetFrames, Math.max(minStopFrames, reqFrames));
-      const accepted = clampedFrames < curTargetFrames;
+      const nonSplittable = segSdftUsed;
+      const accepted = !nonSplittable && clampedFrames < curTargetFrames;
       if (accepted) targetCount = clampedFrames * sub;
       try {
         ipcRenderer.sendSync('seek2mp4-truncate-apply', {
           reqId: msg.reqId,
           accepted,
+          nonSplittable,
           actualEndFrame: Math.floor(targetCount / sub)
         });
       } catch {}
@@ -415,29 +515,6 @@ if (typeof window !== 'undefined') {
   // Before any page script: set up the host environment Remotion bundles and HyperFrames
   // compositions expect from their own renderers (see page-hosts.cjs).
   if (ipcRenderer) {
-    let webglNotified = false;
-    let canvas2dNotified = false;
-    const watchWebgl = (Ctor) => {
-      if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
-      const orig = Ctor.prototype.getContext;
-      Ctor.prototype.getContext = function (type) {
-        const res = orig.apply(this, arguments);
-        if (!webglNotified && res && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
-          webglNotified = true;
-          try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
-        }
-        // GPU canvas 2D output depends on the process's Skia cache history (1-2 LSB), so frames
-        // drawn by a helper process would not be byte-identical: the worker turns off cooperative
-        // straggler rendering for such pages.
-        if (!canvas2dNotified && res && type === '2d') {
-          canvas2dNotified = true;
-          try { ipcRenderer.send('seek2mp4-canvas2d-used'); } catch {}
-        }
-        return res;
-      };
-    };
-    watchWebgl(window.HTMLCanvasElement);
-    watchWebgl(window.OffscreenCanvas);
     try {
       const pageCfg = ipcRenderer.sendSync('seek2mp4-page-config');
       const seekModeWire = typeof pageCfg === 'string' ? pageCfg : (pageCfg && pageCfg.seekMode);
@@ -453,6 +530,11 @@ if (typeof window !== 'undefined') {
   // frame drives the capture loop.
   if (window === window.top) {
     window.__runSegment = runSegmentImpl;
+    window.__seek2mp4ResetSegState = (segGen) => {
+      curSegGen = Number(segGen) || 0;
+      segSdftUsed = false;
+      segTextNotified = false;
+    };
     if (ipcRenderer) {
       window.__seek2mp4NativeVideo = {
         open: (req) => ipcRenderer.invoke('seek2mp4-native-video', { op: 'open', ...req }),
