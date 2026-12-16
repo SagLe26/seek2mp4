@@ -1682,4 +1682,284 @@ window.seek(0);
     assert.equal(countElectronProcs(), 0, 'programmatic render() must await full Electron shutdown before resolving');
     assert.ok(countSeek2mp4TmpDirs() <= dirsBefore, 'programmatic render() must clean up temp dir before resolving');
   });
+
+  it('toBlob fast path matches native Chromium toBlob byte-for-byte across types, qualities, and edge cases', () => {
+    const req = createRequire(import.meta.url);
+    const electronPath = String(req('electron'));
+    assert.ok(electronPath && fs.existsSync(electronPath), 'Electron runtime must be installed');
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const idleModPath = path.join(rootDir, 'electron', 'idle-fast-path.cjs');
+    const harnessPath = path.join(tmpDir, 'toblob-matrix-harness.cjs');
+    const resultPath = path.join(tmpDir, 'toblob-matrix-result.json');
+    fs.writeFileSync(harnessPath, `'use strict';
+const fs = require('fs');
+const http = require('http');
+const { app, BrowserWindow } = require('electron');
+const IDLE_MOD_PATH = ${JSON.stringify(idleModPath)};
+const RESULT_PATH = ${JSON.stringify(resultPath)};
+const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+
+app.whenReady().then(async () => {
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(PNG_1X1);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  let exitCode = 0;
+  try {
+    const win = new BrowserWindow({
+      show: false, width: 320, height: 240,
+      webPreferences: { contextIsolation: false, nodeIntegration: true }
+    });
+    await win.loadURL('data:text/html,<!doctype html><html><body></body></html>');
+    const result = await win.webContents.executeJavaScript(\`(async () => {
+      const origToBlob = HTMLCanvasElement.prototype.toBlob;
+      const { installIdleFastPath } = require(\${JSON.stringify(IDLE_MOD_PATH)});
+      const handle = installIdleFastPath(window, { toBlobFast: true, idlePump: false });
+
+      function callBlob(fn, canvas, args) {
+        return new Promise((resolve) => {
+          try {
+            fn.call(canvas, async (b) => {
+              if (!b) return resolve({ isNull: true });
+              const ab = await b.arrayBuffer();
+              resolve({ isNull: false, type: b.type, buf: Buffer.from(ab), isBlob: b instanceof window.Blob });
+            }, ...args);
+          } catch (e) {
+            resolve({ threw: true, name: e.name, message: e.message });
+          }
+        });
+      }
+
+      const canvases = [];
+      // 1. GPU 2D semi-transparent gradient + text
+      {
+        const c = document.createElement('canvas'); c.width = 128; c.height = 96;
+        const ctx = c.getContext('2d');
+        const g = ctx.createLinearGradient(0, 0, 128, 96);
+        g.addColorStop(0, 'rgba(255, 20, 60, 1)');
+        g.addColorStop(0.5, 'rgba(20, 200, 180, 0.37)');
+        g.addColorStop(1, 'rgba(30, 40, 220, 0.85)');
+        ctx.fillStyle = g; ctx.fillRect(6, 6, 116, 84);
+        ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.font = '20px sans-serif'; ctx.fillText('Test', 14, 52);
+        canvases.push({ name: 'gpu_2d_semi', c });
+      }
+      // 2. GPU 2D opaque
+      {
+        const c = document.createElement('canvas'); c.width = 128; c.height = 96;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#1e3a8a'; ctx.fillRect(0, 0, 128, 96);
+        ctx.fillStyle = '#f59e0b'; ctx.fillRect(20, 20, 60, 40);
+        canvases.push({ name: 'gpu_2d_opaque', c });
+      }
+      // 3. SW 2D (willReadFrequently)
+      {
+        const c = document.createElement('canvas'); c.width = 96; c.height = 72;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = 'rgba(80, 220, 120, 0.43)'; ctx.fillRect(4, 4, 88, 64);
+        canvases.push({ name: 'sw_2d_semi', c });
+      }
+      // 4. 2D alpha:false
+      {
+        const c = document.createElement('canvas'); c.width = 96; c.height = 72;
+        const ctx = c.getContext('2d', { alpha: false });
+        ctx.fillStyle = '#336699'; ctx.fillRect(0, 0, 96, 72);
+        canvases.push({ name: '2d_alpha_false', c });
+      }
+      // 5. WebGL2
+      {
+        const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+        const gl = c.getContext('webgl2', { preserveDrawingBuffer: true });
+        gl.clearColor(0.2, 0.6, 0.8, 0.5); gl.clear(gl.COLOR_BUFFER_BIT);
+        canvases.push({ name: 'webgl2_semi', c });
+      }
+
+      const types = [undefined, 'image/png', 'IMAGE/PNG', 'image/jpeg', 'IMAGE/JPEG', 'image/webp', 'IMAGE/WEBP', 'image/gif', 'text/plain', '', null];
+      const qualities = [undefined, 0, 0.5, 0.92, 1, -0.5, 1.5, NaN, '0.5', 'abc', null];
+      const mismatches = [];
+      let checked = 0;
+
+      for (const item of canvases) {
+        for (const t of types) {
+          const qs = (t === 'image/png' || t === 'image/jpeg' || t === 'image/webp') ? qualities : [undefined, 0.5];
+          for (const q of qs) {
+            checked++;
+            const args = q !== undefined ? [t, q] : (t === undefined ? [] : [t]);
+            const fast = await callBlob(HTMLCanvasElement.prototype.toBlob, item.c, args);
+            const nat = await callBlob(origToBlob, item.c, args);
+            if (fast.threw !== nat.threw || fast.isNull !== nat.isNull || fast.type !== nat.type || !fast.isBlob || !fast.buf.equals(nat.buf)) {
+              mismatches.push({ canvas: item.name, t: String(t), q: String(q), fastType: fast.type, natType: nat.type, fastLen: fast.buf && fast.buf.length, natLen: nat.buf && nat.buf.length });
+            }
+          }
+        }
+      }
+
+      // Edge 1: 0x0, 0x10, 10x0 -> callback(null) asynchronously
+      const zeroResults = [];
+      for (const [w, h] of [[0, 0], [0, 10], [10, 0]]) {
+        const zc = document.createElement('canvas'); zc.width = w; zc.height = h;
+        const ord = [];
+        const b = await new Promise((r) => {
+          zc.toBlob((blob) => { ord.push('cb'); r(blob); }, 'image/png');
+          ord.push('sync');
+          queueMicrotask(() => ord.push('micro'));
+        });
+        zeroResults.push({ w, h, isNull: b === null, ord });
+      }
+
+      // Edge 2: Tainted canvas -> synchronous SecurityError matching native
+      const img = new Image();
+      img.src = 'http://127.0.0.1:\${port}/p.png';
+      await new Promise((r, j) => { img.onload = r; img.onerror = j; });
+      const tainted = document.createElement('canvas'); tainted.width = 4; tainted.height = 4;
+      tainted.getContext('2d').drawImage(img, 0, 0);
+      let fastTaint = null, natTaint = null;
+      try { tainted.toBlob(() => {}, 'image/png'); } catch (e) { fastTaint = { name: e.name, isDom: e instanceof DOMException, msg: e.message }; }
+      try { origToBlob.call(tainted, () => {}, 'image/png'); } catch (e) { natTaint = { name: e.name, isDom: e instanceof DOMException, msg: e.message }; }
+
+      // Edge 3: transferControlToOffscreen (delegates to native toBlob)
+      const tc = document.createElement('canvas'); tc.width = 16; tc.height = 16;
+      const off = tc.transferControlToOffscreen();
+      const octx = off.getContext('2d');
+      octx.fillStyle = '#ff0000'; octx.fillRect(0, 0, 16, 16);
+      const delBefore = handle.getStats().delegatedToBlobCount;
+      const tcFast = await callBlob(HTMLCanvasElement.prototype.toBlob, tc, ['image/png']);
+      const delAfter = handle.getStats().delegatedToBlobCount;
+      const tcNat = await callBlob(origToBlob, tc, ['image/png']);
+      const transferredOk = delAfter === delBefore + 1
+        && !tcFast.threw && !tcNat.threw
+        && tcFast.type === tcNat.type
+        && tcFast.buf.length > 0 && tcNat.buf.length > 0;
+
+      // Edge 4: Async callback ordering (never synchronous, after microtask)
+      const oc = canvases[1].c;
+      const order = [];
+      await new Promise((resolve) => {
+        oc.toBlob(() => { order.push('toBlob'); resolve(); }, 'image/png');
+        order.push('after-call');
+        queueMicrotask(() => order.push('microtask'));
+      });
+
+      // Edge 5: Callback that throws does not throw synchronously and dispatches window error event
+      const errs = [];
+      const onErr = (ev) => { ev.preventDefault(); errs.push({ type: 'error', msg: ev.message }); };
+      const onRej = (ev) => { ev.preventDefault(); errs.push({ type: 'rejection', msg: String(ev.reason) }); };
+      window.addEventListener('error', onErr);
+      window.addEventListener('unhandledrejection', onRej);
+      let syncThrew = false;
+      try {
+        oc.toBlob(() => { throw new Error('cb-boom'); }, 'image/png');
+      } catch {
+        syncThrew = true;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+
+      return {
+        checked, mismatches,
+        stats: handle.getStats(),
+        zeroResults, fastTaint, natTaint,
+        transferredEq: transferredOk,
+        order, syncThrew, errs
+      };
+    })()\`);
+    fs.writeFileSync(RESULT_PATH, JSON.stringify(result));
+    win.destroy();
+  } catch (err) {
+    console.error(err);
+    exitCode = 1;
+  } finally {
+    srv.close();
+    app.exit(exitCode);
+  }
+});
+`);
+    const r = spawnSync(electronPath, [harnessPath], { encoding: 'utf8', timeout: 45000, windowsHide: true });
+    assert.equal(r.status, 0, `toBlob matrix harness failed: ${r.stderr}\n${r.stdout}`);
+    const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    assert.ok(data.checked >= 200, `expected >= 200 checked combinations, got ${data.checked}`);
+    assert.deepEqual(data.mismatches, [], `byte/type mismatches vs native toBlob: ${JSON.stringify(data.mismatches.slice(0, 5))}`);
+    assert.ok(data.stats.fastToBlobCount > 100, 'fast path must actually handle supported 2D combinations');
+    assert.ok(data.stats.delegatedToBlobCount > 10, 'unsupported / alpha:false PNG / WebGL / transferred must delegate');
+    for (const z of data.zeroResults) {
+      assert.equal(z.isNull, true, `${z.w}x${z.h} must deliver null`);
+      assert.deepEqual(z.ord, ['sync', 'micro', 'cb'], `${z.w}x${z.h} must deliver asynchronously after microtask`);
+    }
+    assert.deepEqual(data.fastTaint, data.natTaint, 'tainted canvas must throw exact native SecurityError');
+    assert.equal(data.fastTaint.name, 'SecurityError');
+    assert.equal(data.fastTaint.isDom, true);
+    assert.equal(data.transferredEq, true, 'transferControlToOffscreen canvas must match native toBlob');
+    assert.deepEqual(data.order, ['after-call', 'microtask', 'toBlob'], 'toBlob callback must fire asynchronously after microtasks');
+    assert.equal(data.syncThrew, false, 'throwing callback must not throw synchronously from toBlob');
+    assert.equal(data.errs.length, 1);
+    assert.equal(data.errs[0].type, 'error', 'throwing callback must surface as window error event, not unhandledrejection');
+    assert.match(data.errs[0].msg, /cb-boom/);
+  });
+
+  it('idle-ready fixture (toBlob + convertToBlob + requestIdleCallback in window.ready) is fast, byte-identical across w=1/2/4, and honors opt-outs', () => {
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const cliPath = path.join(rootDir, 'dist', 'cli.js');
+    const idleFixture = path.join(rootDir, 'test', 'fixtures', 'idle-ready.html');
+    const baseEnv = { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' };
+
+    const runOne = (entry, outName, extraArgs = [], envExtra = {}) => {
+      const outPath = path.join(tmpDir, outName);
+      const t0 = performance.now();
+      const r = spawnSync(process.execPath, [
+        cliPath, 'render', entry, '-o', outPath,
+        '--width', '1280', '--height', '720', '--fps', '60', '--duration', '2',
+        ...extraArgs
+      ], { env: { ...baseEnv, ...envExtra }, encoding: 'utf8', timeout: 60000, windowsHide: true });
+      const ms = performance.now() - t0;
+      assert.equal(r.status, 0, `render failed (${outName}): ${r.stderr}\n${r.stdout}`);
+      return { ms, sha: sha256File(outPath), outPath };
+    };
+
+    // Baseline simple page without idle work (same dims/duration/w=1)
+    const plainHtml = path.join(tmpDir, 'plain-control.html');
+    fs.writeFileSync(plainHtml, `<!doctype html><html><body style="margin:0;width:1280px;height:720px;background:#0f172a">
+      <div id="b" style="position:absolute;left:0;top:200px;width:120px;height:120px;background:#38bdf8"></div>
+      <script>const b=document.getElementById('b');window.seek=t=>{b.style.transform='translate3d('+Math.round(120+t*360)+'px,0,0)';};</script>
+      </body></html>`);
+
+    const plain = runOne(plainHtml, 'idle-plain-w1.mp4', ['--workers', '1']);
+    const w1 = runOne(idleFixture, 'idle-ready-w1.mp4', ['--workers', '1']);
+    const w2 = runOne(idleFixture, 'idle-ready-w2.mp4', ['--workers', '2']);
+    const w4 = runOne(idleFixture, 'idle-ready-w4.mp4', ['--workers', '4']);
+    const fastOff = runOne(idleFixture, 'idle-ready-fast0-w1.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0' });
+
+    assert.equal(w1.sha, w2.sha, 'idle-ready output must be byte-identical w1 == w2');
+    assert.equal(w1.sha, w4.sha, 'idle-ready output must be byte-identical w1 == w4');
+    assert.equal(w1.sha, fastOff.sha, 'SEEK2MP4_TOBLOB_FAST=0 must produce byte-identical output');
+    assert.ok(w1.ms - plain.ms < 1500, `idle-ready cold w=1 (${Math.round(w1.ms)} ms) exceeded baseline (${Math.round(plain.ms)} ms) by >= 1.5 s`);
+    assert.ok(fastOff.ms - plain.ms < 1500, `idle-ready with SEEK2MP4_TOBLOB_FAST=0 (${Math.round(fastOff.ms)} ms) should still be fast via idle pump`);
+
+    // Verify SEEK2MP4_IDLE_PUMP=0 opt-out: 1920x1080 OffscreenCanvas.convertToBlob cannot finish in
+    // a 1 ms post-commit slice, so with IDLE_PUMP=0 it deterministically hits Blink's 1,000 ms or 6,700 ms timeout.
+    const optOutHtml = path.join(tmpDir, 'idle-optout.html');
+    fs.writeFileSync(optOutHtml, `<!doctype html><html><body style="margin:0;width:1280px;height:720px;background:#111">
+      <div id="b" style="position:absolute;left:0;top:100px;width:80px;height:80px;background:#22c55e"></div>
+      <script>
+        const b = document.getElementById('b');
+        window.seek = (t) => { b.style.transform = 'translate3d(' + Math.round(t * 200) + 'px,0,0)'; };
+        window.ready = (async () => {
+          const oc = new OffscreenCanvas(1920, 1080);
+          const ctx = oc.getContext('2d');
+          const g = ctx.createLinearGradient(0, 0, 1920, 1080);
+          g.addColorStop(0, '#0f172a'); g.addColorStop(0.5, '#1d4ed8'); g.addColorStop(1, '#7c3aed');
+          ctx.fillStyle = g; ctx.fillRect(0, 0, 1920, 1080);
+          for (let i = 0; i < 120; i++) {
+            ctx.fillStyle = 'hsla(' + ((i * 29) % 360) + ', 80%, 60%, 0.3)';
+            ctx.fillRect((i * 73) % 1800, (i * 41) % 1000, 90, 60);
+          }
+          await oc.convertToBlob({ type: 'image/png' });
+        })();
+      </script></body></html>`);
+    const pumpOn = runOne(optOutHtml, 'idle-optout-on.mp4', ['--workers', '1'], { SEEK2MP4_IDLE_PUMP: '1' });
+    const pumpOff = runOne(optOutHtml, 'idle-optout-off.mp4', ['--workers', '1'], { SEEK2MP4_IDLE_PUMP: '0' });
+    assert.equal(pumpOn.sha, pumpOff.sha, 'idle pump on vs off must be byte-identical');
+    assert.ok(pumpOff.ms - pumpOn.ms >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(pumpOff.ms)} ms) must show idle stall vs pump on (${Math.round(pumpOn.ms)} ms)`);
+  });
 });

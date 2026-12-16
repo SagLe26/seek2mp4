@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
-const { resolvePaintRate, collectChromiumSwitches } = require('./paint-rate.cjs');
+const { resolvePaintRate, collectChromiumSwitches, IDLE_PUMP_PAINT_RATE } = require('./paint-rate.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 process.stdout.on('error', () => {});
@@ -93,6 +93,17 @@ ipcMain.on('seek2mp4-page-config', (ev) => {
     compositeTransforms: cfg.compositeTransforms !== false,
     smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0'
   };
+});
+// On-demand OSR idle pump handlers keyed by webContents.id so sendSync never deadlocks
+// even across multiple slots or after a slot closes.
+const idlePumpHandlers = new Map();
+ipcMain.on('seek2mp4-idle-pump-start', (ev) => {
+  const handler = idlePumpHandlers.get(ev.sender.id);
+  ev.returnValue = handler ? Boolean(handler(true, ev.frameId)) : false;
+});
+ipcMain.on('seek2mp4-idle-pump-stop', (ev) => {
+  const handler = idlePumpHandlers.get(ev.sender.id);
+  if (handler) handler(false, ev.frameId);
 });
 
 // Slots of one host take turns for their first warm-up. Twice, when two slots started their
@@ -401,6 +412,11 @@ async function runWorkerSlot(slotId) {
   let activeSegUnsplittable = false;
   let activeWorkers = 1;
   let inSegment = false;
+  let preparingPage = false;
+  let idlePumpUsedInPrepare = false;
+  let onDroppedPaintProbe = null;
+  const idlePumpEnabled = process.env.SEEK2MP4_IDLE_PUMP !== '0';
+  const idlePumpFrames = new Set();
   const computePaintRate = () => resolvePaintRate({
     webglUsed: pageUsesWebgl,
     canvasToCanvas: pageUsesCanvasToCanvas,
@@ -418,6 +434,72 @@ async function runWorkerSlot(slotId) {
       curPaintRate = rate;
     }
   };
+  // After lowering OSR setFrameRate to 20 Hz during window.ready and restoring 720 Hz,
+  // Chromium's FrameSinkVideoCapturer / VideoCaptureOracle can retain its 50 ms throttle window
+  // into segment 0, dropping the first f0..f2 paints and triggering a 170 ms refresh delay or
+  // a 1,500 ms stall-watchdog poke. Toggling the 1x1 offscreen __mk2 pixel in a native rAF loop
+  // until 2 consecutive paints arrive < 15 ms apart (bounded at 250 ms) proves the oracle has
+  // exited its 20 Hz throttle window before capture starts (typically 5-45 ms, 0 ms if unused).
+  const flushCaptureRateAfterIdlePump = async () => {
+    if (slotClosing || globalClosing || wc.isDestroyed() || computePaintRate() <= IDLE_PUMP_PAINT_RATE) return;
+    let done = false;
+    await new Promise((resolve) => {
+      let lastTs = 0;
+      let capTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        onDroppedPaintProbe = null;
+        if (capTimer) clearTimeout(capTimer);
+        resolve();
+      };
+      onDroppedPaintProbe = (now) => {
+        if (lastTs > 0 && (now - lastTs) < 15) {
+          finish();
+          return;
+        }
+        lastTs = now;
+      };
+      capTimer = setTimeout(finish, 250);
+      wc.executeJavaScript(`(() => {
+        const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
+        let step = 0;
+        window.__seek2mp4FlushingOracle = true;
+        const tick = () => {
+          if (!window.__seek2mp4FlushingOracle || step >= 60) {
+            if (window.__mk2) window.__mk2.style.background = 'rgb(0,0,0)';
+            return;
+          }
+          step++;
+          if (window.__mk2) window.__mk2.style.background = (step & 1) ? 'rgb(1,0,0)' : 'rgb(0,0,0)';
+          nraf(tick);
+        };
+        nraf(tick);
+      })()`).catch(() => finish());
+    });
+    if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+      await wc.executeJavaScript(`(() => {
+        window.__seek2mp4FlushingOracle = false;
+        if (window.__mk2) window.__mk2.style.background = 'rgb(0,0,0)';
+      })()`).catch(() => {});
+    }
+  };
+  idlePumpHandlers.set(wc.id, (active, frameId) => {
+    const key = typeof frameId === 'number' ? frameId : 0;
+    const allow = idlePumpEnabled && preparingPage && !inSegment && !capturing && !slotClosing && !globalClosing;
+    if (active) {
+      if (!allow) return false;
+      idlePumpFrames.add(key);
+      idlePumpUsedInPrepare = true;
+      setPaintRateFast(Math.min(IDLE_PUMP_PAINT_RATE, computePaintRate()));
+      return true;
+    }
+    // Keep 20 Hz active until prepareSourcePage finishes to avoid 20->720->20->720 flapping
+    // between sequential idle tasks inside window.ready; prepareSourcePage's finally restores
+    // the full paint rate and flushes VideoCaptureOracle once cleanly.
+    idlePumpFrames.delete(key);
+    return false;
+  });
   const onWebglUsed = (ev) => {
     if (ev.sender !== wc) return;
     if (pageUsesWebgl) return;
@@ -510,6 +592,7 @@ async function runWorkerSlot(slotId) {
     const tex = e.texture;
     if (!tex) return;
     if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {
+      if (onDroppedPaintProbe && !slotClosing && !globalClosing) onDroppedPaintProbe(performance.now());
       try { tex.release(); } catch {}
       return;
     }
@@ -673,8 +756,14 @@ async function runWorkerSlot(slotId) {
     pageHasSdftText = false;
     activeSegUnsplittable = false;
     activeWorkers = 1;
+    preparingPage = true;
+    idlePumpUsedInPrepare = false;
+    idlePumpFrames.clear();
     setPaintRateFast(computePaintRate());
-    if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
+    try {
+    if (atlas) {
+      await prepareAtlasPage(targetUrl, currentSeekMode);
+    } else {
     pageSeekModes.set(wc.id, currentSeekMode);
     const css =
       `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
@@ -757,6 +846,19 @@ async function runWorkerSlot(slotId) {
       ]);
     } else {
       await cssPromise;
+    }
+    }
+    const needFlush = idlePumpUsedInPrepare;
+    preparingPage = false;
+    idlePumpUsedInPrepare = false;
+    idlePumpFrames.clear();
+    setPaintRateFast(computePaintRate());
+    if (needFlush) await flushCaptureRateAfterIdlePump();
+    } finally {
+      preparingPage = false;
+      idlePumpUsedInPrepare = false;
+      idlePumpFrames.clear();
+      setPaintRateFast(computePaintRate());
     }
   };
 
@@ -1632,6 +1734,7 @@ async function runWorkerSlot(slotId) {
   try { if (acc && !acc.isDestroyed()) acc.destroy(); } catch {}
   nativeVideoHandlers.delete(wc.id);
   pageSeekModes.delete(wc.id);
+  idlePumpHandlers.delete(wc.id);
   activeCleanups.delete(cleanupSlot);
 }
 

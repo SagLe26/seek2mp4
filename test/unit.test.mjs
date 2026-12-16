@@ -1581,4 +1581,220 @@ describe('round 38: duration worker cap and GPU capabilities setup cache', () =>
       try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
     }
   });
+
+  it('installIdleFastPath handles toBlob fast path, delegation, edge cases, idle pump refcounting, and env opt-outs', async () => {
+    const { installIdleFastPath } = require('../electron/idle-fast-path.cjs');
+    const { IDLE_PUMP_PAINT_RATE } = require('../electron/paint-rate.cjs');
+    assert.equal(IDLE_PUMP_PAINT_RATE, 20);
+
+    function createMockWindow({ allowPump = true, dataUrlImpl, nativeToBlobImpl, securityError = false } = {}) {
+      const ipcCalls = [];
+      let rafSeq = 1;
+      const pendingRafs = new Map();
+      let ricSeq = 1;
+      const pendingRics = new Map();
+
+      class MockBlob {
+        constructor(parts, opts = {}) {
+          this.parts = parts;
+          this.type = opts.type || '';
+          this.size = parts.reduce((n, p) => n + p.byteLength, 0);
+        }
+      }
+
+      class MockC2D {
+        constructor(canvas, attrs = {}) {
+          this.canvas = canvas;
+          this._attrs = { alpha: attrs.alpha !== false, willReadFrequently: Boolean(attrs.willReadFrequently), colorSpace: attrs.colorSpace || 'srgb' };
+        }
+        getContextAttributes() { return this._attrs; }
+        getImageData() {
+          if (securityError) {
+            const e = new Error('Tainted'); e.name = 'SecurityError'; throw e;
+          }
+          return { width: this.canvas.width, height: this.canvas.height, data: new Uint8ClampedArray(this.canvas.width * this.canvas.height * 4) };
+        }
+        putImageData() {}
+      }
+
+      class MockHTMLCanvas {
+        constructor(w = 16, h = 16) {
+          this.width = w;
+          this.height = h;
+          this.ownerDocument = { createElement: () => new MockHTMLCanvas(0, 0) };
+          this._ctx = null;
+        }
+        getContext(type, attrs) {
+          if (type === '2d') {
+            if (!this._ctx) this._ctx = new MockC2D(this, attrs);
+            return this._ctx;
+          }
+          if (type === 'webgl2') return { kind: 'webgl2' };
+          return null;
+        }
+        transferControlToOffscreen() { return new MockOffscreenCanvas(this.width, this.height); }
+        toDataURL(type = 'image/png', quality) {
+          if (securityError) {
+            const e = new Error('Tainted toDataURL'); e.name = 'SecurityError'; throw e;
+          }
+          if (dataUrlImpl) return dataUrlImpl(this, type, quality);
+          const payload = Buffer.from(`mock:${type}:${quality === undefined ? 'def' : quality}`).toString('base64');
+          return `data:${type};base64,${payload}`;
+        }
+        toBlob(cb, type, quality) {
+          if (!(this instanceof MockHTMLCanvas)) throw new TypeError('Illegal invocation');
+          if (typeof cb !== 'function') throw new TypeError('parameter 1 is not of type Function');
+          if (securityError) {
+            const e = new Error('Failed to execute toBlob: Tainted'); e.name = 'SecurityError'; throw e;
+          }
+          if (nativeToBlobImpl) return nativeToBlobImpl(this, cb, type, quality);
+          if (this.width === 0 || this.height === 0) {
+            setTimeout(() => cb(null), 0);
+            return;
+          }
+          setTimeout(() => cb(new MockBlob([Buffer.from(`native:${type || 'image/png'}`)], { type: type || 'image/png' })), 0);
+        }
+      }
+
+      class MockOffscreenCanvas {
+        constructor(w = 16, h = 16) { this.width = w; this.height = h; }
+        convertToBlob(opts) {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(new MockBlob([Buffer.from('offscreen')], { type: (opts && opts.type) || 'image/png' })), 5);
+          });
+        }
+      }
+
+      const win = {
+        Blob: MockBlob,
+        HTMLCanvasElement: MockHTMLCanvas,
+        OffscreenCanvas: MockOffscreenCanvas,
+        CanvasRenderingContext2D: MockC2D,
+        document: { createElement: () => new MockHTMLCanvas(0, 0) },
+        setTimeout,
+        requestAnimationFrame: (fn) => { const id = rafSeq++; pendingRafs.set(id, fn); return id; },
+        cancelAnimationFrame: (id) => { pendingRafs.delete(id); },
+        requestIdleCallback: (cb) => {
+          if (typeof cb !== 'function') throw new TypeError('cb must be function');
+          const id = ricSeq++;
+          pendingRics.set(id, cb);
+          return id;
+        },
+        cancelIdleCallback: (id) => { pendingRics.delete(id); }
+      };
+
+      const ipcRenderer = {
+        sendSync: (ch) => { ipcCalls.push(['sync', ch]); return allowPump; },
+        send: (ch) => { ipcCalls.push(['async', ch]); }
+      };
+
+      return { win, ipcRenderer, ipcCalls, pendingRafs, pendingRics };
+    }
+
+    // 1. Default fast path: PNG/JPEG/WebP async delivery after microtasks, 0 IPC on fast path
+    {
+      const m = createMockWindow();
+      const handle = installIdleFastPath(m.win, { ipcRenderer: m.ipcRenderer, toBlobFast: true, idlePump: true });
+      const c = new m.win.HTMLCanvasElement(32, 32);
+      c.getContext('2d');
+      const order = [];
+      const blob = await new Promise((resolve) => {
+        c.toBlob((b) => { order.push('cb'); resolve(b); }, 'IMAGE/JPEG', 0.5);
+        order.push('sync');
+        queueMicrotask(() => order.push('micro'));
+      });
+      assert.deepEqual(order, ['sync', 'micro', 'cb'], 'toBlob callback must run asynchronously after microtasks');
+      assert.equal(blob.type, 'image/jpeg');
+      assert.equal(Buffer.from(blob.parts[0]).toString(), 'mock:image/jpeg:0.5');
+      assert.equal(m.ipcCalls.length, 0, 'fast-path toBlob must not trigger idle-pump IPC');
+      assert.equal(handle.getStats().fastToBlobCount, 1);
+
+      // 0x0 canvas delegates directly without idle pump IPC
+      const z = new m.win.HTMLCanvasElement(0, 0);
+      const zBlob = await new Promise((r) => z.toBlob(r, 'image/png'));
+      assert.equal(zBlob, null);
+      assert.equal(m.ipcCalls.length, 0, '0x0 canvas must not trigger idle-pump IPC');
+
+      // Invalid receiver & callback throw synchronously like native
+      assert.throws(() => m.win.HTMLCanvasElement.prototype.toBlob.call({}, () => {}), TypeError);
+      assert.throws(() => c.toBlob(null), TypeError);
+      assert.equal(m.ipcCalls.length, 0);
+
+      // Unknown type, { alpha: false } PNG, WebGL, and transferControlToOffscreen delegate with idle pump
+      const unknownBlob = await new Promise((r) => c.toBlob(r, 'image/gif'));
+      assert.ok(Buffer.from(unknownBlob.parts[0]).toString().startsWith('native:'));
+      const af = new m.win.HTMLCanvasElement(16, 16);
+      af.getContext('2d', { alpha: false });
+      const afPng = await new Promise((r) => af.toBlob(r, 'image/png'));
+      assert.ok(Buffer.from(afPng.parts[0]).toString().startsWith('native:'));
+      const afJpg = await new Promise((r) => af.toBlob(r, 'image/jpeg', 0.8));
+      assert.equal(Buffer.from(afJpg.parts[0]).toString(), 'mock:image/jpeg:0.8');
+      const glc = new m.win.HTMLCanvasElement(16, 16);
+      glc.getContext('webgl2');
+      const glBlob = await new Promise((r) => glc.toBlob(r, 'image/png'));
+      assert.ok(Buffer.from(glBlob.parts[0]).toString().startsWith('native:'));
+      const tc = new m.win.HTMLCanvasElement(16, 16);
+      tc.transferControlToOffscreen();
+      const tcBlob = await new Promise((r) => tc.toBlob(r, 'image/png'));
+      assert.ok(Buffer.from(tcBlob.parts[0]).toString().startsWith('native:'));
+      assert.equal(handle.getStats().delegatedToBlobCount, 4);
+      assert.equal(handle.getStats().pendingIdle, 0);
+    }
+
+    // 2. Tainted canvas throws native SecurityError synchronously with 0 IPC
+    {
+      const m = createMockWindow({ securityError: true });
+      installIdleFastPath(m.win, { ipcRenderer: m.ipcRenderer, toBlobFast: true, idlePump: true });
+      const c = new m.win.HTMLCanvasElement(16, 16);
+      c.getContext('2d');
+      assert.throws(() => c.toBlob(() => {}), (err) => err && err.name === 'SecurityError' && /toBlob/.test(err.message));
+      assert.equal(m.ipcCalls.length, 0, 'tainted canvas must not trigger idle-pump IPC');
+    }
+
+    // 3. Idle pump refcounting across requestIdleCallback, cancelIdleCallback, convertToBlob, and stopPump
+    {
+      const m = createMockWindow();
+      const handle = installIdleFastPath(m.win, { ipcRenderer: m.ipcRenderer, toBlobFast: true, idlePump: true });
+      const id1 = m.win.requestIdleCallback(() => {});
+      const id2 = m.win.requestIdleCallback(() => {});
+      const off = new m.win.OffscreenCanvas(16, 16);
+      const p = off.convertToBlob({ type: 'image/png' });
+      assert.deepEqual(m.ipcCalls, [['sync', 'seek2mp4-idle-pump-start']], 'concurrent idle work sends start once');
+      assert.equal(m.pendingRafs.size, 1, 'native rAF pump started while idle work pending');
+      m.win.cancelIdleCallback(id1);
+      assert.equal(handle.getStats().pendingIdle, 2);
+      // Fire id2
+      m.pendingRics.get(id2)({ timeRemaining: () => 45, didTimeout: false });
+      assert.equal(handle.getStats().pendingIdle, 1);
+      await p;
+      assert.equal(handle.getStats().pendingIdle, 0);
+      assert.deepEqual(m.ipcCalls, [['sync', 'seek2mp4-idle-pump-start'], ['async', 'seek2mp4-idle-pump-stop']]);
+      assert.equal(m.pendingRafs.size, 0, 'native rAF pump stopped when pendingIdle reaches 0');
+
+      // stopPump prevents any restart during capture
+      handle.stopPump();
+      const id3 = m.win.requestIdleCallback(() => {});
+      assert.equal(m.ipcCalls.length, 2, 'idle pump must not restart after stopPump()');
+      m.win.cancelIdleCallback(id3);
+    }
+
+    // 4. Opt-out flags: toBlobFast=false delegates to native + idle pump; idlePump=false skips IPC; both false = untouched
+    {
+      const m1 = createMockWindow();
+      const origToBlob = m1.win.HTMLCanvasElement.prototype.toBlob;
+      const origRic = m1.win.requestIdleCallback;
+      installIdleFastPath(m1.win, { ipcRenderer: m1.ipcRenderer, toBlobFast: false, idlePump: false });
+      assert.equal(m1.win.HTMLCanvasElement.prototype.toBlob, origToBlob);
+      assert.equal(m1.win.requestIdleCallback, origRic);
+
+      const m2 = createMockWindow();
+      const h2 = installIdleFastPath(m2.win, { ipcRenderer: m2.ipcRenderer, toBlobFast: false, idlePump: true });
+      const c2 = new m2.win.HTMLCanvasElement(16, 16);
+      const b2 = await new Promise((r) => c2.toBlob(r, 'image/png'));
+      assert.ok(Buffer.from(b2.parts[0]).toString().startsWith('native:'));
+      assert.equal(h2.getStats().fastToBlobCount, 0);
+      assert.equal(h2.getStats().delegatedToBlobCount, 1);
+      assert.deepEqual(m2.ipcCalls, [['sync', 'seek2mp4-idle-pump-start'], ['async', 'seek2mp4-idle-pump-stop']]);
+    }
+  });
 });

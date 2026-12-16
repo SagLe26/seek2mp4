@@ -100,6 +100,10 @@ if (typeof window !== 'undefined' && ipcRenderer) {
   watchCanvas2dProto(window.OffscreenCanvasRenderingContext2D);
 }
 
+const idleFastPath = (hasElectron && typeof window !== 'undefined')
+  ? require('./idle-fast-path.cjs').installIdleFastPath(window, { ipcRenderer })
+  : null;
+
 const vtMod = (hasElectron && typeof window !== 'undefined') ? require('./virtual-time.cjs') : null;
 const vtInst = vtMod ? vtMod.install(window) : null;
 const nativeRAF = vtInst ? vtInst.natives.raf : ((cb) => requestAnimationFrame(cb));
@@ -260,6 +264,7 @@ function createRunAheadController(opts = {}) {
 }
 
 const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
+  if (idleFastPath) idleFastPath.stopPump();
   const times = Array.isArray(segCfg.times) ? segCfg.times : [];
   const sub = Number(segCfg.sub) || 1;
   const maxInFlight = Number(segCfg.maxInFlight) || DEFAULT_MAX_IN_FLIGHT;

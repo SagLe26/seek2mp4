@@ -14,7 +14,7 @@
 1. Define a global `window.seek(t)`, where `t` is the timestamp in seconds (`0 <= t < duration`).
 2. `window.seek(t)` must be a **pure function of `t`**: any timestamp, called in any order, must produce the same picture, because segments render in parallel across workers.
 3. `window.seek(t)` may be synchronous or return a `Promise`, which is awaited before the frame is captured.
-4. Optional `window.ready`: if it is a thenable, seek2mp4 awaits it before rendering. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited.
+4. Optional `window.ready`: if it is a thenable, seek2mp4 awaits it before rendering. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited. `canvas.toBlob()`, `OffscreenCanvas.convertToBlob()`, and `requestIdleCallback()` inside `window.ready` are accelerated automatically without offscreen idle-task stalls.
 5. No DOM element IDs are required.
 
 ## Pages without `window.seek`

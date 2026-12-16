@@ -10,6 +10,7 @@ const ADAPTIVE_ATLAS_PAINT_RATE = 480;
 const CANVAS_TO_CANVAS_PAINT_RATE = 240;
 const WEBGL_MULTI_WORKER_PAINT_RATE = 360;
 const WEBGL_MULTI_WORKER_MIN_WORKERS = 3;
+const IDLE_PUMP_PAINT_RATE = 20;
 
 // Precedence: SEEK2MP4_PAINT_RATE env > atlas 480 > canvas-to-canvas 240 > WebGL multi-worker 360 > 720.
 // Canvas-to-canvas draws (drawImage/createPattern from an HTMLCanvasElement/OffscreenCanvas) trigger
@@ -83,6 +84,7 @@ module.exports = {
   CANVAS_TO_CANVAS_PAINT_RATE,
   WEBGL_MULTI_WORKER_PAINT_RATE,
   WEBGL_MULTI_WORKER_MIN_WORKERS,
+  IDLE_PUMP_PAINT_RATE,
   resolvePaintRate,
   collectChromiumSwitches
 };

@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1280px; height: 720px; overflow: hidden; background: #0f172a; }
+#bg, #fg { position: absolute; left: 0; top: 0; will-change: transform; }
+#badge { position: absolute; left: 48px; top: 48px; width: 160px; height: 64px; border-radius: 12px; background: #1e293b; border: 3px solid #38bdf8; }
+</style>
+</head>
+<body>
+<img id="bg" width="1280" height="720" alt="">
+<img id="fg" width="320" height="320" alt="">
+<div id="badge"></div>
+<script>
+(() => {
+  const bgEl = document.getElementById('bg');
+  const fgEl = document.getElementById('fg');
+  const badgeEl = document.getElementById('badge');
+  let idleReady = false;
+
+  function makeMainCanvasBlob() {
+    const c = document.createElement('canvas');
+    c.width = 1280;
+    c.height = 720;
+    const ctx = c.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 1280, 720);
+    g.addColorStop(0, '#0f172a');
+    g.addColorStop(0.5, '#1d4ed8');
+    g.addColorStop(1, '#7c3aed');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1280, 720);
+    for (let i = 0; i < 12; i++) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.fillRect(40 + i * 100, 60 + (i % 4) * 140, 80, 80);
+    }
+    return new Promise((resolve, reject) => {
+      c.toBlob((blob) => {
+        if (!blob) return reject(new Error('toBlob returned null'));
+        resolve(URL.createObjectURL(blob));
+      }, 'image/png');
+    });
+  }
+
+  async function makeOffscreenBlob() {
+    const oc = new OffscreenCanvas(320, 320);
+    const ctx = oc.getContext('2d');
+    const g = ctx.createRadialGradient(160, 160, 20, 160, 160, 150);
+    g.addColorStop(0, 'rgba(56, 189, 248, 0.95)');
+    g.addColorStop(0.7, 'rgba(244, 114, 182, 0.75)');
+    g.addColorStop(1, 'rgba(244, 114, 182, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 320, 320);
+    const blob = await oc.convertToBlob({ type: 'image/png' });
+    return URL.createObjectURL(blob);
+  }
+
+  function awaitIdleTick() {
+    return new Promise((resolve) => {
+      requestIdleCallback(() => {
+        idleReady = true;
+        resolve();
+      });
+    });
+  }
+
+  function loadImg(el, url) {
+    return new Promise((resolve, reject) => {
+      el.onload = () => resolve();
+      el.onerror = () => reject(new Error('image load failed'));
+      el.src = url;
+    });
+  }
+
+  window.seek = function seek(t) {
+    const x = Math.round(120 + (t / 2) * 720);
+    const y = Math.round(200 + Math.sin(t * Math.PI) * 110);
+    fgEl.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
+    badgeEl.style.background = idleReady ? '#22c55e' : '#ef4444';
+  };
+
+  window.ready = (async () => {
+    const [bgUrl, fgUrl] = await Promise.all([makeMainCanvasBlob(), makeOffscreenBlob()]);
+    await Promise.all([loadImg(bgEl, bgUrl), loadImg(fgEl, fgUrl), awaitIdleTick()]);
+    window.seek(0);
+  })();
+})();
+</script>
+</body>
+</html>

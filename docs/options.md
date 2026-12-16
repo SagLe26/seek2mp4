@@ -74,6 +74,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_DURATION_WORKER_CAP=0` | Disable the one-shot short-clip default worker cap (`<= 4 s → 1`, `<= 8 s → 2`) and always use the full hardware default |
 | `SEEK2MP4_DETACH_EXIT=0` | Make the one-shot CLI await full Electron OS teardown before exiting instead of returning right after the output MP4 is written and closed |
 | `SEEK2MP4_ASYNC_INIT=0` | Run native D3D11/NVENC `addon.init()` synchronously on Electron's main thread instead of overlapping `loadURL` via N-API async work |
+| `SEEK2MP4_TOBLOB_FAST=0` | Disable the `HTMLCanvasElement.prototype.toBlob` `toDataURL -> Blob` fast path (delegates all `toBlob` calls to native Chromium, still covered by the on-demand idle pump during page load) |
+| `SEEK2MP4_IDLE_PUMP=0` | Disable the on-demand 20 Hz OSR idle-period pump during page load / `window.ready` for `requestIdleCallback`, `OffscreenCanvas.convertToBlob`, and delegated `toBlob` calls |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
