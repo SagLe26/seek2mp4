@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: #111827; color: #f9fafb; font-family: Arial, sans-serif; }
+#ind { position: absolute; left: 50px; top: 50px; width: 120px; height: 120px; background: rgb(255, 0, 0); }
+#label { position: absolute; left: 200px; top: 70px; font-size: 48px; font-weight: bold; }
+
+@keyframes slideRight { from { transform: translateX(0px); } to { transform: translateX(1400px); } }
+@keyframes pulseScale { from { transform: scale(1); background: #3b82f6; } to { transform: scale(1.6); background: #10b981; } }
+#card { position: absolute; left: 100px; top: 440px; width: 180px; height: 180px; background: #3b82f6; border-radius: 16px; }
+#card.go { animation: slideRight 5s linear forwards; }
+#badge { position: absolute; left: 860px; top: 750px; width: 140px; height: 140px; background: #3b82f6; border-radius: 50%; }
+#badge.pulse { animation: pulseScale 2s ease-in-out infinite alternate; }
+#ind.green { background: rgb(0, 255, 0); }
+</style></head><body>
+<div id="ind"></div>
+<div id="label">CSS Class Toggles</div>
+<div id="card"></div>
+<div id="badge"></div>
+<script>
+setTimeout(() => { document.getElementById('card').classList.add('go'); }, 500);
+setTimeout(() => { document.getElementById('ind').classList.add('green'); }, 1000);
+setTimeout(() => { document.getElementById('badge').classList.add('pulse'); }, 2000);
+</script></body></html>

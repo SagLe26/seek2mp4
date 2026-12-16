@@ -33,10 +33,10 @@ Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to
 
 ## 2. Write the page
 
-1. Define `window.seek(t)`, with `t` in seconds (`0 <= t < duration`). It can be sync or return a Promise.
-2. `seek(t)` must be a **pure function of `t`**: same `t`, same pixels, in any call order, because segments render in parallel. Do not use `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations or `requestAnimationFrame` timing.
+1. **Preferred:** define `window.seek(t)`, with `t` in seconds (`0 <= t < duration`), sync or returning a Promise. `seek(t)` must be a pure function of `t` (same `t`, same pixels, in any order) for exact control and fastest parallel rendering.
+2. **Ordinary animation pages also work:** you may write standard `requestAnimationFrame`, `setTimeout`/`setInterval`, GSAP, React + Framer Motion, Three.js, Lottie, PixiJS, Anime.js, or JS-toggled CSS animations without `window.seek(t)`. seek2mp4 virtualizes time and seeds randomness automatically.
 3. Optionally set `window.ready` to a Promise if the page loads assets or defines `seek` asynchronously. `document.fonts.ready` is always awaited.
-4. Without `window.seek`, seek2mp4 tries in turn: Remotion, HyperFrames, `<video>` elements, and CSS/Web Animations.
+4. Without `window.seek`, seek2mp4 tries in turn: Remotion, HyperFrames, virtual time (if rAF/timers are used), `<video>` elements, and pure CSS/Web Animations. Static pages fail loudly unless `--allow-static` is passed.
    - Remotion: render the bundle's `build/index.html` (`npx remotion bundle`) with `--composition <id>` (optional with one composition) and the composition's own width/height; `--props <json>` for input props. If the size is wrong, the error says the right one.
    - HyperFrames: render the composition's `index.html` directly; seek2mp4 seeks `window.__timelines` and shows each `.clip` inside its `data-start`/`data-duration` window. Media clips are not supported.
 5. The viewport is exactly `width x height` at DPR 1. Serve fonts as local files for byte-identical output; Google Fonts can occasionally change glyph positions.

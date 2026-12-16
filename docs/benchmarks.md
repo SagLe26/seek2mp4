@@ -159,6 +159,29 @@ The same project rendered by each framework's CLI and by seek2mp4, stock pages, 
 - The PSNR is limited by text rasterisation, not timing: each framework renders in its own headless Chrome, whose fonts and hinting differ from Electron's by about 1 px. Remotion also writes full-range YUV, so compare in RGB ([pages](pages.md#remotion)).
 - About half of seek2mp4's wall time here is npx, Node and Electron startup; a warm renderer or `--daemon` removes it.
 
+## AI-written pages without `window.seek()` (virtual time)
+
+Ordinary animation pages that never define `window.seek(t)` — using `requestAnimationFrame`, `setTimeout`/`setInterval`, CSS class toggles, or common animation libraries — render automatically via virtual time (`--seek auto` or `--seek virtual-time`). Run the full corpus yourself with `node bench/ai-pages/setup.mjs && node scripts/ai-corpus.mjs`.
+
+RTX 3060 Laptop, Ryzen 5 5600H, 1920x1080 @ 60 fps, 6 s (360 frames), `--subframes 1`, cold renders (December 2026). Every animated page flips a 120x120 indicator from red to green at `t = 1000 ms` (frame 60; frame 61 on `c-threejs` and `g-canvas-particles` due to IEEE-754 float accumulation `60 * (1/60) < 1.0`, matching real browsers):
+
+| Page | Library / Driver | 1000 ms Event Frame | w=1 Repeat | w=1 vs w=2 | Cold Wall w=1 | Cold Wall w=2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `a-gsap` | GSAP 3.15.1 | 60 | SHA-256 exact | SHA-256 exact | 2.52 s | 2.18 s |
+| `b-react-framer` | React 19.3.1 + Framer Motion 15.0.3 | 60 | SHA-256 exact | SHA-256 exact | 2.55 s | 2.21 s |
+| `c-threejs` | Three.js 0.187.0 (`Clock`) | 61 | SHA-256 exact | SHA-256 exact | 2.52 s | 2.28 s |
+| `d-lottie` | Lottie-web 5.13.0 (SVG) | 60 | 70.7 dB\* | 76.6 dB\* | 2.46 s | 2.15 s |
+| `e-pixi` | PixiJS 8.23.0 (`Ticker`) | 60 | 89.4 dB | 89.2 dB | 2.65 s | 2.43 s |
+| `f-anime` | Anime.js 5.0.1 | 60 | SHA-256 exact | SHA-256 exact | 2.49 s | 2.34 s |
+| `g-canvas-particles` | Plain Canvas 2D rAF (300 particles) | 61 | SHA-256 exact | SHA-256 exact | 2.40 s | 2.28 s |
+| `h-css-toggle` | JS `setTimeout` + CSS `@keyframes` | 60 | SHA-256 exact | SHA-256 exact | 2.56 s | 2.19 s |
+| `i-slides-timers` | `setTimeout` / `setInterval` slides | 60 | SHA-256 exact | SHA-256 exact | 2.48 s | 2.20 s |
+
+\* `d-lottie` is SHA-256 exact across `w=1` and `w=2` when Chromium GPU OOP-Raster is disabled (`--disable-gpu-rasterization`); the ~71–77 dB difference is GPU SVG path anti-aliasing only.
+
+- **Fail-loud and edge cases:** `j-js-error` (uncaught startup exception) fails in ~0.7 s with the exact JS error message and source line; `k-static` fails loudly with detected signals and passes with `--allow-static`; `l-slow-start` (animation begins at `t = 2 s`) renders cleanly with no false positive.
+- **Fast-forward overhead at `t0 = 8 s` (480 skipped frames, 1080p60):** 69.9 ms on `g-canvas-particles` (145k Canvas 2D calls, 99.3 ms without draw-skip), 103.5 ms on `c-threejs` (49k WebGL calls, 110.3 ms without draw-skip), and 109.4 ms on `e-pixi` (960 WebGL calls, 97.3 ms without draw-skip) — about 9–14 ms per second of skipped video.
+
 ## Measuring fairly
 
 - Compare warm runs, or leave the same pause before every run. After more than about 1.5 s idle, the GPU clocks down and the next render pays 0.2–0.5 s ([round 17](PERFORMANCE-RESEARCH.md#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu)).

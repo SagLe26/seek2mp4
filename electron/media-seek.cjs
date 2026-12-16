@@ -850,13 +850,42 @@ function hyperframesCompositionSeek() {
   };
 }
 
+async function createVideoDrivers(videos) {
+  const videoDrivers = [];
+  for (const v of videos) {
+    const srcUrl = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+    let drv = null;
+    if (srcUrl) {
+      drv = await createNativeD3D11VideoDriver(v, srcUrl, videos.length);
+    }
+    if (!drv && srcUrl) {
+      const bytes = await readMediaBytes(srcUrl);
+      if (bytes) {
+        const track = parseMp4VideoTrack(bytes);
+        if (track) {
+          drv = await createWebCodecsVideoDriver(v, track);
+        }
+      }
+    }
+    if (!drv) {
+      drv = await createNativeVideoDriver(v);
+    }
+    videoDrivers.push(drv);
+  }
+  return videoDrivers;
+}
+
 async function installSeekAdapter(opts = {}) {
   const parsed = require('./page-hosts.cjs').parseSeekMode(opts.mode);
   const mode = parsed.mode;
   const fps = Number(opts.fps) || 60;
+  const subframes = Math.max(1, Number(opts.subframes) || 1);
+  const allowStatic = Boolean(opts.allowStatic || parsed.allowStatic);
+  const vt = typeof window !== 'undefined' ? window.__seek2mp4VT : null;
 
   // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
   if (typeof window.seek === 'function') {
+    if (vt) vt.disarm();
     return { installed: true, driver: 'window.seek', destroy: () => {} };
   }
   if (mode === 'custom') {
@@ -866,6 +895,7 @@ async function installSeekAdapter(opts = {}) {
   // 2. Remotion: a real bundle (render protocol), or a page exposing remotion_setFrame(frame).
   if ((mode === 'auto' || mode === 'remotion')
     && typeof window.remotion_setBundleMode === 'function' && typeof window.remotion_getCompositionNames === 'function') {
+    if (vt) vt.disarm();
     return installRemotionAdapter(opts, parsed.remotion);
   }
   if (mode === 'auto' || mode === 'remotion') {
@@ -873,6 +903,7 @@ async function installSeekAdapter(opts = {}) {
       ? window.remotion_setFrame
       : (typeof window.__remotion_setFrame === 'function' ? window.__remotion_setFrame : null);
     if (setFrame) {
+      if (vt) vt.disarm();
       window.seek = (t) => setFrame(Math.round((Number(t) || 0) * fps));
       return { installed: true, driver: 'remotion', destroy: () => {} };
     }
@@ -902,6 +933,7 @@ async function installSeekAdapter(opts = {}) {
       || hyperframesCompositionSeek()
       || null;
     if (hfSeek) {
+      if (vt) vt.disarm();
       window.seek = hfSeek;
       return { installed: true, driver: 'hyperframes', destroy: () => {} };
     }
@@ -910,34 +942,54 @@ async function installSeekAdapter(opts = {}) {
     }
   }
 
-  // 4. HTML5 <video> + Web Animations (WAAPI) auto-driver.
   const videos = Array.from(document.querySelectorAll('video'));
   const anims = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
-  if (mode === 'auto' && videos.length === 0 && anims.length === 0) {
-    return { installed: false, driver: null, destroy: () => {} };
+
+  // 4. Virtual-Time Stateful Driver (explicit --seek virtual-time, or auto when rAF/timers seen).
+  if (vt && (mode === 'virtual-time' || mode === 'auto')) {
+    const m = vt.getMetrics();
+    if (mode === 'auto' && m.errors.length > 0 && m.rafCalls === 0 && m.timerCalls === 0 && videos.length === 0 && anims.length === 0) {
+      throw new Error('Page JS error before animation started: ' + m.errors.join('; '));
+    }
+    if (mode === 'virtual-time' || m.rafCalls > 0 || m.timerCalls > 0) {
+      vt.markBootstrapDone();
+      const videoDrivers = videos.length > 0 ? await createVideoDrivers(videos) : [];
+      window.seek = (t) => {
+        const vtPromise = vt.seekTo(t, fps, subframes);
+        if (videoDrivers.length === 0) return vtPromise;
+        return Promise.resolve(vtPromise).then(() => {
+          const pending = [];
+          for (const d of videoDrivers) {
+            const p = d.seekTo(t);
+            if (p && typeof p.then === 'function') pending.push(p);
+          }
+          return pending.length > 0 ? Promise.all(pending) : undefined;
+        });
+      };
+      return {
+        installed: true,
+        driver: videoDrivers.length > 0 ? `virtual-time+media(${videoDrivers.map((d) => d.kind).join(',')})` : 'virtual-time',
+        destroy: () => {
+          for (const d of videoDrivers) {
+            try { d.destroy(); } catch {}
+          }
+        }
+      };
+    }
   }
 
-  const videoDrivers = [];
-  for (const v of videos) {
-    const srcUrl = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
-    let drv = null;
-    if (srcUrl) {
-      drv = await createNativeD3D11VideoDriver(v, srcUrl, videos.length);
+  // 5. HTML5 <video> + Web Animations (WAAPI) auto-driver (no rAF and no timers).
+  if (mode === 'auto' && videos.length === 0 && anims.length === 0) {
+    if (allowStatic) {
+      if (vt) vt.disarm();
+      window.seek = () => {};
+      return { installed: true, driver: 'static', destroy: () => {} };
     }
-    if (!drv && srcUrl) {
-      const bytes = await readMediaBytes(srcUrl);
-      if (bytes) {
-        const track = parseMp4VideoTrack(bytes);
-        if (track) {
-          drv = await createWebCodecsVideoDriver(v, track);
-        }
-      }
-    }
-    if (!drv) {
-      drv = await createNativeVideoDriver(v);
-    }
-    videoDrivers.push(drv);
+    return { installed: false, driver: null, destroy: () => {} };
   }
+  if (vt) vt.disarm();
+
+  const videoDrivers = await createVideoDrivers(videos);
 
   const syncAnimations = (tSec) => {
     if (typeof document.getAnimations !== 'function') return;

@@ -6,3 +6,4 @@ dist/
 .agent-dispatch/
 test-results/
 .seek2mp4-setup.json
+bench/ai-pages/vendor/

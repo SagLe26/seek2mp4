@@ -52,7 +52,8 @@ Render options:
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>               Parallel workers (auto-scales to use all detected NVENC engines)
   --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
-  --seek <mode>               auto | custom | media | remotion | hyperframes (default: auto)
+  --seek <mode>               auto | custom | media | remotion | hyperframes | virtual-time (default: auto)
+  --allow-static              Render a static page even if no animation driver is detected
   --composition <id>          Remotion bundle: composition to render (needed if it has more than one)
   --props <json|file.json>    Remotion bundle: input props, like remotion render --props
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
@@ -141,6 +142,7 @@ function parseArgs(argv: string[]) {
   let workers: number | undefined;
   let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
+  let allowStatic: boolean | undefined;
   let composition: string | undefined;
   let props: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
@@ -177,6 +179,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--workers') { workers = Number(take(i++, a)); }
     else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
+    else if (a === '--allow-static') { allowStatic = true; }
     else if (a === '--composition') { composition = take(i++, a); }
     else if (a === '--props') { props = parseProps(take(i++, a)); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
@@ -208,7 +211,7 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek,
+  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, graphite, daemon, chunkFrames };
 }

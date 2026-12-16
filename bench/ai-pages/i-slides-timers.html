@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: #111827; color: #f9fafb; font-family: Arial, sans-serif; }
+#ind { position: absolute; left: 50px; top: 50px; width: 120px; height: 120px; background: rgb(255, 0, 0); }
+#label { position: absolute; left: 200px; top: 70px; font-size: 48px; font-weight: bold; }
+
+#slide { position: absolute; left: 100px; top: 320px; font-size: 96px; font-weight: bold; }
+#barWrap { position: absolute; left: 100px; top: 600px; width: 1720px; height: 48px; background: #374151; }
+#bar { width: 0px; height: 48px; background: #10b981; }
+</style></head><body>
+<div id="ind"></div>
+<div id="label">Timer Slides</div>
+<div id="slide">Slide 1: Intro</div>
+<div id="barWrap"><div id="bar"></div></div>
+<script>
+const slide = document.getElementById('slide');
+const ind = document.getElementById('ind');
+const bar = document.getElementById('bar');
+setTimeout(() => { slide.textContent = 'Slide 2: 1.0s Event'; ind.style.background = 'rgb(0, 255, 0)'; }, 1000);
+setTimeout(() => { slide.textContent = 'Slide 3: 2.5s Midpoint'; }, 2500);
+setTimeout(() => { slide.textContent = 'Slide 4: 4.0s Finale'; }, 4000);
+let ticks = 0;
+setInterval(() => {
+  ticks++;
+  bar.style.width = Math.min(1720, ticks * 70) + 'px';
+}, 250);
+</script></body></html>

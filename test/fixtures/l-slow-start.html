@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: #111827; color: #f9fafb; font-family: Arial, sans-serif; }
+#ind { position: absolute; left: 50px; top: 50px; width: 120px; height: 120px; background: rgb(255, 0, 0); }
+#label { position: absolute; left: 200px; top: 70px; font-size: 48px; font-weight: bold; }
+
+#box { position: absolute; left: 100px; top: 440px; width: 160px; height: 160px; background: #f97316; }
+</style></head><body>
+<div id="ind"></div>
+<div id="label">Slow Start (2.0s)</div>
+<div id="box"></div>
+<script>
+setTimeout(() => {
+  document.getElementById('ind').style.background = 'rgb(0, 255, 0)';
+  let start = performance.now();
+  function anim(now) {
+    const dt = (now - start) / 1000;
+    document.getElementById('box').style.transform = 'translateX(' + (dt * 300).toFixed(2) + 'px)';
+    requestAnimationFrame(anim);
+  }
+  requestAnimationFrame(anim);
+}, 2000);
+</script></body></html>

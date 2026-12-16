@@ -42,6 +42,7 @@ for (const arg of [...(cfg.chromiumArgs || []), ...compositorSyncArgs, ...extraE
 }
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 app.commandLine.appendSwitch('disable-checker-imaging');
+app.commandLine.appendSwitch('disable-threaded-animation');
 
 const isHardwareRenderer = (r) =>
   !!String(r || '').trim() && !/swiftshader|llvmpipe|softpipe|software|microsoft basic render/i.test(String(r));
@@ -477,7 +478,13 @@ async function runWorkerSlot(slotId) {
       await window.__atlasLoaded;
       for (const f of window.__atlasCells) {
         const w = f.contentWindow;
-        if (w.ready && typeof w.ready.then === 'function') await w.ready;
+        if (w.ready && typeof w.ready.then === 'function') {
+          if (w.__seek2mp4VT && typeof w.__seek2mp4VT.awaitReady === 'function') {
+            await w.__seek2mp4VT.awaitReady(w.ready);
+          } else {
+            await w.ready;
+          }
+        }
       }
       return 1;
     })()`);
@@ -540,13 +547,18 @@ async function runWorkerSlot(slotId) {
     await wc.loadURL(targetUrl);
     await wc.executeJavaScript(`(async () => {
       if (window.ready && typeof window.ready.then === 'function') {
-        await window.ready;
+        if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitReady === 'function') {
+          await window.__seek2mp4VT.awaitReady(window.ready);
+        } else {
+          await window.ready;
+        }
       }
       return 1;
     })()`);
 
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
+      subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
       mode: currentSeekMode || 'auto',
       width: W,
       height: H
@@ -563,10 +575,25 @@ async function runWorkerSlot(slotId) {
       }
     }
     if (!adapter || !adapter.installed) {
+      let diag = '';
+      try {
+        const info = await wc.executeJavaScript(`(() => {
+          const m = window.__seek2mp4VT ? window.__seek2mp4VT.getMetrics() : null;
+          return {
+            rafCalls: m ? m.rafCalls : 0,
+            timerCalls: m ? m.timerCalls : 0,
+            errors: m ? m.errors : [],
+            videos: document.querySelectorAll('video').length,
+            waapi: typeof document.getAnimations === 'function' ? document.getAnimations().length : 0
+          };
+        })()`);
+        diag = ` [signals: raf=${info.rafCalls}, timers=${info.timerCalls}, waapi=${info.waapi}, videos=${info.videos}`
+          + (info.errors && info.errors.length > 0 ? `; JS errors: ${info.errors.join('; ')}` : '')
+          + ']';
+      } catch {}
       throw new Error(
-        `window.seek(t) is not defined on ${targetUrl} (checked ${SEEK_GRACE_MS / 1000}s after the page loaded). `
-        + 'Define a global function, e.g. window.seek = (t) => { ... }, or include a <video>/Web Animations/Remotion/Hyperframes driver. '
-        + 'If the page sets it up asynchronously, assign window.ready a Promise that resolves once ready.'
+        `window.seek(t) is not defined and no animation driver was detected on ${targetUrl} (checked ${SEEK_GRACE_MS / 1000}s after load).${diag} `
+        + 'Define window.seek(t), use rAF/timers/WAAPI/<video>/Remotion/HyperFrames, or pass --allow-static to render a static page.'
       );
     }
 
@@ -762,9 +789,10 @@ async function runWorkerSlot(slotId) {
   const warmupAt = async (t0) => {
     const seekArg = Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0));
     await wc.executeJavaScript(`(async () => {
+      const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
       await Promise.resolve(window.seek(${seekArg}));
-      await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => res(1))));
+      await new Promise((res) => nraf(() => nraf(() => res(1))));
       return 1;
     })()`);
   };
@@ -786,7 +814,8 @@ async function runWorkerSlot(slotId) {
             .filter(Boolean);
           const prev = bodies.map((b) => b.style.display);
           for (const b of bodies) { b.style.display = 'none'; void b.offsetHeight; }
-          requestAnimationFrame(() => requestAnimationFrame(() => {
+          const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
+          nraf(() => nraf(() => {
             bodies.forEach((b, i) => { b.style.display = prev[i]; void b.offsetHeight; });
             res(1);
           }));
@@ -797,12 +826,19 @@ async function runWorkerSlot(slotId) {
     await wc.executeJavaScript(`(async () => {
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
       ${preSeek}
+      if (window.__seek2mp4VT && typeof window.__seek2mp4VT.beginCompositorReset === 'function') {
+        window.__seek2mp4VT.beginCompositorReset();
+      }
       await new Promise((res) => {
         const body = document.body;
         const prev = body ? body.style.display : '';
         if (body) { body.style.display = 'none'; void body.offsetHeight; }
-        requestAnimationFrame(() => requestAnimationFrame(() => {
+        const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
+        nraf(() => nraf(() => {
           if (body) { body.style.display = prev; void body.offsetHeight; }
+          if (window.__seek2mp4VT && typeof window.__seek2mp4VT.endCompositorReset === 'function') {
+            window.__seek2mp4VT.endCompositorReset();
+          }
           res(1);
         }));
       });
@@ -939,7 +975,15 @@ async function runWorkerSlot(slotId) {
     if (cmd.type === 'navigate') {
       const nextUrl = String(cmd.url || '');
       const nextSeekMode = String(cmd.seekMode || 'auto');
-      if (nextUrl && (nextUrl !== currentUrl || nextSeekMode !== currentSeekMode)) {
+      let needVtReload = false;
+      if (nextUrl && nextUrl === currentUrl && nextSeekMode === currentSeekMode && !atlas) {
+        try {
+          needVtReload = await wc.executeJavaScript(
+            'Boolean(window.__seek2mp4VT && window.__seek2mp4VT.isActive() && window.__seek2mp4VT.getMetrics().lastSteppedFrame >= 0)'
+          );
+        } catch {}
+      }
+      if (nextUrl && (nextUrl !== currentUrl || nextSeekMode !== currentSeekMode || needVtReload)) {
         try {
           await src.webContents.executeJavaScript(atlas
             ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'

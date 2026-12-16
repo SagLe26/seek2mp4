@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: #111827; color: #f9fafb; font-family: Arial, sans-serif; }
+#ind { position: absolute; left: 50px; top: 50px; width: 120px; height: 120px; background: rgb(255, 0, 0); }
+#label { position: absolute; left: 200px; top: 70px; font-size: 48px; font-weight: bold; }
+
+canvas { display: block; position: absolute; left: 0; top: 0; }
+</style></head><body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const particles = Array.from({ length: 300 }, () => ({
+  x: Math.random() * 1920,
+  y: Math.random() * 1080,
+  vx: (Math.random() - 0.5) * 420,
+  vy: (Math.random() - 0.5) * 420,
+  r: 6 + Math.random() * 14,
+  hue: Math.floor(Math.random() * 360)
+}));
+let last = performance.now();
+let elapsed = 0;
+function loop(now) {
+  const dt = (now - last) / 1000;
+  last = now;
+  elapsed += dt;
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 0, 1920, 1080);
+  for (const p of particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.x < 0 || p.x > 1920) p.vx *= -1;
+    if (p.y < 0 || p.y > 1080) p.vy *= -1;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fillStyle = 'hsl(' + p.hue + ', 80%, 60%)';
+    ctx.fill();
+  }
+  ctx.fillStyle = elapsed >= 1.0 ? 'rgb(0, 255, 0)' : 'rgb(255, 0, 0)';
+  ctx.fillRect(50, 50, 120, 120);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></body></html>

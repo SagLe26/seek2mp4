@@ -63,9 +63,9 @@ Benchmark your machine with `npx -y seek2mp4 bench`. In PowerShell, type `npx.cm
 
 ## The page contract, in short
 
-- `window.seek(t)` must draw the frame at `t` and depend **only on `t`**, because frames render out of order across workers. It may return a `Promise`.
+- `window.seek(t)` is preferred for exact control and fastest parallel rendering: it draws the frame at `t` and depends **only on `t`**. It may return a `Promise`.
 - Optional `window.ready` (a promise) is awaited before rendering, and so is `document.fonts.ready`.
-- Pages without `window.seek` still work if they are driven by Remotion, Hyperframes, `<video>` elements or CSS animations.
+- Pages without `window.seek` also work automatically: Remotion, HyperFrames, `<video>` elements, pure CSS/WAAPI animations, or ordinary `requestAnimationFrame` / `setTimeout` / `setInterval` / GSAP / Framer Motion / Three.js / Lottie / PixiJS / Anime.js pages (via virtual time).
 
 More in [writing pages](docs/pages.md), including determinism, fonts and the `100vh` caveat.
 

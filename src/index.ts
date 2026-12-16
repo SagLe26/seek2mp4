@@ -41,7 +41,7 @@ import {
 } from './pool.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
-export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes';
+export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'virtual-time';
 
 /** Remotion bundle options (the entry is the bundle's index.html, e.g. from `npx remotion bundle`). */
 export interface RemotionOptions {
@@ -66,10 +66,14 @@ function validateRemotionOptions(remotion: RemotionOptions | undefined, seek: Se
   }
 }
 
-function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined): string {
+function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean): string {
   const mode = seek ?? 'auto';
-  if (!remotion || (remotion.composition === undefined && remotion.props === undefined)) return mode;
-  return `${mode}:${JSON.stringify({ composition: remotion.composition, props: remotion.props })}`;
+  const payload: Record<string, unknown> = {};
+  if (remotion && remotion.composition !== undefined) payload.composition = remotion.composition;
+  if (remotion && remotion.props !== undefined) payload.props = remotion.props;
+  if (allowStatic) payload.allowStatic = true;
+  if (Object.keys(payload).length === 0) return mode;
+  return `${mode}:${JSON.stringify(payload)}`;
 }
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
@@ -130,6 +134,8 @@ export interface RenderOptions {
   workers?: number;
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
+  /** Allow rendering a static page with no seek(), rAF, timers, WAAPI, or <video>. */
+  allowStatic?: boolean;
   /** Remotion bundle options: which composition to render and its input props. */
   remotion?: RemotionOptions;
   /**
@@ -196,6 +202,7 @@ export interface RendererOptions {
   blurMode?: BlurMode;
   workers?: number;
   seek?: SeekMode;
+  allowStatic?: boolean;
   remotion?: RemotionOptions;
   graphite?: boolean;
   atlas?: boolean;
@@ -214,6 +221,7 @@ export interface RendererJobOptions {
   format?: OutputFormat;
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
+  allowStatic?: boolean;
   remotion?: RemotionOptions;
   audio?: AudioOption;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
@@ -275,8 +283,8 @@ function validateOptions(opts: RenderOptions): void {
   }
   resolveSegmentSeconds(opts.segmentSeconds, opts.duration, opts.workers ?? 1);
   const seekMode = opts.seek ?? 'auto';
-  if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes') {
-    throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", or "hyperframes".`);
+  if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes' && seekMode !== 'virtual-time') {
+    throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", "hyperframes", or "virtual-time".`);
   }
   validateRemotionOptions(opts.remotion, seekMode);
   const blurMode = opts.blurMode ?? 'subframe';
@@ -1179,7 +1187,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     try {
       poolResult = await runWorkerPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, segments, directStream,
@@ -1271,7 +1279,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, waitReady: false
@@ -1290,7 +1298,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: seekModeWire(options.seek, options.remotion), segments,
+          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -1352,7 +1360,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   try {
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion), atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
       tmpDir, waitReady: true
@@ -1441,7 +1449,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           };
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion), segments, directStream,
+          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
@@ -1530,7 +1538,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion), segments,
+              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),

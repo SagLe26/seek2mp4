@@ -2,6 +2,12 @@
 const hasElectron = typeof process !== 'undefined' && Boolean(process.versions && process.versions.electron);
 const ipcRenderer = hasElectron ? require('electron').ipcRenderer : null;
 const mediaSeek = hasElectron ? require('./media-seek.cjs') : null;
+const vtMod = (hasElectron && typeof window !== 'undefined') ? require('./virtual-time.cjs') : null;
+const vtInst = vtMod ? vtMod.install(window) : null;
+const nativeRAF = vtInst ? vtInst.natives.raf : ((cb) => requestAnimationFrame(cb));
+const nativePerfNow = vtInst ? vtInst.natives.perfNow : (() => performance.now());
+const nativeSetInterval = vtInst ? vtInst.natives.setInterval : ((fn, ms) => setInterval(fn, ms));
+const nativeClearInterval = vtInst ? vtInst.natives.clearInterval : ((id) => clearInterval(id));
 
 // Production run-ahead & rewind state controller (pure & exported for unit testing).
 // Enforces: 0 <= inFlight <= effectiveInFlight <= maxInFlight, epoch monotonicity,
@@ -178,7 +184,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let pumpScheduled = false;
   let rafScheduled = false;
   let watchdogTimer = null;
-  const tStart = performance.now();
+  const tStart = nativePerfNow();
   let lastProgress = tStart;
   let lastAck = tStart;
 
@@ -191,7 +197,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   const ensureRaf = () => {
     if (rafScheduled || !shouldRequestRaf()) return;
     rafScheduled = true;
-    requestAnimationFrame(() => {
+    nativeRAF(() => {
       rafScheduled = false;
       step(false);
     });
@@ -232,7 +238,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const paintIdx = (idx, fromRaf) => {
-    const a = performance.now();
+    const a = nativePerfNow();
     const res = window.seek(times[idx]);
     if (res && typeof res.then === 'function') {
       const myEpoch = ctrl.epoch;
@@ -240,13 +246,13 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       pendingSeek = { idx, startedAt: a };
       let sameRafMicrotask = Boolean(fromRaf);
       res.then(() => {
-        seekTotalMs += performance.now() - a;
+        seekTotalMs += nativePerfNow() - a;
         busy = false;
         if (finished || myEpoch !== ctrl.epoch) return;
         if (!sameRafMicrotask && ctrl.canPipelineRaf()) skipNextRaf = true;
         commitPaint(idx);
         nextIdx = idx + 1;
-        lastProgress = performance.now();
+        lastProgress = nativePerfNow();
         schedulePump();
       }, (err) => {
         busy = false;
@@ -259,14 +265,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       if (sameRafMicrotask) queueMicrotask(() => { sameRafMicrotask = false; });
       return false;
     }
-    seekTotalMs += performance.now() - a;
+    seekTotalMs += nativePerfNow() - a;
     commitPaint(idx);
     return true;
   };
 
   const cleanup = () => {
     if (watchdogTimer !== null) {
-      clearInterval(watchdogTimer);
+      nativeClearInterval(watchdogTimer);
       watchdogTimer = null;
     }
     ipcRenderer.removeListener('ctrl', onCtrl);
@@ -275,7 +281,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const onCtrl = (_event, msg) => {
     if (finished) return;
-    const now = performance.now();
+    const now = nativePerfNow();
     lastProgress = now;
     if (msg.type === 'abort') {
       finished = true;
@@ -327,7 +333,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   function checkStall() {
     if (finished) return;
-    const now = performance.now();
+    const now = nativePerfNow();
     if (now - lastAck > 30000) {
       finished = true;
       cleanup();
@@ -361,7 +367,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   function step(fromImmediate) {
     if (finished) return;
-    const now = performance.now();
+    const now = nativePerfNow();
     const inRaf = fromImmediate !== true;
     if (skipNextRaf && inRaf) {
       skipNextRaf = false;
@@ -381,7 +387,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     }
     if (fromImmediate !== true) ensureRaf();
   }
-  watchdogTimer = setInterval(checkStall, 250);
+  watchdogTimer = nativeSetInterval(checkStall, 250);
   schedulePump();
 });
 

@@ -23,10 +23,42 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 
 - a Remotion bundle, or a page exposing `window.remotion_setFrame(frame)` ([Remotion](#remotion));
 - HyperFrames: `window.__hf.seek` / `window.seekTo`, or a composition's `window.__timelines` ([HyperFrames](#hyperframes));
+- virtual time, if the page calls `requestAnimationFrame`, `setTimeout`, or `setInterval` ([virtual time](#pages-without-windowseek-virtual-time));
 - HTML5 `<video>` elements, decoded sequentially on the GPU (native NVDEC on NVIDIA, WebCodecs otherwise);
 - CSS / Web Animations (WAAPI).
 
-A page with none of these fails after a 3 s grace period. Force one adapter with `--seek custom|media|remotion|hyperframes`.
+A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|virtual-time`.
+
+### Pages without `window.seek` (virtual time)
+
+Ordinary web animation pages that do not define `window.seek(t)` are driven by a deterministic preload virtual-time shim (`electron/virtual-time.cjs`), installed before any page script executes so libraries that bind `Date.now` or `performance.now` at import time use the virtual clock.
+
+**What is virtualized:**
+- `performance.now()`, `Date` (`new Date()`, `Date()`, `Date.now()`, preserving `Date.UTC`/`parse`/`instanceof`), `requestAnimationFrame` timestamps, `requestIdleCallback`, and `DocumentTimeline.prototype.currentTime` all advance in lockstep by `1000 / (fps * subframes)` ms per step.
+- `setTimeout` (`delay > 0`) and `setInterval` are queued on a virtual timer heap and fired in deadline order with microtask draining between callbacks (`setTimeout(fn, 0)` runs natively during page bootstrap so frameworks finish mounting).
+- `MessageChannel` macrotasks are yielded before paint when the page instantiates `MessageChannel` (e.g. React 19 Scheduler).
+- CSS animations/transitions and `Element.prototype.animate()` created during playback are tracked by birth time and seeked to `(t - birth) * playbackRate`.
+- `<video>` elements on virtual-time pages are seeked alongside virtual time using the existing GPU/WebCodecs video driver.
+- `document.hidden = false`, `document.visibilityState = 'visible'`, and a seeded PRNG (`sfc32` for `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, opt out via `SEEK2MP4_SEED_RANDOM=0`) are always active.
+
+**Verified libraries:**
+- GSAP `3.15.1`
+- React `19.3.1` + Framer Motion `15.0.3`
+- Three.js `0.187.0` (`Clock` / `Timer`)
+- Lottie-web `5.13.0`
+- PixiJS `8.23.0` (`Ticker`)
+- Anime.js `5.0.1`
+- Plain Canvas 2D rAF, JS-toggled CSS `@keyframes`, and timer-driven slides
+
+**Limits:**
+- Time inside Web Workers / `OffscreenCanvas` workers and `AudioContext.currentTime` is not virtualized.
+- Parallel workers fast-forward from `t = 0` to their segment start `t0`. Terminal 2D/WebGL draws are skipped during fast-forward (~10–15 ms per second of skipped video); pixel read-back (`getImageData`, `readPixels`, `toDataURL`, `toBlob`), canvas-to-canvas draws, non-null WebGL framebuffers, or trail canvases that never clear automatically disable draw-skipping for correctness.
+- `Date.now()` returns integer milliseconds; with `--subframes > 1`, sub-millisecond steps may share an integer `Date.now()` value.
+- Stateful virtual-time pages cannot rewind; out-of-order rewinds fail loudly rather than rendering stale state.
+
+**Fail-loud and `--allow-static`:**
+- Uncaught JS errors and unhandled promise rejections are captured from line 1. If a page throws before starting any animation, render fails immediately (< 2 s) with the error message and source location.
+- If a page has no `window.seek`, no rAF/timers, no WAAPI, and no `<video>`, render fails loudly with the detected signals. Pass `--allow-static` (or `allowStatic: true`) to render a static page intentionally.
 
 ### Remotion
 
