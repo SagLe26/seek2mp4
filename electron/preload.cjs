@@ -168,6 +168,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     return;
   }
 
+  let targetCount = times.length;
   let nextIdx = 0;
   let ackedIdx = 0;
   const ctrl = createRunAheadController({ maxInFlight, initialEpoch: segCfg.initialEpoch });
@@ -191,7 +192,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // Demand-driven requestAnimationFrame: only register a rAF callback when the pipeline
   // can actually produce a new frame (or needs one BeginMainFrame to flush an async seek).
   // Eliminates idle 480-960 Hz BeginMainFrame -> DidNotProduceFrame IPC storms while waiting for ack.
-  const shouldRequestRaf = () => !finished && !busy && nextIdx < times.length
+  const shouldRequestRaf = () => !finished && !busy && nextIdx < targetCount
     && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }));
 
   const ensureRaf = () => {
@@ -314,7 +315,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         resolve({
           producerMs: now - tStart,
           rewinds: ctrl.rewinds,
-          seekAvgMs: seekTotalMs / Math.max(1, times.length)
+          seekAvgMs: seekTotalMs / Math.max(1, targetCount),
+          actualSubframes: targetCount
         });
         return;
       }
@@ -327,6 +329,21 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       skipNextRaf = false;
       lastAck = now;
       schedulePump();
+    } else if (msg.type === 'truncate') {
+      const reqFrames = Math.floor(Number(msg.targetEndFrame) || 0);
+      const curSent = busy ? (pendingSeek.idx + 1) : nextIdx;
+      const minStopFrames = Math.ceil(curSent / sub) + 2;
+      const curTargetFrames = Math.floor(targetCount / sub);
+      const clampedFrames = Math.min(curTargetFrames, Math.max(minStopFrames, reqFrames));
+      const accepted = clampedFrames < curTargetFrames;
+      if (accepted) targetCount = clampedFrames * sub;
+      try {
+        ipcRenderer.sendSync('seek2mp4-truncate-apply', {
+          reqId: msg.reqId,
+          accepted,
+          actualEndFrame: Math.floor(targetCount / sub)
+        });
+      } catch {}
     }
   };
 
@@ -346,7 +363,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         : 'seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
       return;
     }
-    if (!busy && ackedIdx < times.length && (now - lastProgress) > 1500) {
+    if (!busy && ackedIdx < targetCount && (now - lastProgress) > 1500) {
       pokeToggle = !pokeToggle;
       if (window.__mk2) {
         window.__mk2.style.background = pokeToggle ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
@@ -372,7 +389,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     const inRaf = fromImmediate !== true;
     if (skipNextRaf && inRaf) {
       skipNextRaf = false;
-    } else if (ctrl.canPump({ busy, canPaint: nextIdx < times.length, inRaf })) {
+    } else if (ctrl.canPump({ busy, canPaint: nextIdx < targetCount, inRaf })) {
       try {
         const sync = paintIdx(nextIdx, inRaf);
         if (sync) {
@@ -399,6 +416,7 @@ if (typeof window !== 'undefined') {
   // compositions expect from their own renderers (see page-hosts.cjs).
   if (ipcRenderer) {
     let webglNotified = false;
+    let canvas2dNotified = false;
     const watchWebgl = (Ctor) => {
       if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
       const orig = Ctor.prototype.getContext;
@@ -407,6 +425,13 @@ if (typeof window !== 'undefined') {
         if (!webglNotified && res && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
           webglNotified = true;
           try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
+        }
+        // GPU canvas 2D output depends on the process's Skia cache history (1-2 LSB), so frames
+        // drawn by a helper process would not be byte-identical: the worker turns off cooperative
+        // straggler rendering for such pages.
+        if (!canvas2dNotified && res && type === '2d') {
+          canvas2dNotified = true;
+          try { ipcRenderer.send('seek2mp4-canvas2d-used'); } catch {}
         }
         return res;
       };

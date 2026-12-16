@@ -176,12 +176,134 @@ interface WorkerSlot {
   sock: net.Socket | null;
   ready: boolean;
   busy: boolean;
+  coopSupported: boolean;
   shuttingDown: boolean;
   exited: boolean;
   stderr: string;
   gpuRenderer: string;
   ffmpegPids: Set<number>;
   pendingSegs: Set<number>;
+}
+
+export interface StealCandidate {
+  segIndex: number;
+  chunkId: number;
+  workerId: number;
+  startFrame: number;
+  endFrame: number;
+  doneFrames: number;
+  elapsedMs: number;
+  /** Optional recent per-frame capture duration (ms/f) from the latest progress interval. */
+  recentMsPerFrame?: number;
+  splittable: boolean;
+}
+
+export interface StealPlan {
+  segIndex: number;
+  chunkId: number;
+  victimWorkerId: number;
+  targetEndFrame: number;
+  helperFrames: number;
+  estRemainingMs: number;
+}
+
+export interface StealPolicy {
+  minRemainingFrames?: number;
+  minHelperFrames?: number;
+  minRemainingMs?: number;
+  minHelperMs?: number;
+  inFlightMargin?: number;
+}
+
+/**
+ * Pure cooperative work-stealing target selector.
+ * Picks the active splittable chunk with the largest estimated remaining capture time
+ * when enough frames and time remain to amortize helper warm-up, without changing segment GOP boundaries.
+ */
+export function selectCoopStealTarget(
+  candidates: readonly StealCandidate[],
+  policy: StealPolicy = {}
+): StealPlan | null {
+  const minRemainingFrames = policy.minRemainingFrames ?? 8;
+  const minHelperFrames = policy.minHelperFrames ?? 4;
+  const minRemainingMs = policy.minRemainingMs ?? 800;
+  const minHelperMs = policy.minHelperMs ?? 350;
+  const inFlightMargin = policy.inFlightMargin ?? 3;
+
+  let best: StealPlan | null = null;
+  for (const c of candidates) {
+    if (!c.splittable) continue;
+    const totalFrames = c.endFrame - c.startFrame;
+    const doneFrames = Math.max(0, Math.min(totalFrames, c.doneFrames));
+    const remFrames = totalFrames - doneFrames;
+    if (remFrames < minRemainingFrames) continue;
+
+    let msPerFrame = 0;
+    if (typeof c.recentMsPerFrame === 'number' && Number.isFinite(c.recentMsPerFrame) && c.recentMsPerFrame > 0 && doneFrames >= 4) {
+      msPerFrame = c.recentMsPerFrame;
+    } else if (doneFrames >= 4 && c.elapsedMs > 0) {
+      msPerFrame = c.elapsedMs / doneFrames;
+    } else if (doneFrames >= 1 && c.elapsedMs >= minRemainingMs) {
+      msPerFrame = c.elapsedMs / doneFrames;
+    } else if (doneFrames === 0 && c.elapsedMs >= minRemainingMs) {
+      msPerFrame = c.elapsedMs;
+    } else {
+      continue;
+    }
+
+    const estRemainingMs = remFrames * msPerFrame;
+    if (estRemainingMs < minRemainingMs) continue;
+
+    const safeVictimEnd = c.startFrame + doneFrames + inFlightMargin;
+    const halfVictimEnd = c.startFrame + doneFrames + Math.ceil(remFrames / 2);
+    const targetEndFrame = Math.max(safeVictimEnd, halfVictimEnd);
+    const helperFrames = c.endFrame - targetEndFrame;
+    if (helperFrames < minHelperFrames) continue;
+    if (helperFrames * msPerFrame < minHelperMs) continue;
+
+    if (
+      !best
+      || estRemainingMs > best.estRemainingMs
+      || (estRemainingMs === best.estRemainingMs && (c.segIndex < best.segIndex || (c.segIndex === best.segIndex && c.chunkId < best.chunkId)))
+    ) {
+      best = {
+        segIndex: c.segIndex,
+        chunkId: c.chunkId,
+        victimWorkerId: c.workerId,
+        targetEndFrame,
+        helperFrames,
+        estRemainingMs
+      };
+    }
+  }
+  return best;
+}
+
+interface CoopChunkState {
+  chunkId: number;
+  segIndex: number;
+  workerId: number;
+  startFrame: number;
+  endFrame: number;
+  doneFrames: number;
+  startMs: number;
+  lastProgFrames: number;
+  lastProgMs: number;
+  recentMsPerFrame: number;
+  shmName: string;
+  isOwner: boolean;
+  lockedForFeed: boolean;
+  truncating: boolean;
+  renderDone: boolean;
+}
+
+interface PendingTruncate {
+  reqId: number;
+  helperSlot: WorkerSlot;
+  victimSlot: WorkerSlot;
+  segIndex: number;
+  chunkId: number;
+  origEndFrame: number;
 }
 
 export interface SharedSchedule {
@@ -268,6 +390,16 @@ interface ActiveJobState {
   workerActiveSeg: Map<number, number>;
   segDirectTarget: Map<number, string>;
   segFrameProgress: number[];
+  coopAllowed: boolean;
+  coopSeq: number;
+  coopPrefix: string;
+  coopSegments: Map<number, CoopChunkState[]>;
+  coopOwnerSlot: Map<number, WorkerSlot>;
+  coopOwnerWaitingAt: Map<number, number>;
+  coopShmOwner: Map<string, WorkerSlot>;
+  pendingTruncates: Map<number, PendingTruncate>;
+  coopProbeInFlight: { probeId: number; pending: number } | null;
+  coopReprobeTimer: ReturnType<typeof setTimeout> | null;
   results: SegmentStats[];
   avccSegments: Array<AvccSegment | undefined>;
   directSegments: Array<DirectSegmentRecord | undefined>;
@@ -459,10 +591,165 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   const takeNextJob = (job: ActiveJobState): SegmentJob | undefined => job.pendingQueue.shift();
 
+  const isCoopJobActive = (job: ActiveJobState): boolean => {
+    if (!job.coopAllowed) return false;
+    return slots.every((s) => !s.ready || s.coopSupported);
+  };
+
+  const tryFeedOwner = (job: ActiveJobState, segIndex: number) => {
+    const waitingAt = job.coopOwnerWaitingAt.get(segIndex);
+    if (waitingAt === undefined) return;
+    const ownerSlot = job.coopOwnerSlot.get(segIndex);
+    const seg = job.segments[segIndex];
+    const chunks = job.coopSegments.get(segIndex);
+    if (!ownerSlot || !ownerSlot.sock || !seg || !chunks) return;
+    if (waitingAt >= seg.frames) {
+      job.coopOwnerWaitingAt.delete(segIndex);
+      ownerSlot.sock.write(JSON.stringify({ type: 'finish-coop-segment', segIndex }) + '\n');
+      return;
+    }
+    const nextChunk = chunks.find((c) => c.startFrame === waitingAt && !c.isOwner);
+    if (!nextChunk) return;
+    nextChunk.lockedForFeed = true;
+    if (nextChunk.truncating) return;
+    job.coopOwnerWaitingAt.delete(segIndex);
+    ownerSlot.sock.write(JSON.stringify({
+      type: 'feed-coop-chunk',
+      segIndex,
+      shmName: nextChunk.shmName,
+      frameCount: nextChunk.endFrame - nextChunk.startFrame
+    }) + '\n');
+  };
+
+  const tryStealForSlot = (slot: WorkerSlot): boolean => {
+    if (!activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return false;
+    if (!slot.ready || !slot.sock || slot.busy || slot.shuttingDown || !slot.coopSupported) return false;
+    if (!isCoopJobActive(activeJob)) return false;
+    const now = performance.now();
+    const candidates: StealCandidate[] = [];
+    for (const chunks of activeJob.coopSegments.values()) {
+      for (const c of chunks) {
+        candidates.push({
+          segIndex: c.segIndex,
+          chunkId: c.chunkId,
+          workerId: c.workerId,
+          startFrame: c.startFrame,
+          endFrame: c.endFrame,
+          doneFrames: c.doneFrames,
+          elapsedMs: Math.max(0, now - c.startMs),
+          recentMsPerFrame: c.doneFrames >= 4
+            ? Math.max(c.recentMsPerFrame, now - c.lastProgMs)
+            : c.recentMsPerFrame,
+          splittable: !c.renderDone && !c.lockedForFeed && !c.truncating
+        });
+      }
+    }
+    const plan = selectCoopStealTarget(candidates);
+    if (!plan) return false;
+    const victimSlot = slots[plan.victimWorkerId];
+    const chunks = activeJob.coopSegments.get(plan.segIndex);
+    const victimChunk = chunks?.find((c) => c.chunkId === plan.chunkId);
+    if (!victimSlot || !victimSlot.sock || !victimChunk || victimChunk.truncating) return false;
+
+    slot.busy = true;
+    victimChunk.truncating = true;
+    const reqId = ++activeJob.coopSeq;
+    activeJob.pendingTruncates.set(reqId, {
+      reqId,
+      helperSlot: slot,
+      victimSlot,
+      segIndex: plan.segIndex,
+      chunkId: plan.chunkId,
+      origEndFrame: victimChunk.endFrame
+    });
+    victimSlot.sock.write(JSON.stringify({
+      type: 'truncate',
+      reqId,
+      segIndex: plan.segIndex,
+      chunkId: plan.chunkId,
+      targetEndFrame: plan.targetEndFrame
+    }) + '\n');
+    return true;
+  };
+
+  const clearCoopReprobeTimer = (job: ActiveJobState | null) => {
+    if (job && job.coopReprobeTimer) {
+      clearTimeout(job.coopReprobeTimer);
+      job.coopReprobeTimer = null;
+    }
+  };
+
+  const scheduleCoopReprobe = (job: ActiveJobState) => {
+    if (job.coopReprobeTimer || job.settled || closed || poolFatal) return;
+    if (!isCoopJobActive(job) || job.pendingQueue.length > 0) return;
+    const hasIdle = slots.some((s) => !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
+    if (!hasIdle) return;
+    let hasSplittable = false;
+    for (const chunks of job.coopSegments.values()) {
+      if (chunks.some((c) => !c.renderDone && !c.lockedForFeed && !c.truncating)) { hasSplittable = true; break; }
+    }
+    if (!hasSplittable) return;
+    job.coopReprobeTimer = setTimeout(() => {
+      job.coopReprobeTimer = null;
+      if (activeJob === job && !job.settled) requestCoopProbe(job);
+    }, 250);
+  };
+
+  const requestCoopProbe = (job: ActiveJobState): boolean => {
+    if (closed || poolFatal || job.settled || job.pendingQueue.length > 0) return false;
+    if (!isCoopJobActive(job)) return false;
+    if (job.coopProbeInFlight) return true;
+    const hasIdle = slots.some((s) => !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
+    if (!hasIdle) return false;
+    const now = performance.now();
+    const toProbe: Array<{ slot: WorkerSlot; segIndex: number; chunkId: number }> = [];
+    for (const chunks of job.coopSegments.values()) {
+      for (const c of chunks) {
+        if (c.renderDone || c.lockedForFeed || c.truncating) continue;
+        if (now - c.startMs < 400) continue;
+        const wSlot = slots[c.workerId];
+        if (wSlot && wSlot.sock && !wSlot.exited) {
+          toProbe.push({ slot: wSlot, segIndex: c.segIndex, chunkId: c.chunkId });
+        }
+      }
+    }
+    if (toProbe.length === 0) {
+      scheduleCoopReprobe(job);
+      return false;
+    }
+    clearCoopReprobeTimer(job);
+    const probeId = ++job.coopSeq;
+    job.coopProbeInFlight = { probeId, pending: toProbe.length };
+    for (const item of toProbe) {
+      item.slot.sock?.write(JSON.stringify({
+        type: 'coop-probe',
+        probeId,
+        segIndex: item.segIndex,
+        chunkId: item.chunkId
+      }) + '\n');
+    }
+    return true;
+  };
+
+  const tryDispatchIdleStealers = () => {
+    if (closed || poolFatal || !activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return;
+    if (!isCoopJobActive(activeJob)) return;
+    for (const s of slots) {
+      if (!s.busy && s.ready && s.sock && !s.shuttingDown) {
+        tryStealForSlot(s);
+      }
+    }
+    scheduleCoopReprobe(activeJob);
+  };
+
   const dispatchNext = (slot: WorkerSlot) => {
     if (closed || poolFatal || !activeJob || activeJob.settled || !slot.ready || !slot.sock || slot.busy) return;
     const seg = takeNextJob(activeJob);
     if (!seg) {
+      if (isCoopJobActive(activeJob)) {
+        requestCoopProbe(activeJob);
+        return;
+      }
       if (activeJob.shutdownWhenIdle) {
         slot.shuttingDown = true;
         try { slot.sock.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
@@ -471,11 +758,30 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     slot.busy = true;
     slot.pendingSegs.add(seg.index);
-    const dispatchRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
+    const now = performance.now();
+    const dispatchRel = Number((now - activeJob.jobStartMs).toFixed(2));
     const prevCapEnd = activeJob.workerLastCapEndMs.get(slot.id);
     const idleBeforeMs = prevCapEnd !== undefined ? Number(Math.max(0, dispatchRel - prevCapEnd).toFixed(2)) : 0;
     activeJob.segTiming.set(seg.index, { startMs: dispatchRel, captureEndMs: -1, endMs: -1, idleBeforeMs });
     activeJob.workerActiveSeg.set(slot.id, seg.index);
+    activeJob.coopOwnerSlot.set(seg.index, slot);
+    activeJob.coopSegments.set(seg.index, [{
+      chunkId: 0,
+      segIndex: seg.index,
+      workerId: slot.id,
+      startFrame: 0,
+      endFrame: seg.frames,
+      doneFrames: 0,
+      startMs: now,
+      lastProgFrames: 0,
+      lastProgMs: now,
+      recentMsPerFrame: 0,
+      shmName: '',
+      isOwner: true,
+      lockedForFeed: false,
+      truncating: false,
+      renderDone: false
+    }]);
     let outMode = 0;
     let directTarget = '';
     let directOffset = -1;
@@ -586,13 +892,17 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
         if (ev.type === 'ready') {
           slot.ready = true;
+          slot.coopSupported = Boolean(ev.coopSupported);
           if (ev.gpuRenderer) {
             slot.gpuRenderer = String(ev.gpuRenderer);
             if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
           }
           checkAllReady();
           dispatchNext(slot);
+        } else if (ev.type === 'coop-supported') {
+          slot.coopSupported = Boolean(ev.coopSupported);
         } else if (ev.type === 'navigated') {
+          slot.coopSupported = Boolean(ev.coopSupported);
           if (ev.gpuRenderer) {
             slot.gpuRenderer = String(ev.gpuRenderer);
             if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
@@ -605,8 +915,125 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         } else if (ev.type === 'ffmpeg' && typeof ev.pid === 'number') {
           slot.ffmpegPids.add(ev.pid);
         } else if (ev.type === 'progress' && activeJob && typeof ev.segIndex === 'number' && typeof ev.frame === 'number') {
-          activeJob.segFrameProgress[ev.segIndex] = ev.frame;
+          const chunks = activeJob.coopSegments.get(ev.segIndex);
+          if (chunks && chunks.length > 0) {
+            const cid = typeof ev.chunkId === 'number' ? ev.chunkId : 0;
+            const c = chunks.find((x) => x.chunkId === cid);
+            if (c) {
+              const now = performance.now();
+              const df = ev.frame - c.lastProgFrames;
+              const dt = now - c.lastProgMs;
+              if (df >= 1 && dt >= 20) {
+                const inst = dt / df;
+                c.recentMsPerFrame = c.recentMsPerFrame > 0 ? (0.25 * c.recentMsPerFrame + 0.75 * inst) : inst;
+                c.lastProgFrames = ev.frame;
+                c.lastProgMs = now;
+              }
+              c.doneFrames = ev.frame;
+            }
+            activeJob.segFrameProgress[ev.segIndex] = chunks.reduce((sum, x) => sum + x.doneFrames, 0);
+          } else {
+            activeJob.segFrameProgress[ev.segIndex] = ev.frame;
+          }
           emitProgress(activeJob);
+        } else if (ev.type === 'coop-probe-ack' && activeJob && typeof ev.probeId === 'number') {
+          const chunks = activeJob.coopSegments.get(ev.segIndex);
+          const c = chunks?.find((x) => x.chunkId === ev.chunkId);
+          if (c) {
+            if (ev.active) {
+              c.doneFrames = Number(ev.doneFrames) || c.doneFrames;
+              c.recentMsPerFrame = Number(ev.recentMsPerFrame) || c.recentMsPerFrame;
+              c.lastProgMs = performance.now();
+            } else {
+              c.renderDone = true;
+            }
+          }
+          if (activeJob.coopProbeInFlight && activeJob.coopProbeInFlight.probeId === ev.probeId) {
+            activeJob.coopProbeInFlight.pending--;
+            if (activeJob.coopProbeInFlight.pending <= 0) {
+              activeJob.coopProbeInFlight = null;
+              tryDispatchIdleStealers();
+            }
+          }
+        } else if (ev.type === 'truncate-ack' && activeJob && typeof ev.reqId === 'number') {
+          const pt = activeJob.pendingTruncates.get(ev.reqId);
+          if (!pt) continue;
+          activeJob.pendingTruncates.delete(ev.reqId);
+          const chunks = activeJob.coopSegments.get(pt.segIndex);
+          const victimChunk = chunks?.find((c) => c.chunkId === pt.chunkId);
+          if (victimChunk) victimChunk.truncating = false;
+          if (!ev.accepted || !victimChunk || !chunks || typeof ev.splitFrame !== 'number') {
+            pt.helperSlot.busy = false;
+            tryFeedOwner(activeJob, pt.segIndex);
+            continue;
+          }
+          const splitFrame = ev.splitFrame;
+          const helperFrames = pt.origEndFrame - splitFrame;
+          if (helperFrames <= 0) {
+            pt.helperSlot.busy = false;
+            tryFeedOwner(activeJob, pt.segIndex);
+            continue;
+          }
+          victimChunk.endFrame = splitFrame;
+          const newChunkId = ++activeJob.coopSeq;
+          const shmName = `${activeJob.coopPrefix}-s${pt.segIndex}-c${newChunkId}`;
+          const newChunk: CoopChunkState = {
+            chunkId: newChunkId,
+            segIndex: pt.segIndex,
+            workerId: pt.helperSlot.id,
+            startFrame: splitFrame,
+            endFrame: pt.origEndFrame,
+            doneFrames: 0,
+            startMs: performance.now(),
+            lastProgFrames: 0,
+            lastProgMs: performance.now(),
+            recentMsPerFrame: 0,
+            shmName,
+            isOwner: false,
+            lockedForFeed: false,
+            truncating: false,
+            renderDone: false
+          };
+          const idx = chunks.indexOf(victimChunk);
+          chunks.splice(idx + 1, 0, newChunk);
+          activeJob.coopShmOwner.set(shmName, pt.helperSlot);
+          const seg = activeJob.segments[pt.segIndex];
+          const sub = Math.max(1, Math.round(seg.times.length / Math.max(1, seg.frames)));
+          const sliceTimes = seg.times.slice(splitFrame * sub, pt.origEndFrame * sub);
+          pt.helperSlot.sock?.write(JSON.stringify({
+            type: 'coop-chunk',
+            segIndex: pt.segIndex,
+            chunkId: newChunkId,
+            activeWorkers: activeJob.activeWorkers,
+            startFrame: splitFrame,
+            frames: helperFrames,
+            times: sliceTimes,
+            shmName,
+            reportProgress: Boolean(activeJob.onProgress)
+          }) + '\n');
+          tryFeedOwner(activeJob, pt.segIndex);
+        } else if (ev.type === 'owner-need-next' && activeJob && typeof ev.segIndex === 'number') {
+          const chunks = activeJob.coopSegments.get(ev.segIndex);
+          const ownerChunk = chunks?.find((c) => c.isOwner);
+          if (ownerChunk) ownerChunk.renderDone = true;
+          if (typeof ev.consumedShm === 'string' && ev.consumedShm) {
+            const hSlot = activeJob.coopShmOwner.get(ev.consumedShm);
+            activeJob.coopShmOwner.delete(ev.consumedShm);
+            try { hSlot?.sock?.write(JSON.stringify({ type: 'release-shm', names: [ev.consumedShm] }) + '\n'); } catch {}
+          }
+          activeJob.coopOwnerWaitingAt.set(ev.segIndex, Number(ev.encodedFrames) || 0);
+          tryFeedOwner(activeJob, ev.segIndex);
+        } else if (ev.type === 'coop-done' && activeJob && typeof ev.segIndex === 'number') {
+          const chunks = activeJob.coopSegments.get(ev.segIndex);
+          const c = chunks?.find((x) => x.chunkId === ev.chunkId);
+          if (c) {
+            c.renderDone = true;
+            c.doneFrames = Number(ev.frames) || (c.endFrame - c.startFrame);
+          }
+          const capRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
+          activeJob.workerLastCapEndMs.set(targetId, capRel);
+          slot.busy = false;
+          dispatchNext(slot);
         } else if (ev.type === 'seg-captured') {
           if (activeJob) {
             const capRel = Number((performance.now() - activeJob.jobStartMs).toFixed(2));
@@ -614,6 +1041,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             if (typeof capSegIdx === 'number') {
               const rec = activeJob.segTiming.get(capSegIdx);
               if (rec && rec.captureEndMs < 0) rec.captureEndMs = capRel;
+              const chunks = activeJob.coopSegments.get(capSegIdx);
+              if (chunks) for (const c of chunks) if (c.isOwner) c.renderDone = true;
+              activeJob.coopSegments.delete(capSegIdx);
             }
             activeJob.workerLastCapEndMs.set(targetId, capRel);
           }
@@ -812,7 +1242,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     releaseCacheOnExit(proc, profile.lease);
     for (const id of workerIds) {
       const slot: WorkerSlot = {
-        id, proc, sock: null, ready: false, busy: false, shuttingDown: false,
+        id, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
         exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
@@ -836,7 +1266,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       });
       releaseCacheOnExit(proc, profile.lease);
       const slot: WorkerSlot = {
-        id: i, proc, sock: null, ready: false, busy: false, shuttingDown: false,
+        id: i, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
         exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
@@ -904,7 +1334,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     return await new Promise<PoolJobResult>((resolve, reject) => {
       const onAbort = () => failPool(new Error('Render aborted'));
       jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
-      activeJob = {
+      const createdJob: ActiveJobState = {
         segments: jobOpts.segments,
         activeWorkers: Math.max(1, Math.min(workerCount, jobOpts.segments.length)),
         totalFrames,
@@ -920,6 +1350,23 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         workerLastCapEndMs: new Map(),
         workerActiveSeg: new Map(),
         segDirectTarget: new Map(),
+        coopAllowed: Boolean(
+          process.env.SEEK2MP4_COOP_STEAL !== '0'
+          && Math.max(1, Math.min(workerCount, jobOpts.segments.length)) >= 2
+          && jobOpts.segments.length >= 2
+          && !opts.atlas
+          && (opts.blurMode || 'subframe') === 'subframe'
+          && (!opts.encoder || opts.encoder === 'auto' || opts.encoder === 'nvenc')
+        ),
+        coopSeq: 0,
+        coopPrefix: `Local\\seek2mp4-coop-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+        coopSegments: new Map(),
+        coopOwnerSlot: new Map(),
+        coopOwnerWaitingAt: new Map(),
+        coopShmOwner: new Map(),
+        pendingTruncates: new Map(),
+        coopProbeInFlight: null,
+        coopReprobeTimer: null,
         segFrameProgress: new Array<number>(jobOpts.segments.length).fill(0),
         results: new Array<SegmentStats>(jobOpts.segments.length),
         avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
@@ -932,8 +1379,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         resolve,
         reject,
         settled: false,
-        cleanupAbort: () => jobOpts.signal?.removeEventListener('abort', onAbort)
+        cleanupAbort: () => {
+          clearCoopReprobeTimer(createdJob);
+          jobOpts.signal?.removeEventListener('abort', onAbort);
+        }
       };
+      activeJob = createdJob;
       for (const s of slots) dispatchNext(s);
     });
   };

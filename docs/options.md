@@ -74,6 +74,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
 | `SEEK2MP4_SEED_RANDOM=0` | Disable the default deterministic seeded PRNG (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) |
+| `SEEK2MP4_COOP_STEAL=0` | Turn off cooperative straggler rendering (an idle worker draws the second half of a slow segment and feeds it to the same encoder; output bytes are unchanged). It is already off on virtual-time and canvas 2D pages |
 | `SEEK2MP4_VT_SYNC=0` | Always use the asynchronous virtual-time seek (one extra BeginMainFrame per frame). Escape hatch only: the synchronous path is byte-identical and up to 2x faster at 1 worker |
 | `SEEK2MP4_NVENC_PRESET=p1..p7` | Override the NVENC preset level |
 | `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | NVENC tuning |

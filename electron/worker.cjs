@@ -213,15 +213,57 @@ async function runWorkerSlot(slotId) {
   let activeReportProgress = false;
   let activeSegFrames = 0;
   let lastProgressEmitMs = 0;
+  let currentSeekDriver = 'window.seek';
+  let activeCoopChunk = null;
+  let pendingTruncateMeta = null;
+  const coopFeedQueue = [];
+  let wakeCoopFeed = null;
   // Round 18 (A2): skip progress IPC when caller has no onProgress, and throttle to ~50ms otherwise.
   const emitProgress = (frame) => {
     if (!activeReportProgress) return;
     const now = performance.now();
     if (frame >= activeSegFrames || now - lastProgressEmitMs >= 50) {
       lastProgressEmitMs = now;
-      emit({ type: 'progress', segIndex: activeSegIndex, frame });
+      emit({
+        type: 'progress',
+        segIndex: activeSegIndex,
+        ...(activeCoopChunk ? { chunkId: activeCoopChunk.chunkId } : {}),
+        frame
+      });
     }
   };
+  const onTruncateApply = (ev, msg) => {
+    if (ev.sender !== wc) return;
+    ev.returnValue = true;
+    const meta = pendingTruncateMeta;
+    if (!meta || !msg || msg.reqId !== meta.reqId) return;
+    pendingTruncateMeta = null;
+    if (msg.accepted && activeCoopChunk && activeCoopChunk.segIndex === meta.segIndex && activeCoopChunk.chunkId === meta.chunkId && nativeAcc) {
+      const actualLocal = Math.floor(Number(msg.actualEndFrame) || 0);
+      const tRes = nativeAcc.truncateSegment(actualLocal);
+      if (tRes && tRes.ok) {
+        activeCoopChunk.actualLocalFrames = actualLocal;
+        activeSegFrames = actualLocal;
+        emit({
+          type: 'truncate-ack',
+          reqId: meta.reqId,
+          segIndex: meta.segIndex,
+          chunkId: meta.chunkId,
+          accepted: true,
+          splitFrame: activeCoopChunk.startFrame + actualLocal
+        });
+        return;
+      }
+    }
+    emit({
+      type: 'truncate-ack',
+      reqId: meta.reqId,
+      segIndex: meta.segIndex,
+      chunkId: meta.chunkId,
+      accepted: false
+    });
+  };
+  ipcMain.on('seek2mp4-truncate-apply', onTruncateApply);
   let onNativeDrainDone = null;
   let onNativeFatal = null;
 
@@ -231,6 +273,7 @@ async function runWorkerSlot(slotId) {
   let totalTexReleased = 0;
   let maxActiveTextures = 0;
   let segFrameMs = [];
+  let segDoneFrames = 0;
   let segPrevFrameTs = 0;
   let segFrameStep = 1;
   let segAtlasCells = 0;
@@ -244,6 +287,7 @@ async function runWorkerSlot(slotId) {
       if (batch > 0) {
         const dt = Number(((now - segPrevFrameTs) / batch).toFixed(2));
         for (let f = startF; f < endF; f++) segFrameMs[f] = dt;
+        if (endF > segDoneFrames) segDoneFrames = endF;
       }
       segPrevFrameTs = now;
       return;
@@ -252,6 +296,7 @@ async function runWorkerSlot(slotId) {
       const frameIdx = (ackId / segFrameStep) - 1;
       if (frameIdx >= 0 && frameIdx < segFrameMs.length) {
         segFrameMs[frameIdx] = Number((now - segPrevFrameTs).toFixed(2));
+        if (frameIdx + 1 > segDoneFrames) segDoneFrames = frameIdx + 1;
       }
       segPrevFrameTs = now;
     }
@@ -358,6 +403,13 @@ async function runWorkerSlot(slotId) {
     }
   };
   ipcMain.on('seek2mp4-webgl-used', onWebglUsed);
+  let pageUsesCanvas2d = false;
+  const onCanvas2dUsed = (ev) => {
+    if (ev.sender !== wc || pageUsesCanvas2d) return;
+    pageUsesCanvas2d = true;
+    if (!slotClosing && !globalClosing) emit({ type: 'coop-supported', coopSupported: false });
+  };
+  ipcMain.on('seek2mp4-canvas2d-used', onCanvas2dUsed);
   const scheduleIdleThrottle = () => {
     if (idleThrottleTimer) clearTimeout(idleThrottleTimer);
     // Only drop to 30 fps after 2 s of true daemon/pool idle so back-to-back warm renders
@@ -578,6 +630,7 @@ async function runWorkerSlot(slotId) {
     currentUrl = targetUrl;
     currentSeekMode = targetSeekMode || 'auto';
     pageUsesWebgl = false;
+    pageUsesCanvas2d = false;
     activeWorkers = 1;
     setPaintRateFast(computePaintRate());
     if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
@@ -634,6 +687,8 @@ async function runWorkerSlot(slotId) {
         + 'Define window.seek(t), use rAF/timers/WAAPI/<video>/Remotion/HyperFrames, or pass --allow-static to render a static page.'
       );
     }
+
+    currentSeekDriver = (adapter && adapter.driver) ? String(adapter.driver) : 'window.seek';
 
     await wc.executeJavaScript(`(async () => {
       if (document.fonts && document.fonts.ready) {
@@ -925,11 +980,67 @@ async function runWorkerSlot(slotId) {
       ipcBuf = ipcBuf.slice(nl + 1);
       nl = ipcBuf.indexOf('\n');
       if (!line) continue;
-      if (line.includes('"release-shm"')) {
+      if (line.includes('"release-shm"') || line.includes('"coop-probe"') || line.includes('"truncate"') || line.includes('"feed-coop-chunk"') || line.includes('"finish-coop-segment"')) {
         try {
           const fastCmd = JSON.parse(line);
           if (fastCmd && fastCmd.type === 'release-shm') {
             releaseNativeShm(Array.isArray(fastCmd.names) ? fastCmd.names : undefined);
+            continue;
+          }
+          if (fastCmd && fastCmd.type === 'coop-probe') {
+            const active = Boolean(
+              activeCoopChunk
+              && capturing
+              && activeCoopChunk.segIndex === fastCmd.segIndex
+              && activeCoopChunk.chunkId === fastCmd.chunkId
+            );
+            let recentMsPerFrame = 0;
+            if (active && segDoneFrames > 0) {
+              const win = Math.min(4, segDoneFrames);
+              let sum = 0;
+              for (let i = segDoneFrames - win; i < segDoneFrames; i++) sum += segFrameMs[i] || 0;
+              const avg = sum / win;
+              const curElapsed = Math.max(0, performance.now() - segPrevFrameTs);
+              recentMsPerFrame = Number(Math.max(avg, curElapsed).toFixed(2));
+            }
+            emit({
+              type: 'coop-probe-ack',
+              probeId: fastCmd.probeId,
+              segIndex: fastCmd.segIndex,
+              chunkId: fastCmd.chunkId,
+              active,
+              doneFrames: active ? segDoneFrames : 0,
+              recentMsPerFrame
+            });
+            continue;
+          }
+          if (fastCmd && fastCmd.type === 'truncate') {
+            if (
+              activeCoopChunk
+              && capturing
+              && nativeAcc
+              && activeCoopChunk.segIndex === fastCmd.segIndex
+              && activeCoopChunk.chunkId === fastCmd.chunkId
+              && !pendingTruncateMeta
+              && !wc.isDestroyed()
+            ) {
+              const localTarget = Math.floor(Number(fastCmd.targetEndFrame) || 0) - activeCoopChunk.startFrame;
+              pendingTruncateMeta = { reqId: fastCmd.reqId, segIndex: fastCmd.segIndex, chunkId: fastCmd.chunkId };
+              wc.send('ctrl', { type: 'truncate', reqId: fastCmd.reqId, targetEndFrame: localTarget });
+            } else {
+              emit({
+                type: 'truncate-ack',
+                reqId: fastCmd.reqId,
+                segIndex: fastCmd.segIndex,
+                chunkId: fastCmd.chunkId,
+                accepted: false
+              });
+            }
+            continue;
+          }
+          if (fastCmd && (fastCmd.type === 'feed-coop-chunk' || fastCmd.type === 'finish-coop-segment')) {
+            coopFeedQueue.push(fastCmd);
+            if (wakeCoopFeed) { const w = wakeCoopFeed; wakeCoopFeed = null; w(); }
             continue;
           }
         } catch {}
@@ -947,11 +1058,21 @@ async function runWorkerSlot(slotId) {
   sock.on('error', markIpcEnd);
   sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
+  const isCoopSupported = () => Boolean(
+    nativeAcc
+    && nativeAcc.nvencActive
+    && !atlas
+    && cfg.blurMode !== 'optical-flow'
+    && !String(currentSeekDriver || '').startsWith('virtual-time')
+    && !pageUsesCanvas2d
+  );
+
   emit({
     type: 'ready',
     electronVersion: process.versions.electron || '',
     chromeVersion: process.versions.chrome || '',
     gpuRenderer: loadInfo.gpuRenderer,
+    coopSupported: isCoopSupported(),
     loadMs,
     memMB: workerMemMB()
   });
@@ -1035,7 +1156,115 @@ async function runWorkerSlot(slotId) {
         await prepareSourcePage(nextUrl, nextSeekMode);
         segSeq = 0;
       }
-      emit({ type: 'navigated', gpuRenderer: loadInfo.gpuRenderer });
+      emit({ type: 'navigated', gpuRenderer: loadInfo.gpuRenderer, coopSupported: isCoopSupported() });
+      continue;
+    }
+    if (cmd.type === 'coop-chunk') {
+      activeWorkers = Math.max(1, Number(cmd.activeWorkers) || 1);
+      inSegment = true;
+      setPaintRateFast(computePaintRate());
+      const segStarted = performance.now();
+      activeSegIndex = cmd.segIndex;
+      activeReportProgress = Boolean(cmd.reportProgress);
+      const chunkFrames = Number(cmd.frames) || 0;
+      activeSegFrames = chunkFrames;
+      lastProgressEmitMs = 0;
+      const chunkTimes = Array.isArray(cmd.times) ? cmd.times : [];
+      const segMaxInFlight = resolveEnvMaxInFlight(cmd.maxInFlight ?? maxInFlight);
+      const segEpoch = nextEpoch & 0xf;
+      const drainEpoch = segSeq + 1;
+      activeCoopChunk = {
+        segIndex: cmd.segIndex,
+        chunkId: cmd.chunkId,
+        startFrame: Number(cmd.startFrame) || 0,
+        actualLocalFrames: chunkFrames,
+        isOwner: false
+      };
+
+      const beginRes = nativeAcc.beginSegment({
+        segIndex: cmd.segIndex,
+        segEpoch: drainEpoch,
+        frames: chunkFrames,
+        ffmpegArgs: [],
+        rawH264Path: '',
+        initialEpoch: segEpoch,
+        outMode: 4,
+        directTarget: String(cmd.shmName || ''),
+        directOffset: -1,
+        closeDirect: false,
+        chunkFrames: 0,
+        segTimes: chunkTimes
+      });
+      if (!beginRes || !beginRes.ok) {
+        activeCoopChunk = null;
+        inSegment = false;
+        throw new Error('seek2mp4 coop-chunk beginSegment failed: ' + (beginRes?.error || 'unknown error'));
+      }
+      if (chunkTimes.length > 0) {
+        await withFrameTimeout(resetCompositorForNextSegment(chunkTimes[0]), 'segment reset');
+      }
+      segSeq++;
+      if (chunkTimes.length > 0) {
+        await withFrameTimeout(warmupAt(chunkTimes[0]), 'warm-up');
+      }
+      pendingPaintReq = null;
+      capturing = true;
+      segFrameMs = new Array(chunkFrames).fill(0);
+      segDoneFrames = 0;
+      segFrameStep = sub;
+      segAtlasCells = 0;
+      const tRun = performance.now();
+      segPrevFrameTs = tRun;
+      try {
+        await Promise.race([
+          wc.executeJavaScript(
+            'window.__runSegment(' + JSON.stringify({
+              times: chunkTimes,
+              sub,
+              frames: chunkFrames,
+              maxInFlight: segMaxInFlight,
+              initialEpoch: segEpoch,
+              nativeMode: true
+            }) + ')'
+          ),
+          fatalPromise
+        ]);
+      } finally {
+        capturing = false;
+        inSegment = false;
+        if (pendingTruncateMeta && pendingTruncateMeta.segIndex === cmd.segIndex && pendingTruncateMeta.chunkId === cmd.chunkId) {
+          emit({
+            type: 'truncate-ack',
+            reqId: pendingTruncateMeta.reqId,
+            segIndex: pendingTruncateMeta.segIndex,
+            chunkId: pendingTruncateMeta.chunkId,
+            accepted: false
+          });
+          pendingTruncateMeta = null;
+        }
+      }
+      const actualFrames = activeCoopChunk.actualLocalFrames;
+      activeCoopChunk = null;
+      const runMs = performance.now() - tRun;
+      const fin = nativeAcc.finishCoopChunk();
+      if (!fin || !fin.ok) {
+        throw new Error('seek2mp4 coop-chunk finish failed: ' + (fin?.error || 'unknown error'));
+      }
+      verifyFinish(fin, actualFrames);
+      const leakedAfterSeg = await waitActiveTexturesDrained(500);
+      if (leakedAfterSeg > 0 || totalTexReleased !== totalTexCaptured) {
+        throw new Error(`seek2mp4 shared texture leak after coop chunk ${cmd.segIndex}:${cmd.chunkId}: active=${leakedAfterSeg}, captured=${totalTexCaptured}, released=${totalTexReleased}`);
+      }
+      nextEpoch = ((typeof fin.finalEpoch === 'number' ? fin.finalEpoch : segEpoch) + 1) & 0xf;
+      emit({
+        type: 'coop-done',
+        segIndex: cmd.segIndex,
+        chunkId: cmd.chunkId,
+        frames: actualFrames,
+        shmName: fin.shmName || String(cmd.shmName || ''),
+        runMs,
+        totalMs: performance.now() - segStarted
+      });
       continue;
     }
     if (cmd.type !== 'segment') continue;
@@ -1053,6 +1282,14 @@ async function runWorkerSlot(slotId) {
     const segMaxInFlight = resolveEnvMaxInFlight(cmd.maxInFlight ?? maxInFlight);
     const segEpoch = nextEpoch & 0xf;
     const drainEpoch = segSeq + 1;
+    coopFeedQueue.length = 0;
+    activeCoopChunk = {
+      segIndex: cmd.segIndex,
+      chunkId: 0,
+      startFrame: 0,
+      actualLocalFrames: segFrames,
+      isOwner: true
+    };
 
     const beginPayload = {
       segIndex: cmd.segIndex,
@@ -1113,6 +1350,7 @@ async function runWorkerSlot(slotId) {
     pendingPaintReq = null;
     capturing = true;
     segFrameMs = new Array(segFrames).fill(0);
+    segDoneFrames = 0;
     segFrameStep = atlas ? atlas.steps : sub;
     segAtlasCells = (atlas && sub === 1) ? atlas.cells : 0;
     const tRun = performance.now();
@@ -1135,6 +1373,69 @@ async function runWorkerSlot(slotId) {
     } finally {
       capturing = false;
       inSegment = false;
+      if (pendingTruncateMeta && pendingTruncateMeta.segIndex === cmd.segIndex && pendingTruncateMeta.chunkId === 0) {
+        emit({
+          type: 'truncate-ack',
+          reqId: pendingTruncateMeta.reqId,
+          segIndex: pendingTruncateMeta.segIndex,
+          chunkId: pendingTruncateMeta.chunkId,
+          accepted: false
+        });
+        pendingTruncateMeta = null;
+      }
+    }
+    const ownerRenderedFrames = activeCoopChunk ? activeCoopChunk.actualLocalFrames : segFrames;
+    activeCoopChunk = null;
+
+    if (nativeAcc && ownerRenderedFrames < segFrames) {
+      let encodedFrames = ownerRenderedFrames;
+      emit({ type: 'owner-need-next', segIndex: cmd.segIndex, encodedFrames });
+      while (!slotClosing && !globalClosing) {
+        while (coopFeedQueue.length === 0) {
+          if (ipcEnded || slotClosing || globalClosing) break;
+          await Promise.race([
+            new Promise((resolve) => { wakeCoopFeed = resolve; }),
+            fatalPromise
+          ]);
+        }
+        if (slotClosing || globalClosing || coopFeedQueue.length === 0) break;
+        const feedCmd = coopFeedQueue.shift();
+        if (!feedCmd || feedCmd.segIndex !== cmd.segIndex) continue;
+        if (feedCmd.type === 'finish-coop-segment') break;
+        if (feedCmd.type === 'feed-coop-chunk') {
+          const expected = Number(feedCmd.frameCount) || 0;
+          const openDeadline = performance.now() + 10000;
+          let openRes = nativeAcc.openCoopInput(feedCmd.shmName, expected);
+          while ((!openRes || !openRes.ok) && !slotClosing && !globalClosing && performance.now() < openDeadline) {
+            await sleep(2);
+            openRes = nativeAcc.openCoopInput(feedCmd.shmName, expected);
+          }
+          if (!openRes || !openRes.ok) {
+            throw new Error('seek2mp4 openCoopInput failed: ' + (openRes?.error || 'unknown error'));
+          }
+          try {
+            const deadline = performance.now() + 60000;
+            let done = false;
+            while (!done && !slotClosing && !globalClosing) {
+              const step = nativeAcc.feedCoopAvailable();
+              if (!step || !step.ok) {
+                throw new Error('seek2mp4 feedCoopAvailable failed: ' + (step?.error || 'unknown error'));
+              }
+              done = Boolean(step.done);
+              if (!done) {
+                if (performance.now() > deadline) {
+                  throw new Error(`seek2mp4 coop chunk timed out waiting for helper frames on seg ${cmd.segIndex}`);
+                }
+                await sleep(2);
+              }
+            }
+          } finally {
+            nativeAcc.closeCoopInput();
+          }
+          encodedFrames += expected;
+          emit({ type: 'owner-need-next', segIndex: cmd.segIndex, encodedFrames, consumedShm: feedCmd.shmName });
+        }
+      }
     }
     const runMs = performance.now() - tRun;
     if (!nativeAcc) await sendChain;
@@ -1197,6 +1498,8 @@ async function runWorkerSlot(slotId) {
   ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
   ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
+  ipcMain.removeListener('seek2mp4-canvas2d-used', onCanvas2dUsed);
+  ipcMain.removeListener('seek2mp4-truncate-apply', onTruncateApply);
   ipcMain.removeListener('acc-drain-done', onAccDrainDone);
   try { sock.end(); } catch {}
   await waitActiveTexturesDrained(250);

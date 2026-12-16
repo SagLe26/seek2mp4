@@ -1532,12 +1532,148 @@ struct Engine {
   int texQueryNext = 0;
   std::deque<PendingTexQuery> pendingTexQueries;
 
-  int totalFrames = 0, framesEncoded = 0, framesAccepted = 0, nextExpected = 1;
+  // Cooperative multi-worker raw NV12 SHM handoff (outMode == 4 for helper; openCoopInput/feedCoopAvailable for owner)
+  static constexpr size_t COOP_HDR_BYTES = 64;
+  struct CoopShmHeader {
+    volatile LONG framesReady;
+    volatile LONG totalFrames;
+    volatile LONG aborted;
+    uint32_t width;
+    uint32_t height;
+    uint32_t frameBytes;
+    uint32_t reserved[10];
+  };
+  bool coopHelperActive = false;
+  std::string coopShmName;
+  HANDLE coopShmHandle = nullptr;
+  uint8_t* coopShmView = nullptr;
+  size_t coopShmBytes = 0;
+  int coopFrameIdx = 0;
+  ID3D11Texture2D* coopReadStg = nullptr;
+  ID3D11Texture2D* coopUploadStg = nullptr;
+  HANDLE coopInShmHandle = nullptr;
+  const uint8_t* coopInShmView = nullptr;
+  size_t coopInShmBytes = 0;
+  int coopInExpected = 0;
+  int coopInFed = 0;
+
+  std::atomic<int> totalFrames{ 0 };
+  int framesEncoded = 0, framesAccepted = 0, nextExpected = 1;
   int subInFrame = 0, acceptedSubInFrame = 0, epoch = 0;
   bool acceptedNvofHasPrev = false;
   uint32_t accumMask = 0;
   int rejectedStale = 0, rewinds = 0, maxRewinds = 200, markerDisagreements = 0;
   double accumMs = 0.0, readMs = 0.0;
+
+  void closeCoopHelper(bool markAborted) {
+    if (coopShmView) {
+      if (markAborted) {
+        auto* hdr = reinterpret_cast<CoopShmHeader*>(coopShmView);
+        InterlockedExchange(&hdr->aborted, 1);
+      }
+      UnmapViewOfFile(coopShmView);
+      coopShmView = nullptr;
+    }
+    if (coopShmHandle) {
+      CloseHandle(coopShmHandle);
+      coopShmHandle = nullptr;
+    }
+    coopShmBytes = 0;
+    coopHelperActive = false;
+    coopFrameIdx = 0;
+    coopShmName.clear();
+  }
+
+  void publishCoopHelperShm() {
+    if (coopShmView) {
+      UnmapViewOfFile(coopShmView);
+      coopShmView = nullptr;
+    }
+    if (coopShmHandle && !coopShmName.empty()) {
+      std::lock_guard<std::mutex> slk(gShmMtx);
+      auto it = gShmMap.find(coopShmName);
+      if (it != gShmMap.end()) { CloseHandle(it->second); it->second = coopShmHandle; }
+      else gShmMap.emplace(coopShmName, coopShmHandle);
+      coopShmHandle = nullptr;
+    } else if (coopShmHandle) {
+      CloseHandle(coopShmHandle);
+      coopShmHandle = nullptr;
+    }
+    coopShmBytes = 0;
+    coopHelperActive = false;
+    coopFrameIdx = 0;
+  }
+
+  void closeCoopInput() {
+    if (coopInShmView) { UnmapViewOfFile(coopInShmView); coopInShmView = nullptr; }
+    if (coopInShmHandle) { CloseHandle(coopInShmHandle); coopInShmHandle = nullptr; }
+    coopInShmBytes = 0;
+    coopInExpected = 0;
+    coopInFed = 0;
+  }
+
+  bool ensureCoopReadStg(std::string& errOut) {
+    if (coopReadStg) return true;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)W; td.Height = (UINT)H; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &coopReadStg)) || !coopReadStg) {
+      errOut = "CreateTexture2D failed for coopReadStg";
+      return false;
+    }
+    return true;
+  }
+
+  bool ensureCoopUploadStg(std::string& errOut) {
+    if (coopUploadStg) return true;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = (UINT)W; td.Height = (UINT)H; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &coopUploadStg)) || !coopUploadStg) {
+      errOut = "CreateTexture2D failed for coopUploadStg";
+      return false;
+    }
+    return true;
+  }
+
+  bool emitNv12ToCoopShm(int slot, std::string& errOut) {
+    if (!coopHelperActive || !coopShmView || !coopReadStg) {
+      errOut = "coop helper SHM not active";
+      return false;
+    }
+    const size_t frameBytes = (size_t)W * (size_t)H * 3u / 2u;
+    const size_t dstOff = COOP_HDR_BYTES + (size_t)coopFrameIdx * frameBytes;
+    if (dstOff + frameBytes > coopShmBytes) {
+      errOut = "coop helper SHM overflow";
+      return false;
+    }
+    ctx->CopyResource(coopReadStg, nvTex[slot]);
+    D3D11_MAPPED_SUBRESOURCE ms = {};
+    HRESULT hr = ctx->Map(coopReadStg, 0, D3D11_MAP_READ, 0, &ms);
+    if (FAILED(hr) || !ms.pData) {
+      errOut = "Map failed for coopReadStg";
+      return false;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(ms.pData);
+    uint8_t* dstY = coopShmView + dstOff;
+    uint8_t* dstUV = dstY + (size_t)W * (size_t)H;
+    const size_t pitch = (size_t)ms.RowPitch;
+    if (pitch == (size_t)W) {
+      memcpy(dstY, src, frameBytes);
+    } else {
+      for (int y = 0; y < H; y++) memcpy(dstY + (size_t)y * (size_t)W, src + (size_t)y * pitch, (size_t)W);
+      const uint8_t* srcUV = src + (size_t)H * pitch;
+      const int uvH = H / 2;
+      for (int y = 0; y < uvH; y++) memcpy(dstUV + (size_t)y * (size_t)W, srcUV + (size_t)y * pitch, (size_t)W);
+    }
+    ctx->Unmap(coopReadStg, 0);
+    auto* hdr = reinterpret_cast<CoopShmHeader*>(coopShmView);
+    std::atomic_thread_fence(std::memory_order_release);
+    InterlockedExchange(&hdr->framesReady, ++coopFrameIdx);
+    return true;
+  }
 
   void closeOutFile() { if (outFp) { fclose(outFp); outFp = nullptr; } }
   void closeDirectFile() {
@@ -2904,7 +3040,7 @@ struct Engine {
             ctx->Unmap(cbPack, 0);
           }
         }
-        int slot = acquireNvencSlot(errOut);
+        int slot = coopHelperActive ? 0 : acquireNvencSlot(errOut);
         if (slot < 0) { srcSrv->Release(); return false; }
         double t0 = now_ms();
         ID3D11UnorderedAccessView* uavs[2] = { nvUavY[slot], nvUavUV[slot] };
@@ -2930,8 +3066,12 @@ struct Engine {
         }
         // Round 18 (A4): record srcTex completion query before the final signalNvSlotReady() Flush.
         if (k == emitCnt - 1) recordTexQuery();
-        uint64_t nvFv = signalNvSlotReady(slot);
-        enqueueNvencSlot(slot, nvFrameIdx++, t0, nvFv);
+        if (coopHelperActive) {
+          if (!emitNv12ToCoopShm(slot, errOut)) { srcSrv->Release(); return false; }
+        } else {
+          uint64_t nvFv = signalNvSlotReady(slot);
+          enqueueNvencSlot(slot, nvFrameIdx++, t0, nvFv);
+        }
         framesEncoded++;
       }
       if (emitCnt == 0) { recordTexQuery(); ctx->Flush(); }
@@ -2977,7 +3117,7 @@ struct Engine {
     if (subInFrame == steps) {
       uint32_t want = (steps == 32) ? 0xffffffffu : ((1u << steps) - 1u);
       if (accumMask != want) { srcSrv->Release(); errOut = "subframe accumulation mask mismatch"; return false; }
-      int nvSlot = acquireNvencSlot(errOut);
+      int nvSlot = coopHelperActive ? 0 : acquireNvencSlot(errOut);
       if (nvSlot < 0) { srcSrv->Release(); return false; }
       double tPack = now_ms();
       ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
@@ -2988,8 +3128,12 @@ struct Engine {
       ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
       ctx->CSSetShaderResources(0, 1, nullSrvs);
       ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
-      uint64_t nvFv = signalNvSlotReady(nvSlot);
-      enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
+      if (coopHelperActive) {
+        if (!emitNv12ToCoopShm(nvSlot, errOut)) { srcSrv->Release(); return false; }
+      } else {
+        uint64_t nvFv = signalNvSlotReady(nvSlot);
+        enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
+      }
       subInFrame = 0; accumMask = 0; framesEncoded++;
     } else {
       ctx->Flush();
@@ -3447,6 +3591,9 @@ struct Engine {
     for (int i = 0; i < STAGING_SLOTS; i++) { rel(staging[i].buf); rel(staging[i].query); staging[i].busy = false; }
     for (int i = 0; i < TEX_QUERY_SLOTS; i++) rel(texQueries[i]);
     pendingStaging.clear(); pendingTexQueries.clear();
+    closeCoopHelper(true);
+    closeCoopInput();
+    rel(coopReadStg); rel(coopUploadStg);
     rel(yuvGpuUav); rel(yuvGpuBuf); rel(sumUav); rel(sumSrv); rel(sumTex); rel(cbPack); rel(cbAccum);
     for (int i = 0; i < 2; i++) {
       rel(atlasMkStg[i]); rel(atlasFbStg[i]);
@@ -3710,6 +3857,47 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
   }
 
   if (e->nvencActive) {
+    e->closeCoopHelper(true);
+    e->closeCoopInput();
+    if (outMode == 4) {
+      if (directTarget.empty() || frames <= 0) {
+        set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "coop helper mode missing shmName or frames"); return out;
+      }
+      std::string stgErr;
+      if (!e->ensureCoopReadStg(stgErr)) {
+        set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", stgErr.c_str()); return out;
+      }
+      const size_t frameBytes = (size_t)e->W * (size_t)e->H * 3u / 2u;
+      const size_t totalBytes = Engine::COOP_HDR_BYTES + (size_t)frames * frameBytes;
+      std::wstring wName = utf8_to_wide(directTarget);
+      HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                       (DWORD)((uint64_t)totalBytes >> 32), (DWORD)((uint64_t)totalBytes & 0xFFFFFFFFull), wName.c_str());
+      if (!hMap) {
+        set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "CreateFileMappingW failed for coop helper SHM"); return out;
+      }
+      uint8_t* view = static_cast<uint8_t*>(MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, totalBytes));
+      if (!view) {
+        CloseHandle(hMap);
+        set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "MapViewOfFile failed for coop helper SHM"); return out;
+      }
+      memset(view, 0, Engine::COOP_HDR_BYTES);
+      auto* hdr = reinterpret_cast<Engine::CoopShmHeader*>(view);
+      hdr->framesReady = 0;
+      hdr->totalFrames = frames;
+      hdr->aborted = 0;
+      hdr->width = (uint32_t)e->W;
+      hdr->height = (uint32_t)e->H;
+      hdr->frameBytes = (uint32_t)frameBytes;
+      e->coopShmHandle = hMap;
+      e->coopShmView = view;
+      e->coopShmBytes = totalBytes;
+      e->coopShmName = directTarget;
+      e->coopFrameIdx = 0;
+      e->coopHelperActive = true;
+      e->nvOutMode = 4;
+      set_prop_bool(env, out, "ok", true); set_prop_bool(env, out, "nvencActive", e->nvencActive); set_prop_bool(env, out, "nvofActive", e->nvofActive);
+      return out;
+    }
     std::string drainErr;
     e->flushNvencAsync(false, drainErr);
     { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvThreadErr.clear(); e->nvBytesWritten = 0; e->nvEncodeMs = 0.0; e->readMs = 0.0; }
@@ -4191,6 +4379,156 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
   return out;
 }
 
+static napi_value js_truncateSegment(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value args[2];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 2 ? find_engine(env, args[0]) : nullptr;
+  int32_t newFrames = 0;
+  if (!e || p_get_value_int32(env, args[1], &newFrames) != 0 || newFrames <= 0) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "invalid truncateSegment args"); return out;
+  }
+  int curTotal = e->totalFrames.load(std::memory_order_acquire);
+  if (newFrames < curTotal) {
+    e->totalFrames.store(newFrames, std::memory_order_release);
+    if (e->coopHelperActive && e->coopShmView) {
+      auto* hdr = reinterpret_cast<Engine::CoopShmHeader*>(e->coopShmView);
+      InterlockedExchange(&hdr->totalFrames, newFrames);
+    }
+  }
+  set_prop_bool(env, out, "ok", true);
+  set_prop_int(env, out, "totalFrames", e->totalFrames.load(std::memory_order_acquire));
+  return out;
+}
+
+static napi_value js_finishCoopChunk(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->coopHelperActive) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "coop helper not active"); return out;
+  }
+  if (e->gpuThreadStarted) e->drainGpuThread();
+  if (e->gpuFatal.load(std::memory_order_acquire)) {
+    std::string gErr; { std::lock_guard<std::mutex> lk(e->gpuMtx); gErr = e->gpuErr; }
+    e->closeCoopHelper(true);
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", gErr.c_str()); return out;
+  }
+  std::string name = e->coopShmName;
+  int frames = e->framesEncoded;
+  e->publishCoopHelperShm();
+  set_prop_bool(env, out, "ok", true);
+  set_prop_int(env, out, "frames", frames);
+  set_prop_str(env, out, "shmName", name.c_str());
+  return out;
+}
+
+static napi_value js_openCoopInput(napi_env env, napi_callback_info info) {
+  size_t argc = 3; napi_value args[3];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 3 ? find_engine(env, args[0]) : nullptr;
+  std::string shmName = argc >= 2 ? get_utf8_arg(env, args[1]) : "";
+  int32_t expectedFrames = 0;
+  if (!e || !e->nvencActive || shmName.empty() || p_get_value_int32(env, args[2], &expectedFrames) != 0 || expectedFrames <= 0) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "invalid openCoopInput args"); return out;
+  }
+  if (e->gpuThreadStarted) e->drainGpuThread();
+  if (e->gpuFatal.load(std::memory_order_acquire)) {
+    std::string gErr; { std::lock_guard<std::mutex> lk(e->gpuMtx); gErr = e->gpuErr; }
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", gErr.c_str()); return out;
+  }
+  e->closeCoopInput();
+  std::string stgErr;
+  if (!e->ensureCoopUploadStg(stgErr)) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", stgErr.c_str()); return out;
+  }
+  const size_t frameBytes = (size_t)e->W * (size_t)e->H * 3u / 2u;
+  const size_t totalBytes = Engine::COOP_HDR_BYTES + (size_t)expectedFrames * frameBytes;
+  std::wstring wName = utf8_to_wide(shmName);
+  HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, wName.c_str());
+  if (!hMap) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "OpenFileMappingW failed for coop input SHM"); return out;
+  }
+  const uint8_t* view = static_cast<const uint8_t*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, totalBytes));
+  if (!view) {
+    CloseHandle(hMap);
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "MapViewOfFile failed for coop input SHM"); return out;
+  }
+  e->coopInShmHandle = hMap;
+  e->coopInShmView = view;
+  e->coopInShmBytes = totalBytes;
+  e->coopInExpected = expectedFrames;
+  e->coopInFed = 0;
+  set_prop_bool(env, out, "ok", true);
+  return out;
+}
+
+static napi_value js_feedCoopAvailable(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  napi_value out; p_create_object(env, &out);
+  Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
+  if (!e || !e->nvencActive || !e->coopInShmView || !e->coopUploadStg) {
+    set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "coop input not open"); return out;
+  }
+  const auto* hdr = reinterpret_cast<const Engine::CoopShmHeader*>(e->coopInShmView);
+  const LONG aborted = *(const volatile LONG*)&hdr->aborted;
+  const LONG ready = *(const volatile LONG*)&hdr->framesReady;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (aborted) {
+    set_prop_bool(env, out, "ok", false); set_prop_bool(env, out, "aborted", true); set_prop_str(env, out, "error", "coop helper aborted"); return out;
+  }
+  const size_t frameBytes = (size_t)e->W * (size_t)e->H * 3u / 2u;
+  const int uvH = e->H / 2;
+  std::string errOut;
+  while (e->coopInFed < e->coopInExpected && e->coopInFed < (int)ready) {
+    int slot = e->acquireNvencSlot(errOut);
+    if (slot < 0) {
+      set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", errOut.c_str()); return out;
+    }
+    double t0 = now_ms();
+    D3D11_MAPPED_SUBRESOURCE ms = {};
+    HRESULT hr = e->ctx->Map(e->coopUploadStg, 0, D3D11_MAP_WRITE, 0, &ms);
+    if (FAILED(hr) || !ms.pData) {
+      { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvFreeSlots.push_back(slot); }
+      e->nvFreeCv.notify_all();
+      set_prop_bool(env, out, "ok", false); set_prop_str(env, out, "error", "Map failed for coopUploadStg"); return out;
+    }
+    const uint8_t* srcY = e->coopInShmView + Engine::COOP_HDR_BYTES + (size_t)e->coopInFed * frameBytes;
+    const uint8_t* srcUV = srcY + (size_t)e->W * (size_t)e->H;
+    uint8_t* dst = static_cast<uint8_t*>(ms.pData);
+    const size_t pitch = (size_t)ms.RowPitch;
+    if (pitch == (size_t)e->W) {
+      memcpy(dst, srcY, frameBytes);
+    } else {
+      for (int y = 0; y < e->H; y++) memcpy(dst + (size_t)y * pitch, srcY + (size_t)y * (size_t)e->W, (size_t)e->W);
+      uint8_t* dstUV = dst + (size_t)e->H * pitch;
+      for (int y = 0; y < uvH; y++) memcpy(dstUV + (size_t)y * pitch, srcUV + (size_t)y * (size_t)e->W, (size_t)e->W);
+    }
+    e->ctx->Unmap(e->coopUploadStg, 0);
+    e->ctx->CopyResource(e->nvTex[slot], e->coopUploadStg);
+    uint64_t nvFv = e->signalNvSlotReady(slot);
+    e->enqueueNvencSlot(slot, e->nvFrameIdx++, t0, nvFv);
+    e->framesEncoded++;
+    e->framesAccepted++;
+    e->coopInFed++;
+  }
+  set_prop_bool(env, out, "ok", true);
+  set_prop_int(env, out, "fed", e->coopInFed);
+  set_prop_bool(env, out, "done", e->coopInFed >= e->coopInExpected);
+  return out;
+}
+
+static napi_value js_closeCoopInput(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value args[1];
+  p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  Engine* e = argc >= 1 ? find_engine(env, args[0]) : nullptr;
+  if (e) e->closeCoopInput();
+  napi_value undef; p_get_undefined(env, &undef); return undef;
+}
+
 static napi_value js_readYuvFrame(napi_env env, napi_callback_info info) {
   size_t argc = 3; napi_value args[3];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
@@ -4629,6 +4967,11 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
   export_fn(env, exports, "updateNativeVideoRect", js_updateNativeVideoRect);
   export_fn(env, exports, "closeNativeVideo", js_closeNativeVideo);
   export_fn(env, exports, "setSegmentTimes", js_setSegmentTimes);
+  export_fn(env, exports, "truncateSegment", js_truncateSegment);
+  export_fn(env, exports, "finishCoopChunk", js_finishCoopChunk);
+  export_fn(env, exports, "openCoopInput", js_openCoopInput);
+  export_fn(env, exports, "feedCoopAvailable", js_feedCoopAvailable);
+  export_fn(env, exports, "closeCoopInput", js_closeCoopInput);
   return exports;
 }
 

@@ -652,6 +652,64 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     if (typeof addon.closeNativeVideo === 'function') addon.closeNativeVideo(engineId);
   };
 
+  const truncateSegment = (newFrames) => {
+    const n = Number(newFrames) || 0;
+    if (!nvencActive || typeof addon.truncateSegment !== 'function' || n <= 0) {
+      return { ok: false, error: 'truncateSegment unavailable' };
+    }
+    const r = addon.truncateSegment(engineId, n);
+    if (r && r.ok) totalFrames = Number(r.totalFrames) || n;
+    return r || { ok: false, error: 'truncateSegment failed' };
+  };
+
+  const finishCoopChunk = () => {
+    cancelPoll();
+    drainTexReleases(true);
+    while (heldTextureCallbacks.length > 0) {
+      const fn = heldTextureCallbacks.shift();
+      try { fn(); } catch {}
+    }
+    const fRes = addon.finishCoopChunk(engineId);
+    releaseAllPaintTokens();
+    const st = addon.getStats(engineId);
+    return {
+      ok: Boolean(fRes && fRes.ok),
+      code: fRes && fRes.ok ? 0 : 1,
+      err: fRes && fRes.error ? String(fRes.error) : '',
+      error: fRes && fRes.error ? String(fRes.error) : '',
+      fatalError,
+      shmName: fRes && fRes.shmName ? String(fRes.shmName) : '',
+      frames: st.frames,
+      subframes: st.subframes,
+      paints: st.subframes,
+      rejectedStale: st.rejectedStale,
+      rewinds: st.rewinds,
+      markerDisagreements: st.markerDisagreements,
+      accumMs: st.accumMs,
+      readMs: st.readMs,
+      finalEpoch: st.finalEpoch,
+      gpuRenderer: st.gpuRenderer || gpuRenderer
+    };
+  };
+
+  const openCoopInput = (shmName, expectedFrames) => {
+    if (!nvencActive || typeof addon.openCoopInput !== 'function') {
+      return { ok: false, error: 'openCoopInput unavailable' };
+    }
+    return addon.openCoopInput(engineId, String(shmName || ''), Number(expectedFrames) || 0);
+  };
+
+  const feedCoopAvailable = () => {
+    if (!nvencActive || typeof addon.feedCoopAvailable !== 'function') {
+      return { ok: false, error: 'feedCoopAvailable unavailable' };
+    }
+    return addon.feedCoopAvailable(engineId);
+  };
+
+  const closeCoopInput = () => {
+    if (typeof addon.closeCoopInput === 'function') addon.closeCoopInput(engineId);
+  };
+
   return {
     gpuRenderer,
     nvencActive,
@@ -662,6 +720,11 @@ function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, pres
     beginSegment,
     processPaint,
     finishAsyncDrain,
+    truncateSegment,
+    finishCoopChunk,
+    openCoopInput,
+    feedCoopAvailable,
+    closeCoopInput,
     waitDrainIdle,
     abort,
     destroy

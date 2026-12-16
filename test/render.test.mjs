@@ -1425,4 +1425,40 @@ window.seek(0);
     assert.equal(sha256File(outNoCt2), hNoCt, 'compositeTransforms:false w=2 must match w=1 byte-for-byte on dom-motion');
     assert.notEqual(hNoCt, h1, 'default compositeTransforms:true must differ from compositeTransforms:false on animated DOM transforms');
   });
+
+  it('cooperative straggler rendering keeps byte-identical output across repeat runs and worker counts', async () => {
+    const coopHtml = path.join(tmpDir, 'coop-straggler.html');
+    fs.writeFileSync(coopHtml, `<!doctype html><html><body style="margin:0;background:#101820;overflow:hidden">
+      <div id="box" style="position:absolute;left:20px;top:40px;width:80px;height:80px;background:#e05a2b;border-radius:12px"></div>
+      <script>
+        const box = document.getElementById('box');
+        window.seek = (t) => {
+          if (t >= 2.0 && t < 4.0) {
+            const end = performance.now() + 22;
+            while (performance.now() < end) {}
+          }
+          const x = Math.round(20 + t * 35);
+          const y = Math.round(40 + Math.sin(t * 2) * 20);
+          box.style.left = x + 'px';
+          box.style.top = y + 'px';
+        };
+      </script></body></html>`);
+
+    const common = { entry: coopHtml, width: 320, height: 180, fps: 30, duration: 6, segmentSeconds: 2, preset: 'fast' };
+    const outW2 = path.join(tmpDir, 'coop-w2.mp4');
+    const outW4a = path.join(tmpDir, 'coop-w4a.mp4');
+    const outW4b = path.join(tmpDir, 'coop-w4b.mp4');
+    const resW2 = await render({ ...common, output: outW2, workers: 2 });
+    const resW4a = await render({ ...common, output: outW4a, workers: 4 });
+    const resW4b = await render({ ...common, output: outW4b, workers: 4 });
+
+    assert.equal(resW2.frames, 180);
+    assert.equal(resW4a.frames, 180);
+    assert.equal(resW4a.segments, 3);
+    const hW2 = sha256File(outW2);
+    const hW4a = sha256File(outW4a);
+    const hW4b = sha256File(outW4b);
+    assert.equal(hW4a, hW4b, 'coop straggler w=4 repeat must be byte-identical');
+    assert.equal(hW4a, hW2, 'coop straggler w=4 must match w=2 byte-for-byte');
+  });
 });

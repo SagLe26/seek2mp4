@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
-import { createSharedSchedule, shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -1070,5 +1070,59 @@ describe('resolvePaintRate (WebGL-gated multi-worker rule)', () => {
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '1921' }), 360);
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '360.5' }), 360);
     assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: 'abc' }), 360);
+  });
+});
+
+describe('selectCoopStealTarget (cooperative straggler scheduling)', () => {
+  it('picks the splittable candidate with largest estimated remaining capture time and splits at midpoint', () => {
+    const plan = selectCoopStealTarget([
+      { segIndex: 2, chunkId: 0, workerId: 1, startFrame: 0, endFrame: 120, doneFrames: 90, elapsedMs: 900, splittable: true },
+      { segIndex: 3, chunkId: 0, workerId: 3, startFrame: 0, endFrame: 120, doneFrames: 40, elapsedMs: 1600, recentMsPerFrame: 80, splittable: true },
+      { segIndex: 4, chunkId: 0, workerId: 0, startFrame: 0, endFrame: 120, doneFrames: 20, elapsedMs: 600, recentMsPerFrame: 30, splittable: true }
+    ]);
+    assert.ok(plan);
+    assert.equal(plan.segIndex, 3);
+    assert.equal(plan.chunkId, 0);
+    assert.equal(plan.victimWorkerId, 3);
+    assert.equal(plan.targetEndFrame, 80); // 40 + ceil(80/2)
+    assert.equal(plan.helperFrames, 40);
+    assert.equal(plan.estRemainingMs, 6400);
+  });
+
+  it('skips fast, unsplittable, or nearly-done chunks below frame/time thresholds', () => {
+    // Fast segment (2ms/f, 80 frames left = 160ms < 800ms) -> null
+    assert.equal(selectCoopStealTarget([
+      { segIndex: 0, chunkId: 0, workerId: 0, startFrame: 0, endFrame: 120, doneFrames: 40, elapsedMs: 80, recentMsPerFrame: 2, splittable: true }
+    ]), null);
+    // Moderate uniform tail (15ms/f, 40 frames left = 600ms < 800ms) -> null (avoids saturating uniform heavy pages)
+    assert.equal(selectCoopStealTarget([
+      { segIndex: 5, chunkId: 0, workerId: 1, startFrame: 0, endFrame: 120, doneFrames: 80, elapsedMs: 1200, recentMsPerFrame: 15, splittable: true }
+    ]), null);
+    // Too few remaining frames (7 < 8) even if slow -> null
+    assert.equal(selectCoopStealTarget([
+      { segIndex: 3, chunkId: 0, workerId: 3, startFrame: 0, endFrame: 120, doneFrames: 113, elapsedMs: 5000, recentMsPerFrame: 150, splittable: true }
+    ]), null);
+    // Unsplittable (already truncating / locked / done) -> null
+    assert.equal(selectCoopStealTarget([
+      { segIndex: 3, chunkId: 0, workerId: 3, startFrame: 0, endFrame: 120, doneFrames: 40, elapsedMs: 3200, recentMsPerFrame: 80, splittable: false }
+    ]), null);
+    // Not enough evidence yet (doneFrames < 4 and elapsedMs < minRemainingMs) -> null
+    assert.equal(selectCoopStealTarget([
+      { segIndex: 3, chunkId: 0, workerId: 3, startFrame: 0, endFrame: 120, doneFrames: 2, elapsedMs: 120, splittable: true }
+    ]), null);
+  });
+
+  it('supports splitting already-stolen sub-chunks with non-zero startFrame and breaks ties deterministically', () => {
+    const plan = selectCoopStealTarget([
+      { segIndex: 4, chunkId: 2, workerId: 2, startFrame: 60, endFrame: 120, doneFrames: 10, elapsedMs: 1000, recentMsPerFrame: 100, splittable: true },
+      { segIndex: 3, chunkId: 4, workerId: 1, startFrame: 80, endFrame: 120, doneFrames: 10, elapsedMs: 1000, recentMsPerFrame: 100, splittable: true },
+      { segIndex: 3, chunkId: 2, workerId: 3, startFrame: 60, endFrame: 120, doneFrames: 10, elapsedMs: 1000, recentMsPerFrame: 100, splittable: true }
+    ]);
+    assert.ok(plan);
+    // s3:c2 and s4:c2 tie at 5000ms -> smallest segIndex (3), then smallest chunkId (2)
+    assert.equal(plan.segIndex, 3);
+    assert.equal(plan.chunkId, 2);
+    assert.equal(plan.targetEndFrame, 95); // 60 + 10 + ceil(50/2)
+    assert.equal(plan.helperFrames, 25);
   });
 });
