@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
-import { createSharedSchedule, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, orderPendingSegments, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -1320,5 +1320,131 @@ describe('selectCoopStealTarget (cooperative straggler scheduling)', () => {
     assert.equal(plan.chunkId, 2);
     assert.equal(plan.targetEndFrame, 95); // 60 + 10 + ceil(50/2)
     assert.equal(plan.helperFrames, 25);
+  });
+});
+
+describe('orderPendingSegments (round 37 VT schedule order)', () => {
+  const segs = [0, 1, 2].map((index) => ({
+    index,
+    startFrame: index * 120,
+    frames: 120,
+    times: [],
+    outputPath: `seg-${index}.mp4`,
+    ffmpegArgs: []
+  }));
+
+  it('dispatches longest-FF segments first on single-wave non-streaming VT jobs', () => {
+    assert.deepEqual(
+      orderPendingSegments(segs, 4, { vtSchedEnabled: true, isVirtualTime: true, isStreaming: false }).map((s) => s.index),
+      [2, 1, 0]
+    );
+    assert.deepEqual(
+      orderPendingSegments(segs, 3, { vtSchedEnabled: true, isVirtualTime: true, isStreaming: false }).map((s) => s.index),
+      [2, 1, 0]
+    );
+  });
+
+  it('keeps strict ascending order on multi-wave VT, non-VT, streaming, or SEEK2MP4_VT_SCHED=0', () => {
+    assert.deepEqual(
+      orderPendingSegments(segs, 2, { vtSchedEnabled: true, isVirtualTime: true, isStreaming: false }).map((s) => s.index),
+      [0, 1, 2]
+    );
+    assert.deepEqual(
+      orderPendingSegments(segs, 4, { vtSchedEnabled: true, isVirtualTime: false, isStreaming: false }).map((s) => s.index),
+      [0, 1, 2]
+    );
+    assert.deepEqual(
+      orderPendingSegments(segs, 4, { vtSchedEnabled: true, isVirtualTime: true, isStreaming: true }).map((s) => s.index),
+      [0, 1, 2]
+    );
+    assert.deepEqual(
+      orderPendingSegments(segs, 4, { vtSchedEnabled: false, isVirtualTime: true, isStreaming: false }).map((s) => s.index),
+      [0, 1, 2]
+    );
+  });
+});
+
+describe('planVtSlotAssignments (round 37 warm VT continuation)', () => {
+  const segs3 = [
+    { index: 0, startStep: 0 },
+    { index: 1, startStep: 120 },
+    { index: 2, startStep: 240 }
+  ];
+
+  it('continues k -> k+1 at w=4 with 3 segments so all 3 start with 0 FF and only 1 slot reloads', () => {
+    const plan = planVtSlotAssignments([
+      { id: 0, samePage: true, isVt: true, vtLastFrame: 359, vtStepFps: 60 },
+      { id: 1, samePage: true, isVt: true, vtLastFrame: 239, vtStepFps: 60 },
+      { id: 2, samePage: true, isVt: true, vtLastFrame: 119, vtStepFps: 60 },
+      { id: 3, samePage: true, isVt: true, vtLastFrame: -1, vtStepFps: 0 }
+    ], segs3, 60);
+    assert.equal(plan.assignedSegBySlot.get(1), 2);
+    assert.equal(plan.assignedSegBySlot.get(2), 1);
+    assert.deepEqual([...plan.reloadSlotIds], [0]);
+    assert.deepEqual(plan.unassignedSegIndices, [0]);
+  });
+
+  it('continues s2 at w=2 with 3 segments while 1 slot reloads for s0 -> s1 (0 FF total)', () => {
+    const plan = planVtSlotAssignments([
+      { id: 0, samePage: true, isVt: true, vtLastFrame: 359, vtStepFps: 60 },
+      { id: 1, samePage: true, isVt: true, vtLastFrame: 239, vtStepFps: 60 }
+    ], segs3, 60);
+    assert.equal(plan.assignedSegBySlot.get(1), 2);
+    assert.deepEqual([...plan.reloadSlotIds], [0]);
+    assert.deepEqual(plan.unassignedSegIndices, [0, 1]);
+  });
+
+  it('preserves multi-wave balance on w=4 with 6 segments (maxPerWorker=2)', () => {
+    const segs6 = [0, 1, 2, 3, 4, 5].map((index) => ({ index, startStep: index * 120 }));
+    const plan = planVtSlotAssignments([
+      { id: 0, samePage: true, isVt: true, vtLastFrame: 239, vtStepFps: 60 },
+      { id: 1, samePage: true, isVt: true, vtLastFrame: 359, vtStepFps: 60 },
+      { id: 2, samePage: true, isVt: true, vtLastFrame: 479, vtStepFps: 60 },
+      { id: 3, samePage: true, isVt: true, vtLastFrame: 599, vtStepFps: 60 }
+    ], segs6, 60);
+    // w3->s5, w2->s4, w0->s2 (then continues seamlessly into s3), w1 reloads for s0->s1: <=2 segs/worker, 0 FF total
+    assert.equal(plan.assignedSegBySlot.get(3), 5);
+    assert.equal(plan.assignedSegBySlot.get(2), 4);
+    assert.equal(plan.assignedSegBySlot.get(0), 2);
+    assert.equal(plan.assignedSegBySlot.has(1), false);
+    assert.deepEqual([...plan.reloadSlotIds], [1]);
+    assert.deepEqual(plan.unassignedSegIndices, [0, 1, 3]);
+
+    // When w0 is already past s2 (e.g. at 719), both w0 and w1 reload so s0..s3 stay balanced across 2 fresh workers
+    const plan2 = planVtSlotAssignments([
+      { id: 0, samePage: true, isVt: true, vtLastFrame: 719, vtStepFps: 60 },
+      { id: 1, samePage: true, isVt: true, vtLastFrame: 359, vtStepFps: 60 },
+      { id: 2, samePage: true, isVt: true, vtLastFrame: 479, vtStepFps: 60 },
+      { id: 3, samePage: true, isVt: true, vtLastFrame: 599, vtStepFps: 60 }
+    ], segs6, 60);
+    assert.equal(plan2.assignedSegBySlot.get(3), 5);
+    assert.equal(plan2.assignedSegBySlot.get(2), 4);
+    assert.equal(plan2.assignedSegBySlot.has(1), false);
+    assert.deepEqual([...plan2.reloadSlotIds].sort(), [0, 1]);
+    assert.deepEqual(plan2.unassignedSegIndices, [0, 1, 2, 3]);
+  });
+
+  it('reloads stepped slots when stepFps changes', () => {
+    const plan = planVtSlotAssignments([
+      { id: 0, samePage: true, isVt: true, vtLastFrame: 119, vtStepFps: 60 },
+      { id: 1, samePage: true, isVt: true, vtLastFrame: -1, vtStepFps: 0 }
+    ], segs3, 120);
+    assert.equal(plan.assignedSegBySlot.size, 0);
+    assert.deepEqual([...plan.reloadSlotIds], [0]);
+  });
+});
+
+describe('createRunAheadController lockstepFirstFrame (round 37 VT startup safety)', () => {
+  it('holds effectiveInFlight=1 until frame 1 is acked, then opens to full maxInFlight', () => {
+    const ctrl = createRunAheadController({ maxInFlight: 3, initialEpoch: 0, lockstepFirstFrame: true });
+    assert.equal(ctrl.effectiveInFlight(), 1);
+    assert.equal(ctrl.canPipelineRaf(), false);
+    ctrl.onSent({ id: 1, idx: 0 });
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), false);
+    const ack1 = ctrl.onAck({ id: 1, epoch: 0 });
+    assert.equal(ack1.accepted, true);
+    assert.equal(ctrl.effectiveInFlight(), 3);
+    assert.equal(ctrl.canPipelineRaf(), true);
+    assert.equal(ctrl.canPump({ busy: false, canPaint: true, inRaf: true }), true);
   });
 });

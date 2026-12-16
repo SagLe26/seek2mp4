@@ -324,6 +324,7 @@ function install(win) {
   }
 
   const patchedMethods = [];
+  const patchedDescriptors = [];
   function patchProto(obj, key, wrapper) {
     if (!obj || typeof obj[key] !== 'function') return;
     const orig = obj[key];
@@ -342,6 +343,33 @@ function install(win) {
     });
   }
 
+  // Prevent libraries (e.g. Framer Motion) that anchor WAAPI animations via
+  // `animation.startTime = performance.now()` from unpausing against real-wall
+  // `document.timeline.currentTime` when the page has waited before rendering.
+  if (win.Animation && win.Animation.prototype) {
+    const startTimeDesc = Object.getOwnPropertyDescriptor(win.Animation.prototype, 'startTime');
+    if (startTimeDesc && typeof startTimeDesc.set === 'function' && startTimeDesc.configurable) {
+      patchedDescriptors.push([win.Animation.prototype, 'startTime', startTimeDesc]);
+      Object.defineProperty(win.Animation.prototype, 'startTime', {
+        configurable: true,
+        enumerable: startTimeDesc.enumerable,
+        get: startTimeDesc.get,
+        set(v) {
+          if (isVirtual() && typeof v === 'number' && Number.isFinite(v)) {
+            animBirthTime.set(this, v);
+            try {
+              if (this.playState !== 'paused') this.pause();
+              const rate = typeof this.playbackRate === 'number' ? this.playbackRate : 1;
+              this.currentTime = Math.max(0, (virtualNow - v) * rate);
+            } catch {}
+            return;
+          }
+          return startTimeDesc.set.call(this, v);
+        }
+      });
+    }
+  }
+
   // Capture CSS animationstart / transitionstart synchronously
   const onCssAnimStart = () => {
     if (isVirtual()) syncWaapi(virtualNow);
@@ -351,100 +379,323 @@ function install(win) {
 
   // 6. Fast-forward no-op terminal draw guard with automatic bypass
   let isFastForwarding = false;
+  let isFastForwardPathSafe = false;
   let noOpUnsafe = false;
   const allowNoOp = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_NOOP_FF !== '0');
   const allowSyncSeek = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VT_SYNC !== '0');
+  const allowFastFf = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VT_FAST_FF !== '0');
   const canvasClearedState = new WeakMap(); // ctx -> { cleared: boolean, draws: number }
+  let lastClearedCtx = null;
+  const c2dPendingStyle = new WeakMap(); // ctx -> { hasFill: boolean, fill: any, hasStroke: boolean, stroke: any }
+  let lastStyleCtx = null;
+  let lastStyleRec = null;
+  const dirtyC2dContexts = new Set();
+  const validStyleCache = new Set();
+  let origFillStyleSet = null;
+  let origStrokeStyleSet = null;
+
+  function getStyleRec(ctx, create) {
+    if (ctx === lastStyleCtx && lastStyleRec) return lastStyleRec;
+    let p = c2dPendingStyle.get(ctx);
+    if (!p && create) {
+      p = { hasFill: false, fill: undefined, hasStroke: false, stroke: undefined };
+      c2dPendingStyle.set(ctx, p);
+    }
+    if (p) { lastStyleCtx = ctx; lastStyleRec = p; }
+    return p;
+  }
+
+  // Strict guaranteed-valid CSS color / CanvasGradient / CanvasPattern fast-path check.
+  // Any string or value not matching these exact valid forms flushes pending state and delegates
+  // directly to Blink so invalid colors are ignored and normalized values match Chromium identically.
+  const VALID_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+  const VALID_RGB_RE = /^rgb\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*\)$/;
+  const VALID_RGBA_RE = /^rgba\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\)$/;
+  const VALID_HSL_RE = /^hsl\(\s*-?\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?%\s*,\s*\d+(?:\.\d+)?%\s*\)$/;
+  const VALID_HSLA_RE = /^hsla\(\s*-?\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?%\s*,\s*\d+(?:\.\d+)?%\s*,\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\)$/;
+
+  function isGuaranteedValidStyle(v) {
+    if (typeof v === 'string') {
+      if (v.length === 0) return false;
+      if (validStyleCache.has(v)) return true;
+      const c0 = v.charCodeAt(0);
+      let ok = false;
+      if (c0 === 0x23) ok = VALID_HEX_RE.test(v); // '#'
+      else if (c0 === 0x68) ok = VALID_HSL_RE.test(v) || VALID_HSLA_RE.test(v); // 'h'
+      else if (c0 === 0x72) ok = VALID_RGB_RE.test(v) || VALID_RGBA_RE.test(v); // 'r'
+      if (ok && validStyleCache.size < 2048) validStyleCache.add(v);
+      return ok;
+    }
+    if (v && typeof v === 'object') {
+      return Boolean(
+        (win.CanvasGradient && v instanceof win.CanvasGradient)
+        || (win.CanvasPattern && v instanceof win.CanvasPattern)
+      );
+    }
+    return false;
+  }
+
+  function flushC2dContext(ctx) {
+    const p = c2dPendingStyle.get(ctx);
+    if (!p) return;
+    if (p.hasFill && origFillStyleSet) {
+      p.hasFill = false;
+      try { origFillStyleSet.call(ctx, p.fill); } catch {}
+    }
+    if (p.hasStroke && origStrokeStyleSet) {
+      p.hasStroke = false;
+      try { origStrokeStyleSet.call(ctx, p.stroke); } catch {}
+    }
+    dirtyC2dContexts.delete(ctx);
+  }
+
+  function flushAllDeferredC2dStyles() {
+    if (dirtyC2dContexts.size === 0) return;
+    for (const ctx of dirtyC2dContexts) {
+      const p = c2dPendingStyle.get(ctx);
+      if (!p) continue;
+      if (p.hasFill && origFillStyleSet) {
+        p.hasFill = false;
+        try { origFillStyleSet.call(ctx, p.fill); } catch {}
+      }
+      if (p.hasStroke && origStrokeStyleSet) {
+        p.hasStroke = false;
+        try { origStrokeStyleSet.call(ctx, p.stroke); } catch {}
+      }
+    }
+    dirtyC2dContexts.clear();
+  }
+
+  function markNoOpUnsafe() {
+    if (!noOpUnsafe) {
+      noOpUnsafe = true;
+      flushAllDeferredC2dStyles();
+    }
+  }
 
   function noteCanvas2dDraw(ctx, isClear) {
     metrics.canvasDraws++;
     if (noOpUnsafe || !ctx) return;
+    if (ctx === lastClearedCtx) return;
     let st = canvasClearedState.get(ctx);
     if (!st) {
       st = { cleared: false, draws: 0 };
       canvasClearedState.set(ctx, st);
     }
+    if (st.cleared) {
+      lastClearedCtx = ctx;
+      return;
+    }
     if (isClear) {
       st.cleared = true;
+      lastClearedCtx = ctx;
     } else {
       st.draws++;
       // If a canvas draws across multiple frames without ever clearing (trail/accumulation), disable no-op
-      if (lastSteppedFrame >= 1 && !st.cleared && st.draws > 1) {
-        noOpUnsafe = true;
+      if (lastSteppedFrame >= 1 && st.draws > 1) {
+        markNoOpUnsafe();
       }
     }
   }
 
   if (win.CanvasRenderingContext2D) {
     const p2d = win.CanvasRenderingContext2D.prototype;
-    patchProto(p2d, 'clearRect', (orig) => function (...args) {
+    if (allowFastFf) {
+      const fillDesc = Object.getOwnPropertyDescriptor(p2d, 'fillStyle');
+      if (fillDesc && typeof fillDesc.get === 'function' && typeof fillDesc.set === 'function' && fillDesc.configurable) {
+        origFillStyleSet = fillDesc.set;
+        const origGet = fillDesc.get;
+        const origSet = fillDesc.set;
+        patchedDescriptors.push([p2d, 'fillStyle', fillDesc]);
+        Object.defineProperty(p2d, 'fillStyle', {
+          configurable: true,
+          enumerable: fillDesc.enumerable,
+          get() {
+            const p = c2dPendingStyle.get(this);
+            if (p && p.hasFill) {
+              p.hasFill = false;
+              origSet.call(this, p.fill);
+              if (!p.hasStroke) dirtyC2dContexts.delete(this);
+            }
+            return origGet.call(this);
+          },
+          set(v) {
+            if (isFastForwarding && allowNoOp && !noOpUnsafe && isGuaranteedValidStyle(v)) {
+              const p = getStyleRec(this, true);
+              p.fill = v;
+              p.hasFill = true;
+              dirtyC2dContexts.add(this);
+              return;
+            }
+            const p = getStyleRec(this, false);
+            if (p && p.hasFill) {
+              p.hasFill = false;
+              origSet.call(this, p.fill);
+              if (!p.hasStroke) dirtyC2dContexts.delete(this);
+            }
+            origSet.call(this, v);
+          }
+        });
+      }
+      const strokeDesc = Object.getOwnPropertyDescriptor(p2d, 'strokeStyle');
+      if (strokeDesc && typeof strokeDesc.get === 'function' && typeof strokeDesc.set === 'function' && strokeDesc.configurable) {
+        origStrokeStyleSet = strokeDesc.set;
+        const origGet = strokeDesc.get;
+        const origSet = strokeDesc.set;
+        patchedDescriptors.push([p2d, 'strokeStyle', strokeDesc]);
+        Object.defineProperty(p2d, 'strokeStyle', {
+          configurable: true,
+          enumerable: strokeDesc.enumerable,
+          get() {
+            const p = c2dPendingStyle.get(this);
+            if (p && p.hasStroke) {
+              p.hasStroke = false;
+              origSet.call(this, p.stroke);
+              if (!p.hasFill) dirtyC2dContexts.delete(this);
+            }
+            return origGet.call(this);
+          },
+          set(v) {
+            if (isFastForwarding && allowNoOp && !noOpUnsafe && isGuaranteedValidStyle(v)) {
+              const p = getStyleRec(this, true);
+              p.stroke = v;
+              p.hasStroke = true;
+              dirtyC2dContexts.add(this);
+              return;
+            }
+            const p = getStyleRec(this, false);
+            if (p && p.hasStroke) {
+              p.hasStroke = false;
+              origSet.call(this, p.stroke);
+              if (!p.hasFill) dirtyC2dContexts.delete(this);
+            }
+            origSet.call(this, v);
+          }
+        });
+      }
+      patchProto(p2d, 'save', (orig) => function () {
+        if (dirtyC2dContexts.size > 0) flushC2dContext(this);
+        return orig.call(this);
+      });
+      patchProto(p2d, 'restore', (orig) => function () {
+        if (dirtyC2dContexts.size > 0) {
+          const p = c2dPendingStyle.get(this);
+          if (p) {
+            p.hasFill = false;
+            p.hasStroke = false;
+            dirtyC2dContexts.delete(this);
+          }
+        }
+        return orig.call(this);
+      });
+      if (typeof p2d.reset === 'function') {
+        patchProto(p2d, 'reset', (orig) => function () {
+          if (dirtyC2dContexts.size > 0) {
+            const p = c2dPendingStyle.get(this);
+            if (p) {
+              p.hasFill = false;
+              p.hasStroke = false;
+              dirtyC2dContexts.delete(this);
+            }
+          }
+          return orig.call(this);
+        });
+      }
+    }
+    patchProto(p2d, 'clearRect', (orig) => function (x, y, w, h) {
       noteCanvas2dDraw(this, true);
       if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
-      return orig.apply(this, args);
+      return orig.call(this, x, y, w, h);
     });
     patchProto(p2d, 'fillRect', (orig) => function (x, y, w, h) {
       const c = this.canvas;
       const isFullClear = Boolean(c && x <= 0 && y <= 0 && w >= c.width && h >= c.height);
       noteCanvas2dDraw(this, isFullClear);
       if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
+      if (dirtyC2dContexts.size > 0) flushC2dContext(this);
       return orig.call(this, x, y, w, h);
     });
     for (const m of ['strokeRect', 'fill', 'stroke', 'fillText', 'strokeText']) {
-      patchProto(p2d, m, (orig) => function (...args) {
+      patchProto(p2d, m, (orig) => function () {
         noteCanvas2dDraw(this, false);
         if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
-        return orig.apply(this, args);
+        if (dirtyC2dContexts.size > 0) flushC2dContext(this);
+        return orig.apply(this, arguments);
       });
     }
-    patchProto(p2d, 'drawImage', (orig) => function (src, ...rest) {
+    patchProto(p2d, 'drawImage', (orig) => function (src) {
       noteCanvas2dDraw(this, false);
       if (src && (src instanceof win.HTMLCanvasElement || (win.OffscreenCanvas && src instanceof win.OffscreenCanvas))) {
-        noOpUnsafe = true;
+        markNoOpUnsafe();
       }
       if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
-      return orig.call(this, src, ...rest);
+      return orig.apply(this, arguments);
     });
-    patchProto(p2d, 'getImageData', (orig) => function (...args) {
-      noOpUnsafe = true;
-      return orig.apply(this, args);
+    patchProto(p2d, 'getImageData', (orig) => function () {
+      markNoOpUnsafe();
+      return orig.apply(this, arguments);
     });
+    if (allowFastFf) {
+      for (const m of ['clip', 'isPointInPath', 'isPointInStroke']) {
+        if (typeof p2d[m] === 'function') {
+          patchProto(p2d, m, (orig) => function () {
+            markNoOpUnsafe();
+            return orig.apply(this, arguments);
+          });
+        }
+      }
+      for (const m of ['beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'arcTo', 'rect', 'roundRect', 'ellipse', 'quadraticCurveTo', 'bezierCurveTo']) {
+        if (typeof p2d[m] === 'function') {
+          patchProto(p2d, m, (orig) => function () {
+            if (isFastForwardPathSafe && allowNoOp && !noOpUnsafe) {
+              if (this === lastClearedCtx) return;
+              const st = canvasClearedState.get(this);
+              if (st && st.cleared) { lastClearedCtx = this; return; }
+            }
+            return orig.apply(this, arguments);
+          });
+        }
+      }
+    }
   }
   if (win.HTMLCanvasElement) {
-    patchProto(win.HTMLCanvasElement.prototype, 'toDataURL', (orig) => function (...args) {
-      noOpUnsafe = true;
-      return orig.apply(this, args);
+    patchProto(win.HTMLCanvasElement.prototype, 'toDataURL', (orig) => function () {
+      markNoOpUnsafe();
+      return orig.apply(this, arguments);
     });
-    patchProto(win.HTMLCanvasElement.prototype, 'toBlob', (orig) => function (...args) {
-      noOpUnsafe = true;
-      return orig.apply(this, args);
+    patchProto(win.HTMLCanvasElement.prototype, 'toBlob', (orig) => function () {
+      markNoOpUnsafe();
+      return orig.apply(this, arguments);
     });
   }
 
   const currentFboMap = new WeakMap();
+  let anyFboBound = false;
   for (const ctorName of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
     const Ctor = win[ctorName];
     if (!Ctor || !Ctor.prototype) continue;
     const proto = Ctor.prototype;
     patchProto(proto, 'bindFramebuffer', (orig) => function (target, fb) {
+      if (fb) anyFboBound = true;
       currentFboMap.set(this, fb || null);
       return orig.call(this, target, fb);
     });
-    patchProto(proto, 'readPixels', (orig) => function (...args) {
-      noOpUnsafe = true;
-      return orig.apply(this, args);
+    patchProto(proto, 'readPixels', (orig) => function () {
+      markNoOpUnsafe();
+      return orig.apply(this, arguments);
     });
-    patchProto(proto, 'texImage2D', (orig) => function (...args) {
-      const last = args[args.length - 1];
+    patchProto(proto, 'texImage2D', (orig) => function () {
+      const last = arguments[arguments.length - 1];
       if (last && (last instanceof win.HTMLCanvasElement || (win.OffscreenCanvas && last instanceof win.OffscreenCanvas))) {
-        noOpUnsafe = true;
+        markNoOpUnsafe();
       }
-      return orig.apply(this, args);
+      return orig.apply(this, arguments);
     });
     for (const m of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clear']) {
-      patchProto(proto, m, (orig) => function (...args) {
+      patchProto(proto, m, (orig) => function () {
         metrics.webglDraws++;
-        if (isFastForwarding && allowNoOp && !noOpUnsafe && !currentFboMap.get(this)) return;
-        return orig.apply(this, args);
+        if (isFastForwarding && allowNoOp && !noOpUnsafe && (!anyFboBound || !currentFboMap.get(this))) return;
+        return orig.apply(this, arguments);
       });
     }
   }
@@ -567,10 +818,22 @@ function install(win) {
     if (framesToSkip > 0) {
       const ffStart = natives.perfNow();
       isFastForwarding = true;
-      for (let f = lastSteppedFrame + 1; f < targetFrame; f++) {
-        await stepSingleFrame(f, stepFps);
+      try {
+        const lastPathSafeFrame = targetFrame - 1;
+        for (let f = lastSteppedFrame + 1; f < targetFrame; f++) {
+          isFastForwardPathSafe = allowFastFf && f < lastPathSafeFrame;
+          if (allowFastFf && allowSyncSeek && !messageChannelUsed && !hasDueTimer((f / stepFps) * 1000)) {
+            const maybeP = stepSingleFrameSync(f, stepFps);
+            if (maybeP) await maybeP;
+          } else {
+            await stepSingleFrame(f, stepFps);
+          }
+        }
+      } finally {
+        isFastForwardPathSafe = false;
+        flushAllDeferredC2dStyles();
+        isFastForwarding = false;
       }
-      isFastForwarding = false;
       const ffMs = natives.perfNow() - ffStart;
       metrics.ffStats = {
         skippedFrames: framesToSkip,
@@ -672,10 +935,15 @@ function install(win) {
   function disarm() {
     active = false;
     pausedForReady = false;
+    flushAllDeferredC2dStyles();
     for (const [obj, key, orig] of patchedMethods) {
       try { obj[key] = orig; } catch {}
     }
     patchedMethods.length = 0;
+    for (const [obj, key, desc] of patchedDescriptors) {
+      try { Object.defineProperty(obj, key, desc); } catch {}
+    }
+    patchedDescriptors.length = 0;
     win.removeEventListener('animationstart', onCssAnimStart, true);
     win.removeEventListener('transitionstart', onCssAnimStart, true);
     flushQueuedToNative();

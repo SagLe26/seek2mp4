@@ -148,3 +148,112 @@ test('virtual-time: warm renderer re-renders the same page from t=0 (no rewind e
   assert.equal(sha256(warm1), sha256(cold), 'first warm render must match cold');
   assert.equal(sha256(warm2), sha256(cold), 'second warm render of the same page must match cold');
 });
+
+test('virtual-time: deferred Canvas 2D fillStyle/strokeStyle during fast-forward is semantically invisible', async () => {
+  const pagePath = path.join(tmpDir, 'c2d-deferred-style-semantics.html');
+  fs.writeFileSync(pagePath, `<!doctype html><html><head><style>
+* { margin: 0; padding: 0; }
+html, body { width: 320px; height: 180px; overflow: hidden; background: #000; }
+canvas { display: block; }
+</style></head><body>
+<canvas id="c" width="320" height="180"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const patCanvas = document.createElement('canvas');
+patCanvas.width = 4; patCanvas.height = 4;
+const pctx = patCanvas.getContext('2d');
+pctx.fillStyle = '#00ff00'; pctx.fillRect(0, 0, 4, 4);
+const grad = ctx.createLinearGradient(0, 0, 320, 0);
+grad.addColorStop(0, '#ff0000');
+grad.addColorStop(1, '#0000ff');
+const pat = ctx.createPattern(patCanvas, 'repeat');
+
+let frame = 0;
+let allOk = true;
+function check(cond) { if (!cond) allOk = false; }
+
+function tick() {
+  frame++;
+  ctx.clearRect(0, 0, 320, 180);
+  if (frame === 10) {
+    ctx.fillStyle = 'hsl(120, 100%, 50%)';
+    ctx.fillStyle = 'not-a-color';
+    ctx.fillStyle = 'rgb(1, 2%, 3)';
+    ctx.fillStyle = {};
+    check(ctx.fillStyle === '#00ff00');
+    ctx.strokeStyle = 'rgba(10, 20, 30, 0.5)';
+    ctx.strokeStyle = 'invalid';
+    check(ctx.strokeStyle === 'rgba(10, 20, 30, 0.5)');
+  } else if (frame === 20) {
+    ctx.fillStyle = '#123456';
+    ctx.strokeStyle = 'rgb(200, 100, 50)';
+    ctx.save();
+    ctx.fillStyle = 'hsl(0, 100%, 50%)';
+    ctx.fillStyle = 'bogus';
+    ctx.strokeStyle = '#abcdef';
+    check(ctx.fillStyle === '#ff0000');
+    check(ctx.strokeStyle === '#abcdef');
+    ctx.restore();
+    check(ctx.fillStyle === '#123456');
+    check(ctx.strokeStyle === '#c86432');
+  } else if (frame === 30) {
+    ctx.fillStyle = grad;
+    ctx.fillStyle = 'definitely-invalid';
+    check(ctx.fillStyle === grad);
+    ctx.strokeStyle = pat;
+    ctx.strokeStyle = null;
+    check(ctx.strokeStyle === pat);
+  } else if (frame === 40) {
+    ctx.fillStyle = 'rebeccapurple';
+    ctx.fillStyle = '#abc';
+    ctx.fillStyle = 'bad-val';
+    check(ctx.fillStyle === '#aabbcc');
+  } else if (frame === 120) {
+    // Last skipped frame before s1 (f=120 at 60fps): set deferred styles carried into f=120 (frame===121)
+    ctx.fillStyle = 'hsl(240, 100%, 50%)';
+    ctx.strokeStyle = 'rgb(255, 255, 0)';
+    ctx.fillRect(0, 0, 10, 10);
+  } else if (frame === 121) {
+    // Draw WITHOUT re-setting fillStyle/strokeStyle — must use styles deferred on frame 120!
+    ctx.fillRect(20, 20, 100, 100);
+    ctx.lineWidth = 8;
+    ctx.strokeRect(140, 20, 100, 100);
+    if (allOk) {
+      ctx.fillStyle = 'rgb(0, 255, 0)';
+      ctx.fillRect(50, 50, 120, 120);
+    } else {
+      ctx.fillStyle = 'rgb(255, 0, 0)';
+      ctx.fillRect(50, 50, 120, 120);
+    }
+  } else {
+    ctx.fillStyle = 'hsl(' + ((frame * 7) % 360) + ', 80%, 50%)';
+    ctx.fillRect(0, 0, 320, 180);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>`);
+
+  const outOn = path.join(tmpDir, 'c2d-ff-on.mp4');
+  const outOff = path.join(tmpDir, 'c2d-ff-off.mp4');
+  const prevFastFf = process.env.SEEK2MP4_VT_FAST_FF;
+  try {
+    delete process.env.SEEK2MP4_VT_FAST_FF;
+    await render({ entry: pagePath, output: outOn, width: 320, height: 180, fps: 60, duration: 4, subframes: 1, workers: 2 });
+    process.env.SEEK2MP4_VT_FAST_FF = '0';
+    await render({ entry: pagePath, output: outOff, width: 320, height: 180, fps: 60, duration: 4, subframes: 1, workers: 2 });
+  } finally {
+    if (prevFastFf === undefined) delete process.env.SEEK2MP4_VT_FAST_FF;
+    else process.env.SEEK2MP4_VT_FAST_FF = prevFastFf;
+  }
+
+  assert.equal(sha256(outOn), sha256(outOff), 'deferred fast-forward styles must produce byte-identical MP4 vs SEEK2MP4_VT_FAST_FF=0');
+  // Verify the green indicator appears at frame 120 (confirming all in-FF readback assertions passed)
+  const buf = execFileSync(ffmpegBin, [
+    '-v', 'error', '-i', outOn,
+    '-vf', 'format=rgb24,crop=1:1:100:100', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+  ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  const r120 = buf[120 * 3], g120 = buf[120 * 3 + 1], b120 = buf[120 * 3 + 2];
+  assert.ok(g120 > 200 && r120 < 50 && b120 < 50, `Expected green pass indicator at frame 120, got rgb(${r120},${g120},${b120})`);
+});

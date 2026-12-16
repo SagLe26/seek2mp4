@@ -992,6 +992,50 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
 - **Kiểm tra tự động:** **98/98 PASS** (`unit` + `virtual-time` + `render`, gồm 2 test mới: unit test bảo vệ nội dung mượt + cờ thoát `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0`, và test tích hợp 2 orb dao động `scale(0,6..1,1)` `w=1 == w=2` đã chứng minh FAIL trên HEAD `4adc5c1`: `a90ba0ff4f2f2c30 != e772ca6feb7c3191` và PASS trên bản mới), `scripts/ai-corpus.mjs` **9/9 PASS**, `npm pack --dry-run` sạch (46 file), 0 tiến trình `electron.exe` tồn dư.
 - **Kiểm lại của orchestrator sau vòng 36:** A/B xen kẽ `bench --warm 2` trên `motion-dom` 15 s (2 khối A/B/B/A, GPU nền ~30% do trình duyệt): bật guard `2,89–3,09 s`, tắt (`SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0`) `3,31–3,62 s`, tức khoảng **−12%**, hai khoảng không chồng nhau. Đã xem ảnh phóng to 4× (chữ hero `f60`, thẻ `f599`): không phân biệt được bằng mắt. Bộ test pass 98/98, không còn Electron sót lại.
 
+### Vòng 37 — Cắt đuôi fast-forward virtual-time trên trang AI đa worker (`c-threejs` −29,1%, `e-pixi` −23,2%, `g-canvas-particles` −14,5%, trùng byte 100% với HEAD)
+
+- **Profile `CrRendererMain` trong fast-forward 240 frame (`.tmp/r37/profile-ff-out.txt`, `.tmp/r37/ff-parts-out.txt`):**
+  - `g-canvas-particles` (41,2 ms ấm): `set fillStyle` chiếm **37,0 ms (71%)** do phân tích màu CSS cho `300 × 240 = 72.000` hạt; hoãn `fillStyle`/`strokeStyle` cắt xuống **11,5 ms (−72%)**, thêm bỏ qua lệnh dựng path (`beginPath`/`arc`/...) cắt xuống **4,9 ms (−88%)**.
+  - `c-threejs` (73,2 ms ấm): JS cảnh Three.js (`renderBufferDirect`, `setProgram`, `multiplyMatrices`, `updateMatrixWorld`) chiếm đa số; kể cả thử nghiệm không an toàn bỏ qua toàn bộ `gl.uniform*` cũng chỉ chạm trần **56,1 ms (−17,1 ms)**.
+  - `e-pixi` (60,3 ms ấm): biên dịch shader lần đầu (`getProgramParameter` **22,0 ms**) + `packAttributes` (**16,0 ms**) + `bufferSubData` (**12,5 ms**); kể cả bỏ qua không an toàn `bufferSubData` cũng chỉ chạm trần **42,2 ms (−18,1 ms)**.
+  - `240 × offsetHeight` và `240 × document.getAnimations()` mỗi loại chỉ tốn **0,1 ms** (giữ nguyên để bảo toàn ngữ nghĩa).
+- **Bước 1 — Các cơ chế đã đưa vào nhánh mặc định (trùng byte 100% với HEAD `a430f31`, giữ nguyên ranh giới GOP):**
+  1. **Tăng tốc fast-forward & an toàn VT (`electron/virtual-time.cjs`, `electron/worker.cjs`, `electron/preload.cjs`, cờ thoát `SEEK2MP4_VT_FAST_FF=0`):**
+     - Chạy bước đồng bộ `stepSingleFrameSync` trong vòng lặp `seekToAsync` khi `!messageChannelUsed && !hasDueTimer`.
+     - Hoãn gán `CanvasRenderingContext2D.prototype.fillStyle`/`strokeStyle` trong fast-forward (chỉ nhận chuỗi màu chắc chắn hợp lệ `#hex`/`rgb`/`rgba`/`hsl`/`hsla` có cache tối đa 2048 mục, `CanvasGradient`, `CanvasPattern`; mọi giá trị không hợp lệ đều xả đệm và uỷ thác về Blink để giữ nguyên hành vi bỏ qua màu lỗi và chuẩn hoá getter; xả khi đọc getter, `save()`, vẽ thật, `markNoOpUnsafe()`, kết thúc FF hoặc `disarm()`; xoá khi `restore()`/`reset()`).
+     - Bỏ qua các lệnh dựng path (`beginPath`, `arc`, `moveTo`, `lineTo`, ...) ở `f < targetFrame - 1` trên canvas đã xoá toàn khung, tự tắt khi gặp `clip`/`isPointInPath`/`isPointInStroke`.
+     - Ghim `Animation.prototype.startTime` theo `virtualNow` trong chế độ VT: sửa lỗi ẩn trên `b-react-framer` khi worker rảnh chờ > 1 s làm Framer Motion unpause WAAPI theo `document.timeline.currentTime` thực và làm hộp spring nhảy tức thời tại `f=60`.
+     - `lockstepFirstFrame` trên segment VT trong `createRunAheadController`: giữ `effectiveInFlight = 1` cho đến khi frame 1 (`id=1`) được ack rồi mới mở full `maxInFlight = 3`, chặn triệt để rewind khởi đoạn không thể khôi phục.
+     - Gộp `window.ready` + `__seek2mp4InstallAdapter` + `document.fonts.ready` + `__mk`/`__mk2` + `__seek2mp4SyncNativeVideoRect` thành 1 lượt `executeJavaScript` song song `wc.insertCSS`, đổi polling cài adapter từ `50 ms` sang backoff `2, 4, 8, 16, 32, 50 ms`, và bỏ `cleanupAdapter` dư thừa khi reload trang VT.
+  2. **Lập lịch nhận biết virtual-time (`src/pool.ts`, cờ thoát `SEEK2MP4_VT_SCHED=0`):**
+     - `orderPendingSegments`: phát segment có `startFrame` lớn nhất trước (`[s2, s1, s0]`) trên tác vụ VT 1 đợt không streaming (`segments.length <= workerCount`), giữ thứ tự tăng dần trên mọi trường hợp khác.
+     - `planVtSlotAssignments` + reload chọn lọc không chặn (`startSelectiveNavigate`): trên render ấm lặp lại cùng trang VT (kiểm tra `mtimeMs` với `file://` và khớp `stepFps`), nối tiếp trực tiếp worker vừa xong segment `k` (`vtLastFrame === seg.startStep - 1`) sang segment `k+1` với **0 ms reload và 0 frame fast-forward**, đồng thời giữ cân bằng đa đợt qua bất biến `unassignedEarlier <= otherSlots * ceil(N / W)`. Ở `w=4` (3 segment): cả 3 segment `s0/s1/s2` bắt đầu tại `t = 0 ms` (`ovh` giảm từ `100–126 ms` xuống `11–21 ms`), chỉ duy nhất worker thứ 4 đã ở cuối video reload ngầm để sẵn sàng cho lượt sau; ở `w=2` (3 segment): 1 worker nối tiếp `s2` tại `t = 0` (`0` FF), worker kia reload rồi chạy `s0 → s1` (`0` FF toàn bộ video). Đảm bảo `await pendingNavPromise` trước khi `runJob` kết thúc.
+- **Đo xen kẽ A/B/B/A ấm (1 warmup + 3 đo × 2 = 6 lượt/phía, 1080p60, so với worktree HEAD `a430f31`, `nvidia-smi` mỗi khối <= 20%):**
+  - **AI-VT `w=4` (mặc định, GPU 5%, `.tmp/r37/final-abba-clean.log` + kiểm lại sau bỏ `skipFirstVtReset` GPU 6% `.tmp/r37/final-p123-post-edit.log`):**
+    - `c-threejs` (6 s): **698 → 495 ms (−29,08%)**; kiểm lại sau bản cuối: **730 → 525 ms (−28,08%)**, `ovh` `s0/s1/s2` = `14/19/15 ms`.
+    - `e-pixi` (6 s): **825 → 634 ms (−23,15%)**; kiểm lại sau bản cuối: **804 → 755 ms (−6,09%)**, `ovh` `s0/s1/s2` = `24/16/16 ms`.
+    - `g-canvas-particles` (6 s): **560 → 479 ms (−14,46%)**; kiểm lại sau bản cuối: **549 → 482 ms (−12,20%)**, `ovh` `s0/s1/s2` = `11/12/12 ms`.
+    - `a-gsap` (6 s): **487 → 433 ms (−11,09%)**; kiểm lại sau bản cuối: **494 → 437 ms (−11,54%)**.
+    - `f-anime` (6 s): **495 → 478 ms (−3,43%)**; `b-react-framer` (6 s): **532 → 446 ms (−16,17%)**; `i-slides-timers` (6 s): **472 → 429 ms (−9,11%)**.
+  - **AI-VT `w=2` (GPU 16%, `.tmp/r37/final-abba-rest.log`):**
+    - `c-threejs`: **666 → 623 ms (−6,46%)**; `e-pixi`: **791 → 755 ms (−4,55%)**; `g-canvas-particles`: **560 → 542 ms (−3,21%)**; `a-gsap`: **520 → 520 ms (0,00%)**; `f-anime`: **518 → 528 ms (+1,93%)**; `b-react-framer`: **852 → 852 ms (0,00%)**; `i-slides-timers`: **531 → 538 ms (+1,32%)**.
+  - **Trang non-VT (`window.seek`, `.tmp/r37/final-abba-rest.log`):**
+    - `w=4` (GPU 7%): `dom-motion` (10 s) **775 → 767 ms (−1,03%)**; `webgl` (10 s) **1.249 → 1.256 ms (+0,56%)**; `canvas-reel` (15 s) **4.657 → 4.433 ms (−4,81%)**; `motion-dom` (15 s) **2.775 → 2.779 ms (+0,14%)**.
+    - `w=2` (GPU 5–6%): `dom-motion` **781 → 777 ms (−0,51%)**; `webgl` **1.148 → 1.139 ms (−0,78%)**; `canvas-reel` **5.918 → 5.962 ms (+0,74%)**; `motion-dom` (đo sạch GPU 5%) **3.985 → 4.008 ms (+0,58%)**.
+- **Trùng byte & tính tất định (`.tmp/r37/final-det.log`):**
+  - Lạnh `w1 == w2 == w4` (2 lượt/mức) & so với HEAD `a430f31`: **6/6 `EXACT`** trên cả 6 trang AI tất định (`a-gsap` `967131ae556d1640`, `b-react-framer` `cdcc2a0d36455bad`, `c-threejs` `e90ad7f54f965f84`, `f-anime` `07a6c11f07d03c63`, `g-canvas-particles` `ff859ebba258cc03`, `i-slides-timers` `782fe344426b9cf7`); `h-css-toggle` `EXACT` (`20158d1d718d076f`, `w1v2=inf dB`, `w1v4=inf dB`); `e-pixi` `w1v2=inf dB`, `w1v4=inf dB` (`101,57 dB` vs HEAD); `d-lottie` `72,19 dB` (dao động SVG sẵn có).
+  - Ấm nối tiếp 4 lượt liên tiếp ở cả `w=4` và `w=2`: **100% `EXACT==HEAD`** trên cả 7 trang (`a-gsap`, `b-react-framer`, `c-threejs`, `f-anime`, `g-canvas-particles`, `h-css-toggle`, `i-slides-timers`).
+  - Non-VT vs HEAD (`w=1` & `w=4`): `dom-motion` `7bac5c0275fd19d1` (`EXACT`), `webgl` `5b66be1dbdb1c6ec` (`EXACT`), `canvas-reel` `93e0eaf498ff5a82` (`EXACT`).
+- **Bước 2 — Thử nghiệm chia segment dồn đầu `(a)` (BỊ LOẠI, không đưa vào code):**
+  - Chứng minh vật lý trên HEAD `a430f31` (`w=1`, `.tmp/r37/psnr-proof.mjs`): chỉ dịch 1 frame GOP (`120` → `121`) ở NVENC mặc định `QP 11 P2` đã cho PSNR `55,23–56,97 dB` (trong khi `x264 --crf 0` lossless đạt `inf dB` trên `c-threejs`/`g-canvas-particles` và `110,26 dB` trên `e-pixi`).
+  - Thử nghiệm chia dồn đầu `w_i = 0,75 + 0,55·(1 - i/(N-1))^1,5` (`[156,114,90]` ở 6 s, `[150..86]` ở 15 s, `[160..92]` ở 30 s, `.tmp/r37/bench-step2.log`) trên nền Bước 1:
+    - `6 s w=2`: `c-threejs` **−2,9%** (không đạt `>= 5%`), `e-pixi` **−4,9%** (không đạt `>= 5%`), `g-canvas-particles` −6,6%.
+    - `6 s w=4`: `e-pixi` chậm đi **+5,4%** (`727 → 766 ms`, vi phạm `<= +2%`).
+    - `15 s`: đi ngang (`w=2`: −0,8% / +1,6% / −2,3%; `w=4`: 0,0% / 0,0% / −0,2%).
+    - `30 s w=4`: `c-threejs` chậm đi **+4,7%** (`2.860 → 2.993 ms`), `e-pixi` chậm nặng **+19,0%** (`3.285 → 3.909 ms`) do tổng tiền tố fast-forward của đợt 1 tăng +27%.
+  - Ngoài ra cũng bác bỏ: 4 segment đều `1,5 s` ở `w=4` (`c-threejs +4,0%`, `e-pixi +5,7%`, `g-canvas-particles +4,6%`, dung lượng DOM phình `a-gsap +6,69%`, `b-react-framer +16,89%`, `i-slides-timers +31,91%`), hạ `paintRate` ở `w=2`, cướp việc hợp tác VT (`outMode=4` chậm `a-gsap +19,8%`, `i-slides-timers +19,3%`), và bỏ qua `resetCompositorForNextSegment` trên `firstSegment` (gây flake rewind `step 140→138` trên `e-pixi` lạnh `w=4` trong khi chỉ tiết kiệm `0–3 ms` khi đã có nối tiếp ấm).
+- **Kiểm lại của orchestrator sau vòng 37:** A/B xen kẽ `bench --warm 3`, 4 worker, 6 s (GPU nền ~34% do trình duyệt), bật so với tắt (`SEEK2MP4_VT_FAST_FF=0 SEEK2MP4_VT_SCHED=0`): `c-threejs` `0,54–0,63` so với `0,70–0,72 s`, `e-pixi` `0,60–0,68` so với `0,72–0,75 s`, `g-canvas-particles` `0,47–0,48` so với `0,58–0,60 s`. Bộ test pass 106/106, không còn Electron sót lại. Đã xác nhận pool cố định kích thước theo renderer và so URL đầy đủ, nên chế độ worker ấm chạy tiếp segment k+1 không bị dùng nhầm khi đổi kích thước hay query.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1044,6 +1088,11 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
 | Hạ `paintRate = 240 Hz` cho toàn bộ trang `getContext('2d')` có chi phí không đáng kể | Gây trần nhịp `4,17 ms/frame` làm chậm nặng trang canvas nhẹ (A/B/B/A ấm `w=4`: `g-canvas-particles` **+14,04%**, `examples/canvas.html` **+24,42%**); chỉ nên cổng theo tín hiệu `canvas-to-canvas` (`drawImage`/`createPattern`) | 34 |
 | Hạ cấp 1 frame rồi promote lại (`repromote`) trên `--composite-transforms` giữ được độ nét chữ như hạ cấp vĩnh viễn | Làm `edge1-scale-text` tụt **`59,62 → 50,37 dB` (−9,25 dB)** và min **`44,02 → 38,21 dB` (−5,81 dB)**; chậm hơn phương án lọc nội dung mượt trên `motion-dom` (`3.037` vs `2.901 ms`) | 36 |
 | Đồng bộ rẻ trên `useSharedTexture: true` (WebGL/2D `1×1` readback, `wc.capturePage(1×1)` trước/sau frame, trì hoãn `tex.release()`, D3D11 `Flush + EventQuery`, `IDXGIKeyedMutex`) tái tạo được tính tất định của `offscreen: true` | Tất cả vẫn lệch `2/6`–`3/8` trên `m_s2_chart_noop`/`effects`; `capturePage(1×1)` mỗi frame tốn **+24–28%**; shared NT texture của Chromium (`MiscFlags=0x0802`) **không có `IDXGIKeyedMutex`** (`E_NOINTERFACE`) | 36 |
+| Chia video VT 6 s thành 4 segment đều (`1,5 s`) tận dụng worker thứ 4 sẽ nhanh hơn 3 segment ở `w=4` | Chậm hơn trên cả 3 trang mục tiêu (`c-threejs` **+4,0%**, `e-pixi` **+5,7%**, `g-canvas-particles` **+4,6%**) do tranh chấp GPU/CPU 4 worker + 270 frame FF ở `s3`, đồng thời làm phình dung lượng DOM (`a-gsap` **+6,69%**, `b-react-framer` **+16,89%**, `i-slides-timers` **+31,91%**) | 37 |
+| Hạ `paintRate` xuống `360 Hz` hoặc `240 Hz` ở `w=2` cho trang WebGL VT | `360 Hz` giúp `e-pixi` (−8,4%) nhưng làm chậm `c-threejs` (**+12,9%**) và `g-canvas-particles` (**+22,4%**); `240 Hz` làm chậm cả ba (+20% đến +73%) | 37 |
+| Bật cướp việc hợp tác (`outMode=4` CPU SHM) cho segment VT ngắn 200–350 ms | Làm chậm nặng `a-gsap` (**+19,8%**, `530→635 ms`), `i-slides-timers` (**+19,3%**, `534→637 ms`), `e-pixi` (`947→1.058 ms`), `c-threejs` (`815→823 ms`) vì reset/warmup helper + PCIe readback/upload tốn ~100–130 ms | 37 |
+| Bỏ qua `gl.uniform*` / `gl.bufferSubData` trong fast-forward WebGL cắt phần lớn chi phí FF của Three.js/PixiJS | Không an toàn (phá cache uniform của Three.js và cập nhật từng phần buffer của PixiJS) mà trần tối đa chỉ đạt **−17,1 ms** (`c-threejs`: `73,2→56,1 ms`) và **−18,1 ms** (`e-pixi`: `60,3→42,2 ms`) vì JS cảnh và biên dịch shader chiếm phần lớn | 37 |
+| Chia segment VT dồn đầu `(a)` (`[156,114,90]` ở 6 s, `[150..86]` ở 15 s, `[160..92]` ở 30 s) cải thiện tốc độ đa worker trên nền Bước 1 | Ở `6 s w=2` không đạt `>= 5%` (`c-threejs` −2,9%, `e-pixi` −4,9%); ở `6 s w=4` làm `e-pixi` chậm **+5,4%**; ở `30 s w=4` làm `c-threejs` chậm **+4,7%** và `e-pixi` chậm **+19,0%** (`3.285→3.909 ms`) do tổng tiền tố FF đợt 1 tăng +27% | 37 |
 
 ---
 
@@ -1194,6 +1243,8 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | `SEEK2MP4_CMAF_SEGMENT_SHM` | 1 SHM cho cả segment ở live fMP4 |
 | `SEEK2MP4_MULTI_PROCESS=0\|1` | Ép shared-host (`0`) hoặc multi-process (`1`); mặc định multi-process khi `workers >= 2` |
 | `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0` | Tắt miễn hạ cấp `maxScaleRatio` (`1,25×`) cho phần tử nội dung mượt trong `--composite-transforms` (quay lại hành vi hạ cấp như chữ/ảnh) |
+| `SEEK2MP4_VT_FAST_FF=0` | Tắt bước đồng bộ fast-forward VT và hoãn `fillStyle`/`strokeStyle`/path Canvas 2D trong fast-forward (trùng byte) |
+| `SEEK2MP4_VT_SCHED=0` | Tắt lập lịch nhận biết VT (nối tiếp worker ấm `k → k+1`, reload chọn lọc không chặn, và phát ngược `startFrame` cho tác vụ VT 1 đợt; trùng byte) |
 | `SEEK2MP4_MEM_METRICS=1` | Bật lại `app.getAppMetrics()` mỗi segment |
 
 ### 10.2. Đường đi của một frame hiện nay

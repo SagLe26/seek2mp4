@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
 import { electronDir, killProcessTree } from './env.js';
 import { defaultQpFor } from './qp.js';
@@ -181,6 +182,15 @@ interface WorkerSlot {
   exited: boolean;
   stderr: string;
   gpuRenderer: string;
+  loadedUrl: string;
+  loadedSeekMode: string;
+  loadedMtimeMs: number;
+  seekDriver: string;
+  vtStepped: boolean;
+  vtLastFrame: number;
+  vtStepFps: number;
+  navGenSent: number;
+  navGenDone: number;
   ffmpegPids: Set<number>;
   pendingSegs: Set<number>;
 }
@@ -324,6 +334,130 @@ export interface SharedSchedule {
  *     at reserveBytes (closeDirect = true); all later segments use the normal SHM/spill path and
  *     are appended in order after headEndOffset in finalizeDirectMp4().
  */
+export interface PendingOrderOptions {
+  vtSchedEnabled: boolean;
+  isVirtualTime: boolean;
+  isStreaming: boolean;
+}
+
+/**
+ * Orders unstarted segments for dispatch without changing GOP boundaries or output bytes.
+ * On single-wave virtual-time jobs (segments.length <= workerCount, non-streaming), dispatches
+ * highest-index (longest fast-forward) segments first so the earliest-ready worker overlaps its
+ * fast-forward with slower workers' boot/reload, while multi-wave jobs stay strictly ascending
+ * so no worker ever rewinds virtual time.
+ */
+export function orderPendingSegments(
+  segments: readonly SegmentJob[],
+  workerCount: number,
+  opts: PendingOrderOptions
+): SegmentJob[] {
+  const copy = [...segments];
+  if (
+    opts.vtSchedEnabled
+    && opts.isVirtualTime
+    && !opts.isStreaming
+    && copy.length >= 2
+    && copy.length <= workerCount
+  ) {
+    return copy.sort((a, b) => b.index - a.index);
+  }
+  return copy.sort((a, b) => a.index - b.index);
+}
+
+export interface VtSlotStateInput {
+  id: number;
+  samePage: boolean;
+  isVt: boolean;
+  vtLastFrame: number;
+  vtStepFps: number;
+}
+
+export interface VtSegmentInput {
+  index: number;
+  startStep: number;
+}
+
+export interface VtSlotPlan {
+  assignedSegBySlot: Map<number, number>;
+  reloadSlotIds: Set<number>;
+  unassignedSegIndices: number[];
+}
+
+/**
+ * Plans warm virtual-time worker reuse without changing GOP boundaries or output bytes.
+ * Matches workers already positioned at segment k's last frame (startStep - 1) directly to
+ * segment k+1 (zero reload, zero fast-forward), while preserving multi-wave balance via
+ * unassignedEarlier <= otherSlots * ceil(N / W) so no earlier segment is starved.
+ */
+export function planVtSlotAssignments(
+  slots: readonly VtSlotStateInput[],
+  segments: readonly VtSegmentInput[],
+  stepFps: number
+): VtSlotPlan {
+  const assignedSegBySlot = new Map<number, number>();
+  const reloadSlotIds = new Set<number>();
+  const N = segments.length;
+  const W = slots.length;
+  if (N === 0 || W === 0) {
+    return { assignedSegBySlot, reloadSlotIds, unassignedSegIndices: segments.map((s) => s.index) };
+  }
+
+  const ordered = [...segments].sort((a, b) => a.index - b.index);
+  const maxPerWorker = Math.ceil(N / W);
+  const assignedSegs = new Set<number>();
+  const usedSlots = new Set<number>();
+
+  // Pass 1: exact 0-FF continuation (slot.vtLastFrame === seg.startStep - 1), highest index first.
+  for (let pos = ordered.length - 1; pos >= 1; pos--) {
+    const seg = ordered[pos];
+    const cand = slots.find((s) =>
+      !usedSlots.has(s.id)
+      && s.samePage
+      && s.isVt
+      && s.vtStepFps === stepFps
+      && s.vtLastFrame >= 0
+      && s.vtLastFrame === seg.startStep - 1
+    );
+    if (!cand) continue;
+    let unassignedEarlier = 0;
+    for (let j = 0; j < pos; j++) {
+      if (!assignedSegs.has(ordered[j].index)) unassignedEarlier++;
+    }
+    const otherSlots = W - usedSlots.size - 1;
+    if (unassignedEarlier <= otherSlots * maxPerWorker) {
+      assignedSegBySlot.set(cand.id, seg.index);
+      assignedSegs.add(seg.index);
+      usedSlots.add(cand.id);
+    }
+  }
+
+  // Pass 2: every remaining stepped/off-page slot reloads; clean slots stay ready at frame -1.
+  for (const s of slots) {
+    if (usedSlots.has(s.id)) continue;
+    if (!s.samePage || (s.isVt && s.vtLastFrame >= 0)) {
+      reloadSlotIds.add(s.id);
+    }
+  }
+
+  const remaining = ordered.filter((seg) => !assignedSegs.has(seg.index));
+  const remainingWorkers = W - usedSlots.size;
+  const unassignedSegIndices = (remaining.length >= 2 && remaining.length <= remainingWorkers)
+    ? remaining.map((s) => s.index).reverse()
+    : remaining.map((s) => s.index);
+
+  return { assignedSegBySlot, reloadSlotIds, unassignedSegIndices };
+}
+
+function getUrlMtimeMs(url: string): number {
+  if (!url || !url.startsWith('file:')) return 0;
+  try {
+    return fs.statSync(fileURLToPath(url)).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
 export function createSharedSchedule(
   segments: SegmentJob[],
   workerCount: number,
@@ -379,6 +513,10 @@ interface ActiveJobState {
   activeWorkers: number;
   totalFrames: number;
   pendingQueue: SegmentJob[];
+  slotAssignedSeg: Map<number, SegmentJob>;
+  isVirtualTime: boolean | null;
+  queueOrdered: boolean;
+  pendingNavPromise: Promise<void> | null;
   directStream?: DirectStreamConfig;
   headSegSet: Set<number>;
   headFirstSegIndex: number;
@@ -453,6 +591,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     });
   };
 
+  const vtSchedEnabled = process.env.SEEK2MP4_VT_SCHED !== '0';
+  const poolStepFps = (Number(opts.fps) || 60) * Math.max(1, Number(opts.subframes) || 1);
+  const segStartStep = (seg: SegmentJob): number => (
+    seg.times.length > 0 ? Math.round(seg.times[0] * poolStepFps) : seg.startFrame
+  );
   const slots: WorkerSlot[] = [];
   const procs = new Set<ChildProcess>();
   let closed = false;
@@ -460,7 +603,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   let currentUrl = opts.url || '';
   let currentSeekMode = opts.seekMode || 'auto';
   let activeJob: ActiveJobState | null = null;
-  let navWaiters: Map<number, () => void> | null = null;
+  let poolNavGen = 0;
+  let navWaiters: Map<number, { navGen: number; resolve: () => void }> | null = null;
   let readyWaiters: Array<() => void> = [];
   let detectedGpuRenderer = '';
 
@@ -576,7 +720,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (navWaiters) {
       const nw = navWaiters;
       navWaiters = null;
-      for (const fn of nw.values()) { try { fn(); } catch {} }
+      for (const entry of nw.values()) { try { entry.resolve(); } catch {} }
     }
     hardCleanup();
   };
@@ -590,7 +734,37 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
   };
 
-  const takeNextJob = (job: ActiveJobState): SegmentJob | undefined => job.pendingQueue.shift();
+  const isSlotNavReady = (s: WorkerSlot): boolean => s.ready && Boolean(s.sock) && s.navGenDone === s.navGenSent;
+
+  const maybeInitJobVtState = (job: ActiveJobState, seekDriver: string) => {
+    if (job.queueOrdered) return;
+    const isVt = String(seekDriver || '').startsWith('virtual-time');
+    job.isVirtualTime = isVt;
+    job.queueOrdered = true;
+    job.pendingQueue = orderPendingSegments(job.pendingQueue, workerCount, {
+      vtSchedEnabled,
+      isVirtualTime: isVt,
+      isStreaming: job.directStream?.mode === 'fmp4-shm'
+    });
+  };
+
+  const takeNextJob = (job: ActiveJobState, slot: WorkerSlot): SegmentJob | undefined => {
+    const pinned = job.slotAssignedSeg.get(slot.id);
+    if (pinned) {
+      job.slotAssignedSeg.delete(slot.id);
+      return pinned;
+    }
+    if (!job.isVirtualTime || slot.vtLastFrame < 0) {
+      return job.pendingQueue.shift();
+    }
+    if (slot.vtStepFps !== poolStepFps) return undefined;
+    for (let i = 0; i < job.pendingQueue.length; i++) {
+      if (slot.vtLastFrame < segStartStep(job.pendingQueue[i])) {
+        return job.pendingQueue.splice(i, 1)[0];
+      }
+    }
+    return undefined;
+  };
 
   const isCoopJobActive = (job: ActiveJobState): boolean => {
     if (!job.coopAllowed) return false;
@@ -744,8 +918,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   };
 
   const dispatchNext = (slot: WorkerSlot) => {
-    if (closed || poolFatal || !activeJob || activeJob.settled || !slot.ready || !slot.sock || slot.busy) return;
-    const seg = takeNextJob(activeJob);
+    if (closed || poolFatal || !activeJob || activeJob.settled || !isSlotNavReady(slot) || slot.busy) return;
+    maybeInitJobVtState(activeJob, slot.seekDriver);
+    const seg = takeNextJob(activeJob, slot);
     if (!seg) {
       if (isCoopJobActive(activeJob)) {
         requestCoopProbe(activeJob);
@@ -753,11 +928,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       }
       if (activeJob.shutdownWhenIdle) {
         slot.shuttingDown = true;
-        try { slot.sock.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+        try { slot.sock!.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
       }
       return;
     }
     slot.busy = true;
+    if (activeJob.isVirtualTime) slot.vtStepped = true;
     slot.pendingSegs.add(seg.index);
     const now = performance.now();
     const dispatchRel = Number((now - activeJob.jobStartMs).toFixed(2));
@@ -814,7 +990,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       directTarget = `${ds.shmPrefix}-s${seg.index}`;
       activeJob.segDirectTarget.set(seg.index, directTarget);
     }
-    slot.sock.write(
+    slot.sock!.write(
       JSON.stringify({
         type: 'segment',
         segIndex: seg.index,
@@ -894,6 +1070,13 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         if (ev.type === 'ready') {
           slot.ready = true;
           slot.coopSupported = Boolean(ev.coopSupported);
+          slot.seekDriver = String(ev.seekDriver || '');
+          slot.loadedUrl = currentUrl;
+          slot.loadedSeekMode = currentSeekMode;
+          slot.loadedMtimeMs = getUrlMtimeMs(currentUrl);
+          slot.vtStepped = false;
+          slot.vtLastFrame = -1;
+          slot.vtStepFps = 0;
           if (ev.gpuRenderer) {
             slot.gpuRenderer = String(ev.gpuRenderer);
             if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
@@ -904,14 +1087,26 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           slot.coopSupported = Boolean(ev.coopSupported);
         } else if (ev.type === 'navigated') {
           slot.coopSupported = Boolean(ev.coopSupported);
+          slot.seekDriver = String(ev.seekDriver || '');
           if (ev.gpuRenderer) {
             slot.gpuRenderer = String(ev.gpuRenderer);
             if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
           }
-          const fn = navWaiters?.get(targetId);
-          if (fn) {
+          const ackGen = typeof ev.navGen === 'number' ? ev.navGen : slot.navGenSent;
+          if (ackGen >= slot.navGenDone) slot.navGenDone = ackGen;
+          if (slot.navGenDone === slot.navGenSent && ev.reloaded !== false) {
+            slot.vtStepped = false;
+            slot.vtLastFrame = -1;
+            slot.vtStepFps = 0;
+            slot.loadedMtimeMs = getUrlMtimeMs(slot.loadedUrl);
+          }
+          const waiter = navWaiters?.get(targetId);
+          if (waiter && waiter.navGen <= ackGen) {
             navWaiters!.delete(targetId);
-            fn();
+            waiter.resolve();
+          }
+          if (activeJob && isSlotNavReady(slot)) {
+            dispatchNext(slot);
           }
         } else if (ev.type === 'ffmpeg' && typeof ev.pid === 'number') {
           slot.ffmpegPids.add(ev.pid);
@@ -1052,6 +1247,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             }
             activeJob.workerLastCapEndMs.set(targetId, capRel);
           }
+          if (typeof ev.vtLastFrame === 'number' && ev.vtLastFrame >= 0) {
+            slot.vtLastFrame = ev.vtLastFrame;
+            slot.vtStepFps = poolStepFps;
+            slot.vtStepped = true;
+          }
           slot.busy = false;
           dispatchNext(slot);
         } else if (ev.type === 'seg-chunk' && activeJob && activeJob.onLiveChunk && ev.chunk) {
@@ -1149,19 +1349,29 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             activeJob = null;
             finished.settled = true;
             finished.cleanupAbort();
-            if (finished.shutdownWhenIdle) {
-              for (const s of slots) {
-                s.shuttingDown = true;
-                try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+            const finishResolve = () => {
+              if (poolFatal) return;
+              if (finished.shutdownWhenIdle) {
+                for (const s of slots) {
+                  s.shuttingDown = true;
+                  try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
+                }
               }
+              finished.resolve({
+                stats: finished.results,
+                avccSegments: finished.avccSegments,
+                directSegments: finished.directSegments,
+                headLastSegIndex: finished.headLastSegIndex,
+                headEndOffset: finished.headEndOffset
+              });
+            };
+            if (finished.pendingNavPromise) {
+              finished.pendingNavPromise.then(finishResolve, (navErr) => {
+                finished.reject(navErr instanceof Error ? navErr : new Error(String(navErr)));
+              });
+            } else {
+              finishResolve();
             }
-            finished.resolve({
-              stats: finished.results,
-              avccSegments: finished.avccSegments,
-              directSegments: finished.directSegments,
-              headLastSegIndex: finished.headLastSegIndex,
-              headEndOffset: finished.headEndOffset
-            });
           }
         } else if (ev.type === 'error') {
           failPool(new Error(ev.message || `Worker ${targetId} failed`));
@@ -1248,7 +1458,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     for (const id of workerIds) {
       const slot: WorkerSlot = {
         id, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
-        exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
+        exited: false, stderr: '', gpuRenderer: '', loadedUrl: currentUrl, loadedSeekMode: currentSeekMode,
+        loadedMtimeMs: getUrlMtimeMs(currentUrl), seekDriver: '', vtStepped: false, vtLastFrame: -1, vtStepFps: 0,
+        navGenSent: 0, navGenDone: 0,
+        ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
       const earlySock = pendingAuthSockets.get(id);
@@ -1272,7 +1485,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       releaseCacheOnExit(proc, profile.lease);
       const slot: WorkerSlot = {
         id: i, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
-        exited: false, stderr: '', gpuRenderer: '', ffmpegPids: new Set(), pendingSegs: new Set()
+        exited: false, stderr: '', gpuRenderer: '', loadedUrl: currentUrl, loadedSeekMode: currentSeekMode,
+        loadedMtimeMs: getUrlMtimeMs(currentUrl), seekDriver: '', vtStepped: false, vtLastFrame: -1, vtStepFps: 0,
+        navGenSent: 0, navGenDone: 0,
+        ffmpegPids: new Set(), pendingSegs: new Set()
       };
       slots.push(slot);
       const earlySock = pendingAuthSockets.get(i);
@@ -1305,15 +1521,43 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     await waitAllReady();
     currentUrl = url;
     currentSeekMode = seekMode;
+    const navGen = ++poolNavGen;
     navWaiters = new Map();
     const promises: Promise<void>[] = [];
     for (const s of slots) {
-      promises.push(new Promise<void>((res) => navWaiters!.set(s.id, res)));
-      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode }) + '\n');
+      s.navGenSent = navGen;
+      s.loadedUrl = url;
+      s.loadedSeekMode = seekMode;
+      promises.push(new Promise<void>((res) => navWaiters!.set(s.id, { navGen, resolve: res })));
+      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode, navGen }) + '\n');
     }
     await Promise.all(promises);
     navWaiters = null;
     if (poolFatal) throw poolFatal;
+  };
+
+  const startSelectiveNavigate = async (
+    url: string,
+    seekMode: string,
+    reloadSlotIds: ReadonlySet<number>
+  ): Promise<{ wait: Promise<void> | null }> => {
+    await waitAllReady();
+    currentUrl = url;
+    currentSeekMode = seekMode;
+    const navGen = ++poolNavGen;
+    if (!navWaiters) navWaiters = new Map();
+    const promises: Promise<void>[] = [];
+    for (const s of slots) {
+      if (!reloadSlotIds.has(s.id)) continue;
+      const isSlotVt = s.seekDriver.startsWith('virtual-time');
+      s.navGenSent = navGen;
+      s.loadedUrl = url;
+      s.loadedSeekMode = seekMode;
+      promises.push(new Promise<void>((res) => navWaiters!.set(s.id, { navGen, resolve: res })));
+      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode, navGen, forceReload: isSlotVt }) + '\n');
+    }
+    if (promises.length === 0) return { wait: null };
+    return { wait: Promise.all(promises).then(() => undefined) };
   };
 
   const runJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
@@ -1325,16 +1569,52 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (jobOpts.signal?.aborted) throw new Error('Render aborted');
 
     const nextSeek = jobOpts.seekMode || 'auto';
-    if (jobOpts.url) {
-      await navigateAll(jobOpts.url, nextSeek);
-    }
-
+    let pendingNavPromise: Promise<void> | null = null;
+    const slotAssignedSeg = new Map<number, SegmentJob>();
     const totalFrames = jobOpts.segments.reduce((sum, s) => sum + s.frames, 0);
     const schedule = createSharedSchedule(
       jobOpts.segments,
       workerCount,
       jobOpts.directStream?.mode === 'direct-file'
     );
+    let initialQueue = schedule.pendingQueue;
+    let initialIsVt: boolean | null = null;
+    let initialQueueOrdered = false;
+
+    if (jobOpts.url) {
+      const urlMtimeMs = getUrlMtimeMs(jobOpts.url);
+      const allSamePage = slots.length > 0 && slots.every(
+        (s) => s.loadedUrl === jobOpts.url && s.loadedSeekMode === nextSeek && s.loadedMtimeMs === urlMtimeMs
+      );
+      const anySlotVt = slots.some((s) => s.seekDriver.startsWith('virtual-time'));
+      const isStreaming = jobOpts.directStream?.mode === 'fmp4-shm';
+      if (vtSchedEnabled && allSamePage && anySlotVt && !opts.atlas && !isStreaming) {
+        const plan = planVtSlotAssignments(
+          slots.map((s) => ({
+            id: s.id,
+            samePage: true,
+            isVt: s.seekDriver.startsWith('virtual-time'),
+            vtLastFrame: s.vtLastFrame,
+            vtStepFps: s.vtStepFps
+          })),
+          jobOpts.segments.map((seg) => ({ index: seg.index, startStep: segStartStep(seg) })),
+          poolStepFps
+        );
+        const segByIdx = new Map(jobOpts.segments.map((seg) => [seg.index, seg]));
+        for (const [slotId, segIdx] of plan.assignedSegBySlot.entries()) {
+          const seg = segByIdx.get(segIdx);
+          if (seg) slotAssignedSeg.set(slotId, seg);
+        }
+        initialQueue = plan.unassignedSegIndices
+          .map((idx) => segByIdx.get(idx))
+          .filter((seg): seg is SegmentJob => Boolean(seg));
+        initialIsVt = true;
+        initialQueueOrdered = true;
+        pendingNavPromise = (await startSelectiveNavigate(jobOpts.url, nextSeek, plan.reloadSlotIds)).wait;
+      } else {
+        await navigateAll(jobOpts.url, nextSeek);
+      }
+    }
 
     return await new Promise<PoolJobResult>((resolve, reject) => {
       const onAbort = () => failPool(new Error('Render aborted'));
@@ -1343,7 +1623,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         segments: jobOpts.segments,
         activeWorkers: Math.max(1, Math.min(workerCount, jobOpts.segments.length)),
         totalFrames,
-        pendingQueue: schedule.pendingQueue,
+        pendingQueue: initialQueue,
+        slotAssignedSeg,
+        isVirtualTime: initialIsVt,
+        queueOrdered: initialQueueOrdered,
+        pendingNavPromise,
         directStream: jobOpts.directStream,
         headSegSet: schedule.headSegSet,
         headFirstSegIndex: schedule.headFirstSegIndex,

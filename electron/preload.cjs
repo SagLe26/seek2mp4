@@ -119,6 +119,8 @@ const CLEAN_ACKS_PER_RECOVERY = 64;
 function createRunAheadController(opts = {}) {
   const maxInFlight = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(opts.maxInFlight) || DEFAULT_MAX_IN_FLIGHT));
   let epoch = (Number(opts.initialEpoch) || 0) & 0xf;
+  const lockstepFirstFrame = Boolean(opts.lockstepFirstFrame);
+  let firstFrameAcked = !lockstepFirstFrame;
   let awaitingPaint = false;
   let lastSentId = 0;
   let rewinds = 0;
@@ -128,7 +130,7 @@ function createRunAheadController(opts = {}) {
   let cleanAcksSinceRewind = 0;
   const inFlight = [];
 
-  const effectiveInFlight = () => (sameFrameRewinds >= 2 ? 1 : adaptiveCap);
+  const effectiveInFlight = () => ((sameFrameRewinds >= 2 || !firstFrameAcked) ? 1 : adaptiveCap);
 
   const assertBoundedFlight = () => {
     const cap = effectiveInFlight();
@@ -192,6 +194,7 @@ function createRunAheadController(opts = {}) {
     if (!msg || msg.epoch !== epoch) return { accepted: false, empty: inFlight.length === 0 };
     const pos = inFlight.findIndex((item) => item.id === msg.id);
     if (pos !== -1) inFlight.splice(pos, 1);
+    if (!firstFrameAcked && msg.id >= 1) firstFrameAcked = true;
     if (msg.id === lastSentId) awaitingPaint = false;
     if (msg.id > lastRewindId) sameFrameRewinds = 0;
     if (adaptiveCap < maxInFlight) {
@@ -269,7 +272,11 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let targetCount = times.length;
   let nextIdx = 0;
   let ackedIdx = 0;
-  const ctrl = createRunAheadController({ maxInFlight, initialEpoch: segCfg.initialEpoch });
+  const ctrl = createRunAheadController({
+    maxInFlight,
+    initialEpoch: segCfg.initialEpoch,
+    lockstepFirstFrame: Boolean(segCfg.lockstepFirstFrame)
+  });
   let busy = false;
   // When an async window.seek Promise resolves outside a rAF turn in pipelined mode,
   // let the next BeginMainFrame paint that state before mutating the DOM for idx + 1.
@@ -414,7 +421,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
           producerMs: now - tStart,
           rewinds: ctrl.rewinds,
           seekAvgMs: seekTotalMs / Math.max(1, targetCount),
-          actualSubframes: targetCount
+          actualSubframes: targetCount,
+          vtLastFrame: (vtInst && vtInst.isActive()) ? vtInst.getMetrics().lastSteppedFrame : -1
         });
         return;
       }

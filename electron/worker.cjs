@@ -668,18 +668,10 @@ async function runWorkerSlot(slotId) {
     setPaintRateFast(computePaintRate());
     if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
     pageSeekModes.set(wc.id, currentSeekMode);
-    await wc.loadURL(targetUrl);
-    await wc.executeJavaScript(`(async () => {
-      if (window.ready && typeof window.ready.then === 'function') {
-        if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitReady === 'function') {
-          await window.__seek2mp4VT.awaitReady(window.ready);
-        } else {
-          await window.ready;
-        }
-      }
-      return 1;
-    })()`);
-
+    const css =
+      `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
+      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
       subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
@@ -687,14 +679,35 @@ async function runWorkerSlot(slotId) {
       width: W,
       height: H
     });
-    const tryInstallAdapter = () => wc.executeJavaScript(
-      'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
-    );
-    let adapter = await tryInstallAdapter();
+    await wc.loadURL(targetUrl);
+    const cssPromise = wc.insertCSS(css);
+    let adapter = await wc.executeJavaScript(`(async () => {
+      if (window.ready && typeof window.ready.then === 'function') {
+        if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitReady === 'function') {
+          await window.__seek2mp4VT.awaitReady(window.ready);
+        } else {
+          await window.ready;
+        }
+      }
+      const res = await window.__seek2mp4InstallAdapter(${adapterOpts});
+      if (res && res.installed) {
+        if (document.fonts && document.fonts.ready) await document.fonts.ready;
+        const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
+        const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
+        if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect();
+        res._finalized = true;
+      }
+      return res;
+    })()`);
     if (!adapter || !adapter.installed) {
+      const tryInstallAdapter = () => wc.executeJavaScript(
+        'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
+      );
       const deadline = Date.now() + SEEK_GRACE_MS;
+      let pollMs = 2;
       while ((!adapter || !adapter.installed) && Date.now() < deadline) {
-        await sleep(50);
+        await sleep(pollMs);
+        pollMs = Math.min(50, pollMs * 2);
         adapter = await tryInstallAdapter();
       }
     }
@@ -723,24 +736,20 @@ async function runWorkerSlot(slotId) {
 
     currentSeekDriver = (adapter && adapter.driver) ? String(adapter.driver) : 'window.seek';
 
-    await wc.executeJavaScript(`(async () => {
-      if (document.fonts && document.fonts.ready) {
-        await document.fonts.ready;
-      }
-      return 1;
-    })()`);
-
-    const css =
-      `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
-      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
-    await wc.insertCSS(css);
-    await wc.executeJavaScript(`(() => {
-      const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
-      const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
-      return 1;
-    })()`);
-    await wc.executeJavaScript(`(async () => { if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect(); return 1; })()`);
+    if (!adapter._finalized) {
+      await Promise.all([
+        cssPromise,
+        wc.executeJavaScript(`(async () => {
+          if (document.fonts && document.fonts.ready) await document.fonts.ready;
+          const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
+          const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
+          if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect();
+          return 1;
+        })()`)
+      ]);
+    } else {
+      await cssPromise;
+    }
   };
 
   let bootAccPromise = null;
@@ -1136,6 +1145,7 @@ async function runWorkerSlot(slotId) {
     chromeVersion: process.versions.chrome || '',
     gpuRenderer: loadInfo.gpuRenderer,
     coopSupported: isCoopSupported(),
+    seekDriver: currentSeekDriver || '',
     loadMs,
     memMB: workerMemMB()
   });
@@ -1201,25 +1211,36 @@ async function runWorkerSlot(slotId) {
     if (cmd.type === 'navigate') {
       const nextUrl = String(cmd.url || '');
       const nextSeekMode = String(cmd.seekMode || 'auto');
-      let needVtReload = false;
-      if (nextUrl && nextUrl === currentUrl && nextSeekMode === currentSeekMode && !atlas) {
+      let needVtReload = Boolean(cmd.forceReload);
+      if (!needVtReload && nextUrl && nextUrl === currentUrl && nextSeekMode === currentSeekMode && !atlas) {
         try {
           needVtReload = await wc.executeJavaScript(
             'Boolean(window.__seek2mp4VT && window.__seek2mp4VT.isActive() && window.__seek2mp4VT.getMetrics().lastSteppedFrame >= 0)'
           );
         } catch {}
       }
+      let didReload = false;
       if (nextUrl && (nextUrl !== currentUrl || nextSeekMode !== currentSeekMode || needVtReload)) {
-        try {
-          await src.webContents.executeJavaScript(atlas
-            ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
-            : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
-        } catch {}
+        if (atlas || currentSeekDriver !== 'virtual-time') {
+          try {
+            await src.webContents.executeJavaScript(atlas
+              ? '(window.__atlasCells || []).forEach((f) => { try { const w = f.contentWindow; w.__seek2mp4CleanupAdapter && w.__seek2mp4CleanupAdapter(); } catch {} })'
+              : 'window.__seek2mp4CleanupAdapter && window.__seek2mp4CleanupAdapter()').catch(() => {});
+          } catch {}
+        }
         if (nativeAcc && typeof nativeAcc.closeNativeVideo === 'function') nativeAcc.closeNativeVideo();
         await prepareSourcePage(nextUrl, nextSeekMode);
         segSeq = 0;
+        didReload = true;
       }
-      emit({ type: 'navigated', gpuRenderer: loadInfo.gpuRenderer, coopSupported: isCoopSupported() });
+      emit({
+        type: 'navigated',
+        gpuRenderer: loadInfo.gpuRenderer,
+        coopSupported: isCoopSupported(),
+        seekDriver: currentSeekDriver || '',
+        reloaded: didReload,
+        ...(typeof cmd.navGen === 'number' ? { navGen: cmd.navGen } : {})
+      });
       continue;
     }
     if (cmd.type === 'coop-chunk') {
@@ -1389,6 +1410,7 @@ async function runWorkerSlot(slotId) {
     }
 
     const firstSegment = segSeq === 0;
+    const isVtSegment = String(currentSeekDriver || '').startsWith('virtual-time');
     if (runTimes.length > 0) {
       await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
     }
@@ -1428,7 +1450,8 @@ async function runWorkerSlot(slotId) {
             frames: segFrames,
             maxInFlight: segMaxInFlight,
             initialEpoch: segEpoch,
-            nativeMode: Boolean(nativeAcc)
+            nativeMode: Boolean(nativeAcc),
+            lockstepFirstFrame: isVtSegment
           }) + ')'
         ),
         fatalPromise
@@ -1538,7 +1561,12 @@ async function runWorkerSlot(slotId) {
       frameMs: segFrameMs.slice()
     };
     pendingDrainMeta.set(drainEpoch, segMeta);
-    emit({ type: 'seg-captured', segIndex: cmd.segIndex, memMB: workerMemMB() });
+    emit({
+      type: 'seg-captured',
+      segIndex: cmd.segIndex,
+      memMB: workerMemMB(),
+      ...(typeof streamStats?.vtLastFrame === 'number' ? { vtLastFrame: streamStats.vtLastFrame } : {})
+    });
     if (earlyDrainResults.has(drainEpoch)) {
       const early = earlyDrainResults.get(drainEpoch);
       earlyDrainResults.delete(drainEpoch);

@@ -77,6 +77,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_COOP_STEAL=0` | Turn off cooperative straggler rendering (an idle worker draws the second half of a slow segment and feeds it to the same encoder; output bytes are unchanged). It is already off on virtual-time and canvas 2D pages |
 | `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0` | Disable the smooth-only exemption on `--composite-transforms`'s `1.25×` relative scale-up demotion guard (demotes smooth empty gradient/box-shadow/blur elements above `1.25×` promoted scale like text/sharp elements) |
 | `SEEK2MP4_VT_SYNC=0` | Always use the asynchronous virtual-time seek (one extra BeginMainFrame per frame). Escape hatch only: the synchronous path is byte-identical and up to 2x faster at 1 worker |
+| `SEEK2MP4_VT_FAST_FF=0` | Disable synchronous virtual-time fast-forward stepping and deferred Canvas 2D `fillStyle`/`strokeStyle` parsing/path skipping during fast-forward (output is byte-identical) |
+| `SEEK2MP4_VT_SCHED=0` | Disable virtual-time-aware scheduling (warm worker continuation from segment k to k+1, selective non-blocking reload, and longest-fast-forward-first dispatch on single-wave non-streaming VT jobs; output is byte-identical) |
 | `SEEK2MP4_NVENC_PRESET=p1..p7` | Override the NVENC preset level |
 | `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | NVENC tuning |
 | `SEEK2MP4_NVENC_ENGINES=<n>` | Override the detected NVENC engine count |
