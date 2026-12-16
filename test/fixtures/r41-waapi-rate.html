@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+.box { position: absolute; left: 40px; width: 60px; height: 50px; }
+#fast { top: 30px; background: #3b82f6; }
+#rev { top: 110px; background: #ef4444; }
+#start { top: 190px; background: #22c55e; }
+#delay { top: 270px; background: #f59e0b; }
+</style></head><body>
+<div id="fast" class="box"></div>
+<div id="rev" class="box"></div>
+<div id="start" class="box"></div>
+<div id="delay" class="box"></div>
+<script>
+const kf = [{ transform: 'translateX(0px)' }, { transform: 'translateX(480px)' }];
+const aFast = document.getElementById('fast').animate(kf, { duration: 4000, fill: 'forwards' });
+aFast.playbackRate = 2.0;
+const aRev = document.getElementById('rev').animate(kf, { duration: 2000, fill: 'both' });
+aRev.reverse();
+const aStart = document.getElementById('start').animate(kf, { duration: 1000, fill: 'both' });
+aStart.startTime = 500;
+const aDelay = document.getElementById('delay').animate(kf, { duration: 2000, delay: 500, fill: 'both' });
+aDelay.playbackRate = 2.0;
+</script></body></html>

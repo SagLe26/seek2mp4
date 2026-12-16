@@ -942,29 +942,57 @@ async function installSeekAdapter(opts = {}) {
     }
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const smilCols = typeof document.getElementsByTagNameNS === 'function'
+    ? [
+        document.getElementsByTagNameNS(SVG_NS, 'animate'),
+        document.getElementsByTagNameNS(SVG_NS, 'animateTransform'),
+        document.getElementsByTagNameNS(SVG_NS, 'animateMotion'),
+        document.getElementsByTagNameNS(SVG_NS, 'set'),
+        document.getElementsByTagNameNS(SVG_NS, 'animateColor')
+      ]
+    : [];
+  const hasSmilElements = () => smilCols.length === 5
+    && (smilCols[0].length | smilCols[1].length | smilCols[2].length | smilCols[3].length | smilCols[4].length) > 0;
+
+  const isDocTimelineAnim = (a) => Boolean(a && a.timeline === document.timeline);
   const videos = Array.from(document.querySelectorAll('video'));
-  const anims = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
+  const anims = typeof document.getAnimations === 'function'
+    ? document.getAnimations().filter(isDocTimelineAnim)
+    : [];
+  const hasSmil = hasSmilElements();
 
   // 4. Virtual-Time Stateful Driver (explicit --seek virtual-time, or auto when rAF/timers seen).
   if (vt && (mode === 'virtual-time' || mode === 'auto')) {
     const m = vt.getMetrics();
-    if (mode === 'auto' && m.errors.length > 0 && m.rafCalls === 0 && m.timerCalls === 0 && videos.length === 0 && anims.length === 0) {
+    if (mode === 'auto' && m.errors.length > 0 && m.rafCalls === 0 && m.timerCalls === 0 && videos.length === 0 && anims.length === 0 && !hasSmil) {
       throw new Error('Page JS error before animation started: ' + m.errors.join('; '));
     }
     if (mode === 'virtual-time' || m.rafCalls > 0 || m.timerCalls > 0) {
       vt.markBootstrapDone();
       const videoDrivers = videos.length > 0 ? await createVideoDrivers(videos) : [];
+      const seekVideos = (t) => {
+        if (videoDrivers.length === 1) {
+          const p = videoDrivers[0].seekTo(t);
+          return (p && typeof p.then === 'function') ? p : undefined;
+        }
+        let pending = null;
+        for (const d of videoDrivers) {
+          const p = d.seekTo(t);
+          if (p && typeof p.then === 'function') {
+            if (!pending) pending = [p];
+            else pending.push(p);
+          }
+        }
+        return pending ? Promise.all(pending) : undefined;
+      };
       window.seek = (t) => {
         const vtPromise = vt.seekTo(t, fps, subframes);
         if (videoDrivers.length === 0) return vtPromise;
-        return Promise.resolve(vtPromise).then(() => {
-          const pending = [];
-          for (const d of videoDrivers) {
-            const p = d.seekTo(t);
-            if (p && typeof p.then === 'function') pending.push(p);
-          }
-          return pending.length > 0 ? Promise.all(pending) : undefined;
-        });
+        if (vtPromise && typeof vtPromise.then === 'function') {
+          return vtPromise.then(() => seekVideos(t));
+        }
+        return seekVideos(t);
       };
       return {
         installed: true,
@@ -978,8 +1006,8 @@ async function installSeekAdapter(opts = {}) {
     }
   }
 
-  // 5. HTML5 <video> + Web Animations (WAAPI) auto-driver (no rAF and no timers).
-  if (mode === 'auto' && videos.length === 0 && anims.length === 0) {
+  // 5. HTML5 <video> + Web Animations (WAAPI) + SVG SMIL auto-driver (no rAF and no timers).
+  if (mode === 'auto' && videos.length === 0 && anims.length === 0 && !hasSmil) {
     if (allowStatic) {
       if (vt) vt.disarm();
       window.seek = () => {};
@@ -987,19 +1015,86 @@ async function installSeekAdapter(opts = {}) {
     }
     return { installed: false, driver: null, destroy: () => {} };
   }
+
+  // Snapshot WAAPI state before vt.disarm() so explicit startTime, currentTime,
+  // reverse(), and updatePlaybackRate() captured during page load are preserved.
+  const animMeta = new WeakMap();
+  const snapshotAnimMeta = (a) => {
+    const vtState = (vt && typeof vt.getWaapiState === 'function') ? vt.getWaapiState(a) : null;
+    const rate = (vtState && typeof vtState.effectivePlaybackRate === 'number' && Number.isFinite(vtState.effectivePlaybackRate))
+      ? vtState.effectivePlaybackRate
+      : (typeof a.playbackRate === 'number' && Number.isFinite(a.playbackRate) ? a.playbackRate : 1);
+    const explicitStart = (vtState && typeof vtState.explicitStartTime === 'number' && Number.isFinite(vtState.explicitStartTime))
+      ? vtState.explicitStartTime
+      : null;
+    let baseTime = 0;
+    if (vtState && typeof vtState.explicitCurrentTime === 'number' && Number.isFinite(vtState.explicitCurrentTime)) {
+      baseTime = vtState.explicitCurrentTime;
+    } else if (explicitStart === null && rate < 0 && typeof a.currentTime === 'number' && Number.isFinite(a.currentTime) && a.currentTime > 0) {
+      baseTime = a.currentTime;
+    }
+    const rec = { rate, explicitStart, baseTime };
+    animMeta.set(a, rec);
+    return rec;
+  };
+  for (const a of anims) {
+    try {
+      snapshotAnimMeta(a);
+      if (a.playState !== 'paused') a.pause();
+    } catch {}
+  }
+
   if (vt) vt.disarm();
 
   const videoDrivers = await createVideoDrivers(videos);
 
-  const syncAnimations = (tSec) => {
-    if (typeof document.getAnimations !== 'function') return;
-    const ms = (Number(tSec) || 0) * 1000;
-    for (const a of document.getAnimations()) {
+  const pausedSmilRoots = new WeakSet();
+  const syncSmil = (tSec) => {
+    if (!hasSmilElements()) return;
+    const sec = Math.max(0, Number(tSec) || 0);
+    const roots = new Set();
+    for (let i = 0; i < smilCols.length; i++) {
+      const col = smilCols[i];
+      for (let j = 0; j < col.length; j++) {
+        let cur = col[j] && col[j].ownerSVGElement;
+        while (cur) {
+          roots.add(cur);
+          cur = cur.ownerSVGElement;
+        }
+      }
+    }
+    for (const svg of roots) {
       try {
-        a.pause();
-        a.currentTime = ms;
+        if (typeof svg.pauseAnimations === 'function'
+          && (!pausedSmilRoots.has(svg) || (typeof svg.animationsPaused === 'function' && !svg.animationsPaused()))) {
+          svg.pauseAnimations();
+          pausedSmilRoots.add(svg);
+        }
+        if (typeof svg.setCurrentTime === 'function') {
+          svg.setCurrentTime(sec);
+        }
       } catch {}
     }
+  };
+  if (hasSmil) syncSmil(0);
+
+  const syncAnimations = (tSec) => {
+    if (typeof document.getAnimations === 'function') {
+      const ms = (Number(tSec) || 0) * 1000;
+      for (const a of document.getAnimations()) {
+        if (!isDocTimelineAnim(a)) continue;
+        try {
+          let meta = animMeta.get(a);
+          if (!meta) meta = snapshotAnimMeta(a);
+          if (a.playState !== 'paused') a.pause();
+          const ct = meta.explicitStart !== null
+            ? (ms - meta.explicitStart) * meta.rate
+            : meta.baseTime + ms * meta.rate;
+          a.currentTime = ct;
+        } catch {}
+      }
+    }
+    syncSmil(tSec);
   };
 
   window.seek = (t) => {
@@ -1030,7 +1125,9 @@ async function installSeekAdapter(opts = {}) {
   };
 
   const kinds = videoDrivers.map((d) => d.kind);
-  const driverName = kinds.length > 0 ? `media(${kinds.join(',')})` : 'waapi';
+  const driverName = kinds.length > 0
+    ? `media(${kinds.join(',')})`
+    : (anims.length > 0 && hasSmil ? 'waapi+smil' : (hasSmil ? 'smil' : 'waapi'));
   return {
     installed: true,
     driver: driverName,

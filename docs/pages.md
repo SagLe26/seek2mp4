@@ -14,7 +14,7 @@
 1. Define a global `window.seek(t)`, where `t` is the timestamp in seconds (`0 <= t < duration`).
 2. `window.seek(t)` must be a **pure function of `t`**: any timestamp, called in any order, must produce the same picture, because segments render in parallel across workers.
 3. `window.seek(t)` may be synchronous or return a `Promise`, which is awaited before the frame is captured.
-4. Optional `window.ready`: if it is a thenable, seek2mp4 awaits it before rendering. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited. `canvas.toBlob()`, `OffscreenCanvas.convertToBlob()`, and `requestIdleCallback()` inside `window.ready` are accelerated automatically without offscreen idle-task stalls.
+4. Optional `window.ready`: if it is a thenable, seek2mp4 awaits it before rendering. Use it when the page loads assets or defines `window.seek` asynchronously. `document.fonts.ready` is always awaited, and `<img loading="lazy">` elements already in the DOM at load time (or created during `window.ready`) are flipped to `loading="eager"` and `decode()`-awaited (with a 5 s bounded timeout so broken images cannot hang rendering; opt out via `SEEK2MP4_EAGER_IMAGES=0`). Images dynamically inserted with `loading="lazy"` or new `src` *during* capture frames are not retroactively awaited — preload them in `window.ready` or await `img.decode()` inside an `async window.seek(t)`. `canvas.toBlob()`, `OffscreenCanvas.convertToBlob()`, and `requestIdleCallback()` are accelerated both inside `window.ready` and during `window.seek(t)` without offscreen idle-task stalls.
 5. No DOM element IDs are required.
 
 ## Pages without `window.seek`
@@ -25,7 +25,8 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 - HyperFrames: `window.__hf.seek` / `window.seekTo`, or a composition's `window.__timelines` ([HyperFrames](#hyperframes));
 - virtual time, if the page calls `requestAnimationFrame`, `setTimeout`, or `setInterval` ([virtual time](#pages-without-windowseek-virtual-time));
 - HTML5 `<video>` elements, decoded sequentially on the GPU (native NVDEC on NVIDIA, WebCodecs otherwise);
-- CSS / Web Animations (WAAPI).
+- CSS / Web Animations (WAAPI), honoring `playbackRate` (including negative rates / `reverse()`), `startTime`, and `delay`, while leaving scroll-driven (`ScrollTimeline` / `ViewTimeline`) animations driven by scroll position;
+- SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`), including standalone SMIL pages, nested `<svg>` roots, and dynamically inserted `<svg>` elements.
 
 A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|virtual-time`.
 
@@ -37,7 +38,9 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 - `performance.now()`, `Date` (`new Date()`, `Date()`, `Date.now()`, preserving `Date.UTC`/`parse`/`instanceof`), `requestAnimationFrame` timestamps, `requestIdleCallback`, and `DocumentTimeline.prototype.currentTime` all advance in lockstep by `1000 / (fps * subframes)` ms per step.
 - `setTimeout` (`delay > 0`) and `setInterval` are queued on a virtual timer heap and fired in deadline order with microtask draining between callbacks (`setTimeout(fn, 0)` runs natively during page bootstrap so frameworks finish mounting).
 - `MessageChannel` macrotasks are yielded before paint when the page instantiates `MessageChannel` (e.g. React 19 Scheduler).
-- CSS animations/transitions and `Element.prototype.animate()` created during playback are tracked by birth time and seeked to `(t - birth) * playbackRate`.
+- CSS animations/transitions and `Element.prototype.animate()` on `document.timeline` are tracked by birth time and seeked to `(t - birth) * playbackRate` (including negative rates / `reverse()` and explicit `startTime`); CSS Scroll-Driven Animations (`animation-timeline: scroll()/view()`) are skipped so they stay driven by scroll position (both in `window.seek` and virtual-time modes).
+- SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`, including nested `<svg>` roots and elements added during playback) are paused and seeked via `setCurrentTime(t)` on every frame.
+- View Transitions (`document.startViewTransition()`) are supported: seek2mp4 isolates its internal frame markers (`#__mk` / `#__mk2`) from the root view-transition snapshot and hides marker pseudo-animations from `document.getAnimations()`.
 - `<video>` elements on virtual-time pages are seeked alongside virtual time using the existing GPU/WebCodecs video driver.
 - `document.hidden = false`, `document.visibilityState = 'visible'`, and a seeded PRNG (`sfc32` for `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, opt out via `SEEK2MP4_SEED_RANDOM=0`) are always active.
 
@@ -52,6 +55,8 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 
 **Limits:**
 - Time inside Web Workers / `OffscreenCanvas` workers and `AudioContext.currentTime` is not virtualized.
+- Transient `IntersectionObserver` / `ResizeObserver` callbacks triggered only during the fast-forward window before a parallel worker's segment starts are not fired during JS fast-forward (Blink only dispatches IO/RO notifications on rendering lifecycle frames). When a virtual-time page constructs an `IntersectionObserver` or `ResizeObserver` with `--workers > 1`, seek2mp4 emits a one-line warning on `stderr` and in `--stats`; pass `--workers 1` if observer-driven state diverges across workers.
+- `<video>` elements drawn onto a `<canvas>` (`ctx.drawImage(video)`) or WebGL texture (`texImage2D`) are not yet updated by the WebCodecs overlay driver (planned for the next round; standalone/DOM `<video>` playback works normally).
 - Parallel workers fast-forward from `t = 0` to their segment start `t0`. Terminal 2D/WebGL draws are skipped during fast-forward (~10–15 ms per second of skipped video); pixel read-back (`getImageData`, `readPixels`, `toDataURL`, `toBlob`), canvas-to-canvas draws, non-null WebGL framebuffers, or trail canvases that never clear automatically disable draw-skipping for correctness.
 - `Date.now()` returns integer milliseconds; with `--subframes > 1`, sub-millisecond steps may share an integer `Date.now()` value.
 - Stateful virtual-time pages cannot rewind; out-of-order rewinds fail loudly rather than rendering stale state.

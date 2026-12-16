@@ -1778,17 +1778,17 @@ describe('round 38: duration worker cap and GPU capabilities setup cache', () =>
       m.win.cancelIdleCallback(id3);
     }
 
-    // 4. Opt-out flags: toBlobFast=false delegates to native + idle pump; idlePump=false skips IPC; both false = untouched
+    // 4. Opt-out flags: toBlobFast=false delegates to native + idle pump; idlePump=false skips IPC; all false = untouched
     {
       const m1 = createMockWindow();
       const origToBlob = m1.win.HTMLCanvasElement.prototype.toBlob;
       const origRic = m1.win.requestIdleCallback;
-      installIdleFastPath(m1.win, { ipcRenderer: m1.ipcRenderer, toBlobFast: false, idlePump: false });
+      installIdleFastPath(m1.win, { ipcRenderer: m1.ipcRenderer, toBlobFast: false, idlePump: false, ricCapture: false });
       assert.equal(m1.win.HTMLCanvasElement.prototype.toBlob, origToBlob);
       assert.equal(m1.win.requestIdleCallback, origRic);
 
       const m2 = createMockWindow();
-      const h2 = installIdleFastPath(m2.win, { ipcRenderer: m2.ipcRenderer, toBlobFast: false, idlePump: true });
+      const h2 = installIdleFastPath(m2.win, { ipcRenderer: m2.ipcRenderer, toBlobFast: false, idlePump: true, ricCapture: false });
       const c2 = new m2.win.HTMLCanvasElement(16, 16);
       const b2 = await new Promise((r) => c2.toBlob(r, 'image/png'));
       assert.ok(Buffer.from(b2.parts[0]).toString().startsWith('native:'));
@@ -1796,5 +1796,104 @@ describe('round 38: duration worker cap and GPU capabilities setup cache', () =>
       assert.equal(h2.getStats().delegatedToBlobCount, 1);
       assert.deepEqual(m2.ipcCalls, [['sync', 'seek2mp4-idle-pump-start'], ['async', 'seek2mp4-idle-pump-stop']]);
     }
+
+    // 5. Capture-mode requestIdleCallback delivers deterministic macrotask & respects cancelIdleCallback + ricCapture=false
+    {
+      const m = createMockWindow();
+      const h = installIdleFastPath(m.win, { ipcRenderer: m.ipcRenderer, toBlobFast: false, idlePump: true, ricCapture: true });
+      h.stopPump();
+      let fired = null;
+      let cancelledFired = false;
+      const id1 = m.win.requestIdleCallback((dl) => {
+        fired = { didTimeout: dl.didTimeout, rem: dl.timeRemaining() };
+      });
+      const id2 = m.win.requestIdleCallback(() => { cancelledFired = true; });
+      m.win.cancelIdleCallback(id2);
+      assert.ok(id1 > 0 && id2 > 0);
+      assert.equal(m.pendingRics.size, 0, 'capture rIC must not delegate to native origRIC');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(fired, { didTimeout: false, rem: 16 });
+      assert.equal(cancelledFired, false);
+      assert.equal(h.getStats().captureRicCount, 2);
+
+      // ricCapture=false keeps native delegation after stopPump
+      const mOff = createMockWindow();
+      const hOff = installIdleFastPath(mOff.win, { ipcRenderer: mOff.ipcRenderer, toBlobFast: false, idlePump: true, ricCapture: false });
+      hOff.stopPump();
+      const id3 = mOff.win.requestIdleCallback(() => {});
+      assert.equal(mOff.pendingRics.has(id3), true, 'ricCapture=false must delegate to native origRIC');
+      mOff.win.cancelIdleCallback(id3);
+    }
+  });
+});
+
+describe('virtual-time round 41: ScrollTimeline skip, SMIL sync, observer tracking', () => {
+  it('skips non-document.timeline animations, syncs outer+nested SMIL SVG roots, and counts IO/RO', async () => {
+    const docTimeline = {};
+    const scrollTimeline = {};
+    const docAnim = { timeline: docTimeline, playState: 'running', playbackRate: 2, currentTime: 0, pause() { this.playState = 'paused'; } };
+    const scrollAnim = {
+      timeline: scrollTimeline,
+      playState: 'running',
+      playbackRate: 1,
+      pausedCalled: false,
+      pause() { this.pausedCalled = true; this.playState = 'paused'; },
+      set currentTime(_) { throw new TypeError('ScrollTimeline expects CSSNumericValue'); }
+    };
+    const outerSvg = { ownerSVGElement: null, paused: false, time: -1, pauseAnimations() { this.paused = true; }, animationsPaused() { return this.paused; }, setCurrentTime(t) { this.time = t; } };
+    const innerSvg = { ownerSVGElement: outerSvg, paused: false, time: -1, pauseAnimations() { this.paused = true; }, animationsPaused() { return this.paused; }, setCurrentTime(t) { this.time = t; } };
+    const smilEl = { ownerSVGElement: innerSvg };
+
+    class FakeIO { constructor(cb) { this.cb = cb; } }
+    class FakeRO { constructor(cb) { this.cb = cb; } }
+
+    const fakeWin = {
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn) => { return 1; },
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      performance: { now: () => 0 },
+      Date,
+      Math,
+      MessageChannel: class FakeMC { constructor() { this.port1 = { onmessage: null }; this.port2 = { postMessage: () => { setTimeout(() => { if (this.port1.onmessage) this.port1.onmessage(); }, 0); } }; } },
+      Document: { prototype: {} },
+      Element: { prototype: {} },
+      Animation: { prototype: {} },
+      IntersectionObserver: FakeIO,
+      ResizeObserver: FakeRO,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      document: {
+        timeline: docTimeline,
+        documentElement: { offsetHeight: 0 },
+        getAnimations: () => [docAnim, scrollAnim],
+        getElementsByTagNameNS: (_ns, tag) => (tag === 'animate' ? [smilEl] : [])
+      }
+    };
+
+    const vt = installVirtualTime(fakeWin);
+    const io = new fakeWin.IntersectionObserver(() => {});
+    const ro = new fakeWin.ResizeObserver(() => {});
+    assert.ok(io instanceof FakeIO);
+    assert.ok(ro instanceof FakeRO);
+    assert.equal(vt.getMetrics().intersectionObserverCalls, 1);
+    assert.equal(vt.getMetrics().resizeObserverCalls, 1);
+
+    // Step frame 0 and frame 30 (0.5 s at 60 fps)
+    await vt.seekTo(0, 60, 1);
+    await vt.seekTo(0.5, 60, 1);
+    assert.equal(scrollAnim.pausedCalled, false, 'ScrollTimeline animation must not be paused');
+    assert.equal(docAnim.playState, 'paused');
+    assert.equal(docAnim.currentTime, 1000, 'playbackRate=2 at 0.5s must be 1000ms');
+    assert.equal(outerSvg.paused, true);
+    assert.equal(innerSvg.paused, true);
+    assert.ok(Math.abs(outerSvg.time - 0.5) < 1e-6);
+    assert.ok(Math.abs(innerSvg.time - 0.5) < 1e-6);
+
+    vt.disarm();
+    assert.equal(fakeWin.IntersectionObserver, FakeIO);
+    assert.equal(fakeWin.ResizeObserver, FakeRO);
   });
 });

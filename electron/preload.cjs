@@ -100,6 +100,44 @@ if (typeof window !== 'undefined' && ipcRenderer) {
   watchCanvas2dProto(window.OffscreenCanvasRenderingContext2D);
 }
 
+// Track transferControlToOffscreen() so pipelined async seeks wait for GPU capture/ack
+// before invoking the next worker frame (a worker OffscreenCanvas submits its SurfaceLayer
+// directly to Viz, independently of main-thread BeginMainFrame Commit).
+let pageTransferredOffscreen = false;
+if (typeof window !== 'undefined' && window.HTMLCanvasElement && window.HTMLCanvasElement.prototype
+  && typeof window.HTMLCanvasElement.prototype.transferControlToOffscreen === 'function') {
+  const origTCO = window.HTMLCanvasElement.prototype.transferControlToOffscreen;
+  window.HTMLCanvasElement.prototype.transferControlToOffscreen = function transferControlToOffscreen() {
+    const off = origTCO.apply(this, arguments);
+    pageTransferredOffscreen = true;
+    return off;
+  };
+}
+
+// Hide internal #__mk / #__mk2 view-transition pseudo animations from document.getAnimations()
+// so pages and drivers never observe or mutate seek2mp4 marker animations during View Transitions.
+if (typeof window !== 'undefined' && window.Document && window.Document.prototype
+  && typeof window.Document.prototype.getAnimations === 'function') {
+  const origGetAnimations = window.Document.prototype.getAnimations;
+  window.Document.prototype.getAnimations = function getAnimations() {
+    const list = origGetAnimations.apply(this, arguments);
+    if (!Array.isArray(list) || list.length === 0) return list;
+    let hasInternal = false;
+    for (let i = 0; i < list.length; i++) {
+      const pe = list[i] && list[i].effect && list[i].effect.pseudoElement;
+      if (typeof pe === 'string' && pe.includes('__seek2mp4_mk')) {
+        hasInternal = true;
+        break;
+      }
+    }
+    if (!hasInternal) return list;
+    return list.filter((a) => {
+      const pe = a && a.effect && a.effect.pseudoElement;
+      return !(typeof pe === 'string' && pe.includes('__seek2mp4_mk'));
+    });
+  };
+}
+
 const idleFastPath = (hasElectron && typeof window !== 'undefined')
   ? require('./idle-fast-path.cjs').installIdleFastPath(window, { ipcRenderer })
   : null;
@@ -110,6 +148,9 @@ const nativeRAF = vtInst ? vtInst.natives.raf : ((cb) => requestAnimationFrame(c
 const nativePerfNow = vtInst ? vtInst.natives.perfNow : (() => performance.now());
 const nativeSetInterval = vtInst ? vtInst.natives.setInterval : ((fn, ms) => setInterval(fn, ms));
 const nativeClearInterval = vtInst ? vtInst.natives.clearInterval : ((id) => clearInterval(id));
+const nativeMessageChannel = (vtInst && vtInst.natives && vtInst.natives.MessageChannel)
+  ? vtInst.natives.MessageChannel
+  : (typeof MessageChannel === 'function' ? MessageChannel : null);
 
 // Production run-ahead & rewind state controller (pure & exported for unit testing).
 // Enforces: 0 <= inFlight <= effectiveInFlight <= maxInFlight, epoch monotonicity,
@@ -295,6 +336,23 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let pumpScheduled = false;
   let rafScheduled = false;
   let watchdogTimer = null;
+  let seenAsyncSeek = false;
+  let postCommitPending = false;
+  let turnMC = null;
+  const turnQueue = [];
+  const enqueueNativeMacrotask = (fn) => {
+    if (!nativeMessageChannel) return false;
+    if (!turnMC) {
+      turnMC = new nativeMessageChannel();
+      turnMC.port1.onmessage = () => {
+        const next = turnQueue.shift();
+        if (next) next();
+      };
+    }
+    turnQueue.push(fn);
+    turnMC.port2.postMessage(null);
+    return true;
+  };
   const tStart = nativePerfNow();
   let lastProgress = tStart;
   let lastAck = tStart;
@@ -351,17 +409,34 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const paintIdx = (idx, fromRaf) => {
     const a = nativePerfNow();
+    let sameRafTurn = Boolean(fromRaf);
+    let turnToken = null;
+    if (sameRafTurn && seenAsyncSeek) {
+      // Arm macrotask end-of-rAF sentinel BEFORE calling window.seek so it runs strictly AFTER
+      // all microtasks of this rAF turn drain (before Blink commits), yet strictly BEFORE any
+      // macrotask scheduled inside window.seek (e.g. MessageChannel / Worker / setTimeout).
+      turnToken = { active: true };
+      const tok = turnToken;
+      if (!enqueueNativeMacrotask(() => { tok.active = false; })) {
+        queueMicrotask(() => { tok.active = false; });
+      }
+    }
     const res = window.seek(times[idx]);
     if (res && typeof res.then === 'function') {
       const myEpoch = ctrl.epoch;
       busy = true;
       pendingSeek = { idx, startedAt: a };
-      let sameRafMicrotask = Boolean(fromRaf);
+      const wasFirstAsync = !seenAsyncSeek;
+      seenAsyncSeek = true;
+      if (sameRafTurn && wasFirstAsync) {
+        queueMicrotask(() => { sameRafTurn = false; });
+      }
       res.then(() => {
         seekTotalMs += nativePerfNow() - a;
         busy = false;
         if (finished || myEpoch !== ctrl.epoch) return;
-        if (!sameRafMicrotask && ctrl.canPipelineRaf()) skipNextRaf = true;
+        const stillSameRaf = sameRafTurn && (!turnToken || turnToken.active);
+        if (!stillSameRaf && ctrl.canPipelineRaf()) skipNextRaf = true;
         commitPaint(idx);
         nextIdx = idx + 1;
         lastProgress = nativePerfNow();
@@ -374,18 +449,52 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       });
-      if (sameRafMicrotask) queueMicrotask(() => { sameRafMicrotask = false; });
       return false;
     }
+    if (turnToken) turnToken.active = false;
     seekTotalMs += nativePerfNow() - a;
+    if (!fromRaf && ctrl.canPipelineRaf()) skipNextRaf = true;
     commitPaint(idx);
     return true;
+  };
+
+  const schedulePostCommitPump = () => {
+    if (postCommitPending || finished) return;
+    postCommitPending = true;
+    const run = () => {
+      postCommitPending = false;
+      if (finished || busy || skipNextRaf || !ctrl.canPipelineRaf()) return;
+      if (ctrl.canPump({ busy: false, canPaint: nextIdx < targetCount, inRaf: true })) {
+        try {
+          const sync = paintIdx(nextIdx, false);
+          if (sync) {
+            nextIdx++;
+            lastProgress = nativePerfNow();
+            ensureRaf();
+          }
+        } catch (err) {
+          finished = true;
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    };
+    if (!enqueueNativeMacrotask(run)) {
+      postCommitPending = false;
+      ensureRaf();
+    }
   };
 
   const cleanup = () => {
     if (watchdogTimer !== null) {
       nativeClearInterval(watchdogTimer);
       watchdogTimer = null;
+    }
+    turnQueue.length = 0;
+    postCommitPending = false;
+    if (turnMC) {
+      try { turnMC.port1.onmessage = null; turnMC.port1.close(); turnMC.port2.close(); } catch {}
+      turnMC = null;
     }
     ipcRenderer.removeListener('ctrl', onCtrl);
     if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
@@ -422,12 +531,16 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       if (msg.done) {
         finished = true;
         cleanup();
+        const vtMetrics = (vtInst && vtInst.isActive()) ? vtInst.getMetrics() : null;
         resolve({
           producerMs: now - tStart,
           rewinds: ctrl.rewinds,
           seekAvgMs: seekTotalMs / Math.max(1, targetCount),
           actualSubframes: targetCount,
-          vtLastFrame: (vtInst && vtInst.isActive()) ? vtInst.getMetrics().lastSteppedFrame : -1
+          vtLastFrame: vtMetrics ? vtMetrics.lastSteppedFrame : -1,
+          vtObservers: vtMetrics && (vtMetrics.intersectionObserverCalls > 0 || vtMetrics.resizeObserverCalls > 0)
+            ? { io: vtMetrics.intersectionObserverCalls, ro: vtMetrics.resizeObserverCalls }
+            : null
         });
         return;
       }
@@ -502,6 +615,10 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     const inRaf = fromImmediate !== true;
     if (skipNextRaf && inRaf) {
       skipNextRaf = false;
+      if (!pageTransferredOffscreen && ctrl.canPipelineRaf() && nextIdx < targetCount) {
+        schedulePostCommitPump();
+        return;
+      }
     } else if (ctrl.canPump({ busy, canPaint: nextIdx < targetCount, inRaf })) {
       try {
         const sync = paintIdx(nextIdx, inRaf);
@@ -544,6 +661,10 @@ if (typeof window !== 'undefined') {
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
   // frame drives the capture loop.
   if (window === window.top) {
+    window.__runSegment = runSegmentImpl;
+    window.__seek2mp4StopIdlePump = () => {
+      if (idleFastPath) idleFastPath.stopPump();
+    };
     window.__runSegment = runSegmentImpl;
     window.__seek2mp4ResetSegState = (segGen) => {
       curSegGen = Number(segGen) || 0;

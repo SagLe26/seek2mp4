@@ -267,6 +267,9 @@ function printStats(res: RenderResult): void {
   for (const l of formatPoolTelemetryLines(res.wallMs, poolStats)) {
     console.log(l);
   }
+  if (res.warnings && res.warnings.length > 0) {
+    for (const w of res.warnings) console.log(w);
+  }
 }
 
 async function main(): Promise<void> {
@@ -343,6 +346,9 @@ async function main(): Promise<void> {
     }
     const detachShutdown = process.env.SEEK2MP4_DETACH_EXIT !== '0';
     const res = opts.daemon ? await renderViaDaemon(opts) : await render({ ...opts, detachShutdown });
+    if (opts.daemon && res.warnings && res.warnings.length > 0) {
+      for (const w of res.warnings) process.stderr.write(w + '\n');
+    }
     const kb = (res.outputBytes / 1024).toFixed(1);
     const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
     const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';

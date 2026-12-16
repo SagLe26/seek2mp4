@@ -1,0 +1,28 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+::view-transition-old(card), ::view-transition-new(card) { animation-duration: 0.5s; animation-timing-function: linear; }
+#card { position: absolute; left: 40px; top: 130px; width: 120px; height: 120px; background: #ef4444; view-transition-name: card; }
+#card.moved { left: 460px; background: #22c55e; }
+#clean { position: absolute; left: 40px; top: 30px; width: 60px; height: 40px; background: #22c55e; }
+</style></head><body><div id="clean"></div><div id="card"></div><script>
+const card = document.getElementById('card');
+const clean = document.getElementById('clean');
+let t0 = null, triggered = false;
+function tick(now) {
+  if (t0 === null) t0 = now;
+  const t = (now - t0) / 1000;
+  for (const a of document.getAnimations()) {
+    const pe = a && a.effect && a.effect.pseudoElement;
+    if (typeof pe === 'string' && pe.includes('__seek2mp4_mk')) {
+      clean.style.background = '#ef4444';
+    }
+  }
+  if (t >= 0.5 && !triggered) {
+    triggered = true;
+    document.startViewTransition(() => { card.classList.add('moved'); });
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+</style></head><body>
+<svg id="outer" width="640" height="360" viewBox="0 0 640 360">
+  <rect width="640" height="360" fill="#0f172a"/>
+  <circle cx="80" cy="100" r="35" fill="#38bdf8">
+    <animate attributeName="cx" from="80" to="560" dur="2s" fill="freeze"/>
+  </circle>
+  <svg id="inner" x="0" y="180" width="640" height="180" viewBox="0 0 640 180">
+    <circle cx="80" cy="90" r="35" fill="#f97316">
+      <animate attributeName="cx" from="80" to="560" dur="2s" fill="freeze"/>
+    </circle>
+  </svg>
+</svg></body></html>

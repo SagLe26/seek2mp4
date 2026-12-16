@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+body { timeline-scope: --main-scroll; }
+#scroller { position: absolute; inset: 0; overflow-y: scroll; scroll-timeline: --main-scroll y; }
+#spacer { height: 1080px; }
+@keyframes slide-x { from { transform: translateX(40px); } to { transform: translateX(500px); } }
+#bar { position: fixed; top: 130px; left: 0; width: 100px; height: 100px; background: #38bdf8; animation: slide-x linear both; animation-timeline: --main-scroll; }
+</style></head><body><div id="scroller"><div id="spacer"></div></div><div id="bar"></div><script>
+const scroller = document.getElementById('scroller');
+let t0 = null;
+function tick(now) {
+  if (t0 === null) t0 = now;
+  const frac = Math.min(1, (now - t0) / 2000);
+  scroller.scrollTop = frac * (1080 - 360);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

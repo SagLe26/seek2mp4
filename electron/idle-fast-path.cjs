@@ -44,7 +44,15 @@ function decodeBase64ToUint8Array(b64, win) {
 function installIdleFastPath(win, opts = {}) {
   const noop = {
     stopPump: () => {},
-    getStats: () => ({ fastToBlobCount: 0, delegatedToBlobCount: 0, pumpStarts: 0, pendingIdle: 0 })
+    getStats: () => ({
+      fastToBlobCount: 0,
+      delegatedToBlobCount: 0,
+      fastConvertToBlobCount: 0,
+      delegatedConvertToBlobCount: 0,
+      captureRicCount: 0,
+      pumpStarts: 0,
+      pendingIdle: 0
+    })
   };
   if (!win) return noop;
 
@@ -55,13 +63,19 @@ function installIdleFastPath(win, opts = {}) {
   const idlePump = opts.idlePump !== undefined
     ? Boolean(opts.idlePump)
     : env.SEEK2MP4_IDLE_PUMP !== '0';
+  const ricCapture = opts.ricCapture !== undefined
+    ? Boolean(opts.ricCapture)
+    : env.SEEK2MP4_RIC_CAPTURE !== '0';
   const ipcRenderer = opts.ipcRenderer || null;
 
-  if (!toBlobFast && !idlePump) return noop;
+  if (!toBlobFast && !idlePump && !ricCapture) return noop;
 
   const stats = {
     fastToBlobCount: 0,
     delegatedToBlobCount: 0,
+    fastConvertToBlobCount: 0,
+    delegatedConvertToBlobCount: 0,
+    captureRicCount: 0,
     pumpStarts: 0
   };
 
@@ -75,6 +89,7 @@ function installIdleFastPath(win, opts = {}) {
   const HTMLCanvasCtor = win.HTMLCanvasElement;
   const OffscreenCanvasCtor = win.OffscreenCanvas;
   const C2DCtor = win.CanvasRenderingContext2D;
+  const OffscreenC2DCtor = win.OffscreenCanvasRenderingContext2D;
 
   const origGetContext = HTMLCanvasCtor && HTMLCanvasCtor.prototype && HTMLCanvasCtor.prototype.getContext;
   const origToDataURL = HTMLCanvasCtor && HTMLCanvasCtor.prototype && HTMLCanvasCtor.prototype.toDataURL;
@@ -82,6 +97,8 @@ function installIdleFastPath(win, opts = {}) {
   const origTransferControl = HTMLCanvasCtor && HTMLCanvasCtor.prototype && HTMLCanvasCtor.prototype.transferControlToOffscreen;
   const origGetImageData = C2DCtor && C2DCtor.prototype && C2DCtor.prototype.getImageData;
   const origPutImageData = C2DCtor && C2DCtor.prototype && C2DCtor.prototype.putImageData;
+  const origOffscreenGetContext = OffscreenCanvasCtor && OffscreenCanvasCtor.prototype && OffscreenCanvasCtor.prototype.getContext;
+  const origOffscreenGetImageData = OffscreenC2DCtor && OffscreenC2DCtor.prototype && OffscreenC2DCtor.prototype.getImageData;
   const origConvertToBlob = OffscreenCanvasCtor && OffscreenCanvasCtor.prototype && OffscreenCanvasCtor.prototype.convertToBlob;
   const origRIC = typeof win.requestIdleCallback === 'function' ? win.requestIdleCallback : null;
   const origCIC = typeof win.cancelIdleCallback === 'function' ? win.cancelIdleCallback : null;
@@ -175,32 +192,37 @@ function installIdleFastPath(win, opts = {}) {
 
   // Track canvas context type/attributes and transferControlToOffscreen when toBlobFast is active
   const canvasMeta = new WeakMap();
+  const offscreenMeta = new WeakMap();
   const transferredCanvases = new WeakSet();
+
+  const extractContextMeta = (type, attrs, res) => {
+    const kind = type === '2d' ? '2d' : 'other';
+    let alpha = true;
+    let sw = false;
+    let colorSpace = 'srgb';
+    if (kind === '2d' && typeof res.getContextAttributes === 'function') {
+      try {
+        const a = res.getContextAttributes();
+        if (a) {
+          alpha = a.alpha !== false;
+          sw = Boolean(a.willReadFrequently);
+          if (typeof a.colorSpace === 'string' && a.colorSpace) colorSpace = a.colorSpace;
+        }
+      } catch {}
+    } else if (attrs && typeof attrs === 'object') {
+      alpha = attrs.alpha !== false;
+      sw = Boolean(attrs.willReadFrequently);
+      if (typeof attrs.colorSpace === 'string' && attrs.colorSpace) colorSpace = attrs.colorSpace;
+    }
+    return { kind, alpha, sw, colorSpace };
+  };
 
   if (toBlobFast && HTMLCanvasCtor && HTMLCanvasCtor.prototype) {
     if (typeof origGetContext === 'function') {
       HTMLCanvasCtor.prototype.getContext = function getContext(type, attrs) {
         const res = origGetContext.apply(this, arguments);
         if (res && !canvasMeta.has(this)) {
-          const kind = type === '2d' ? '2d' : 'other';
-          let alpha = true;
-          let sw = false;
-          let colorSpace = 'srgb';
-          if (kind === '2d' && typeof res.getContextAttributes === 'function') {
-            try {
-              const a = res.getContextAttributes();
-              if (a) {
-                alpha = a.alpha !== false;
-                sw = Boolean(a.willReadFrequently);
-                if (typeof a.colorSpace === 'string' && a.colorSpace) colorSpace = a.colorSpace;
-              }
-            } catch {}
-          } else if (attrs && typeof attrs === 'object') {
-            alpha = attrs.alpha !== false;
-            sw = Boolean(attrs.willReadFrequently);
-            if (typeof attrs.colorSpace === 'string' && attrs.colorSpace) colorSpace = attrs.colorSpace;
-          }
-          canvasMeta.set(this, { kind, alpha, sw, colorSpace });
+          canvasMeta.set(this, extractContextMeta(type, attrs, res));
         }
         return res;
       };
@@ -213,6 +235,16 @@ function installIdleFastPath(win, opts = {}) {
         return off;
       };
     }
+  }
+
+  if (toBlobFast && OffscreenCanvasCtor && OffscreenCanvasCtor.prototype && typeof origOffscreenGetContext === 'function') {
+    OffscreenCanvasCtor.prototype.getContext = function getContext(type, attrs) {
+      const res = origOffscreenGetContext.apply(this, arguments);
+      if (res && !offscreenMeta.has(this)) {
+        offscreenMeta.set(this, extractContextMeta(type, attrs, res));
+      }
+      return res;
+    };
   }
 
   // Wrap HTMLCanvasElement.prototype.toBlob
@@ -340,11 +372,12 @@ function installIdleFastPath(win, opts = {}) {
     };
   }
 
-  // Wrap OffscreenCanvas.prototype.convertToBlob (idle pump)
-  if (idlePump && OffscreenCanvasCtor && OffscreenCanvasCtor.prototype && typeof origConvertToBlob === 'function') {
-    OffscreenCanvasCtor.prototype.convertToBlob = function convertToBlob() {
-      if (!(this instanceof OffscreenCanvasCtor)) {
-        return origConvertToBlob.apply(this, arguments);
+  // Wrap OffscreenCanvas.prototype.convertToBlob (fast path + idle pump fallback)
+  if ((toBlobFast || idlePump) && OffscreenCanvasCtor && OffscreenCanvasCtor.prototype && typeof origConvertToBlob === 'function') {
+    const delegateNativeConvertToBlob = (canvas, rawArgs) => {
+      stats.delegatedConvertToBlobCount++;
+      if (!idlePump || canvas.width === 0 || canvas.height === 0) {
+        return origConvertToBlob.apply(canvas, rawArgs);
       }
       acquireIdleWork();
       let released = false;
@@ -356,7 +389,7 @@ function installIdleFastPath(win, opts = {}) {
       };
       let p;
       try {
-        p = origConvertToBlob.apply(this, arguments);
+        p = origConvertToBlob.apply(canvas, rawArgs);
       } catch (err) {
         done();
         throw err;
@@ -368,16 +401,151 @@ function installIdleFastPath(win, opts = {}) {
       }
       return p;
     };
+
+    OffscreenCanvasCtor.prototype.convertToBlob = function convertToBlob(options) {
+      if (!(this instanceof OffscreenCanvasCtor)) {
+        return origConvertToBlob.apply(this, arguments);
+      }
+      if (this.width === 0 || this.height === 0) {
+        return origConvertToBlob.apply(this, arguments);
+      }
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return origConvertToBlob.apply(this, arguments);
+      }
+      if (!toBlobFast || typeof origToDataURL !== 'function' || !OrigBlob || !win.document || typeof win.document.createElement !== 'function') {
+        return delegateNativeConvertToBlob(this, arguments);
+      }
+
+      const hasType = Boolean(options && options.type !== undefined);
+      const hasQuality = Boolean(options && options.quality !== undefined);
+      const normType = hasType ? String(options.type).toLowerCase() : 'image/png';
+      const quality = hasQuality ? options.quality : undefined;
+      // Blink's ImageEncodeOptions defaults omitted quality to 1.0 (unlike toDataURL's 0.92 / 0.80).
+      const encodeQuality = hasQuality
+        ? quality
+        : ((normType === 'image/jpeg' || normType === 'image/webp') ? 1 : undefined);
+      const coercedOpts = hasQuality
+        ? { type: normType, quality }
+        : (hasType ? { type: normType } : undefined);
+      const coercedArgs = coercedOpts ? [coercedOpts] : [];
+
+      const validQuality = !hasQuality
+        || (typeof quality === 'number' && Number.isFinite(quality) && quality >= 0 && quality <= 1);
+      const meta = offscreenMeta.get(this) || null;
+      const canFast = SUPPORTED_FAST_TYPES.has(normType)
+        && validQuality
+        && Boolean(meta && meta.kind === '2d' && (meta.alpha || normType !== 'image/png'));
+
+      if (!canFast) {
+        return delegateNativeConvertToBlob(this, coercedArgs);
+      }
+
+      let dataUrl = null;
+      let tmpCanvas = null;
+      try {
+        const w = this.width;
+        const h = this.height;
+        tmpCanvas = win.document.createElement('canvas');
+        tmpCanvas.width = w;
+        tmpCanvas.height = h;
+        const swAttrs = { willReadFrequently: true };
+        if (meta) {
+          if (meta.alpha === false) swAttrs.alpha = false;
+          if (meta.colorSpace && meta.colorSpace !== 'srgb') swAttrs.colorSpace = meta.colorSpace;
+        }
+        if (typeof origGetContext !== 'function' || typeof origPutImageData !== 'function') {
+          return delegateNativeConvertToBlob(this, coercedArgs);
+        }
+        const swCtx = origGetContext.call(tmpCanvas, '2d', swAttrs);
+        if (!swCtx) {
+          return delegateNativeConvertToBlob(this, coercedArgs);
+        }
+        if (meta && meta.kind === '2d') {
+          if (typeof origOffscreenGetContext !== 'function' || typeof origOffscreenGetImageData !== 'function') {
+            return delegateNativeConvertToBlob(this, coercedArgs);
+          }
+          const ctx = origOffscreenGetContext.call(this, '2d');
+          if (!ctx) {
+            return delegateNativeConvertToBlob(this, coercedArgs);
+          }
+          const imgData = origOffscreenGetImageData.call(ctx, 0, 0, w, h);
+          origPutImageData.call(swCtx, imgData, 0, 0);
+        }
+        dataUrl = encodeQuality !== undefined
+          ? origToDataURL.call(tmpCanvas, normType, encodeQuality)
+          : (hasType ? origToDataURL.call(tmpCanvas, normType) : origToDataURL.call(tmpCanvas));
+      } catch (err) {
+        if (tmpCanvas) { tmpCanvas.width = 0; tmpCanvas.height = 0; tmpCanvas = null; }
+        if (err && err.name === 'SecurityError') {
+          return origConvertToBlob.apply(this, coercedArgs);
+        }
+        return delegateNativeConvertToBlob(this, coercedArgs);
+      } finally {
+        if (tmpCanvas) { tmpCanvas.width = 0; tmpCanvas.height = 0; }
+      }
+
+      if (typeof dataUrl !== 'string' || dataUrl === 'data:,') {
+        return delegateNativeConvertToBlob(this, coercedArgs);
+      }
+      const comma = dataUrl.indexOf(',');
+      if (comma === -1) {
+        return delegateNativeConvertToBlob(this, coercedArgs);
+      }
+      const mimeMatch = /^data:([^;]*);base64$/i.exec(dataUrl.slice(0, comma));
+      if (!mimeMatch) {
+        return delegateNativeConvertToBlob(this, coercedArgs);
+      }
+
+      const mime = mimeMatch[1] || normType;
+      const bytes = decodeBase64ToUint8Array(dataUrl.slice(comma + 1), win);
+      const blob = new OrigBlob([bytes], { type: mime });
+      stats.fastConvertToBlobCount++;
+      return new Promise((resolve) => {
+        scheduleAsyncTask(() => resolve(blob));
+      });
+    };
   }
 
-  // Wrap requestIdleCallback / cancelIdleCallback (idle pump)
-  if (idlePump && typeof origRIC === 'function' && typeof origCIC === 'function') {
+  // Wrap requestIdleCallback / cancelIdleCallback (idle pump during load + deterministic macrotask during capture)
+  if ((idlePump || ricCapture) && typeof origRIC === 'function' && typeof origCIC === 'function') {
     const pendingRicIds = new Set();
+    const captureRicPending = new Map();
+    let nextCaptureRicId = 1;
+
     win.requestIdleCallback = function requestIdleCallback(cb, options) {
       if (typeof cb !== 'function') {
         return origRIC.apply(win, arguments);
       }
-      acquireIdleWork();
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return origRIC.apply(win, arguments);
+      }
+      const scheduleCaptureRic = () => {
+        const id = 0x40000000 + (nextCaptureRicId++);
+        captureRicPending.set(id, cb);
+        stats.captureRicCount++;
+        scheduleAsyncTask(() => {
+          const fn = captureRicPending.get(id);
+          if (!fn) return;
+          captureRicPending.delete(id);
+          fn({ didTimeout: false, timeRemaining: () => 16 });
+        });
+        return id;
+      };
+      if (pumpStoppedForCapture && ricCapture) {
+        return scheduleCaptureRic();
+      }
+      if (!idlePump) {
+        return origRIC.apply(win, arguments);
+      }
+      const pumped = acquireIdleWork();
+      if (!pumped && ricCapture && ipcRenderer) {
+        // Main process refused the idle pump because prepareSourcePage already finished
+        // (e.g. warmup/pre-seek before runSegmentImpl). Deliver via deterministic capture macrotask
+        // instead of starving on native rIC at 720 Hz OSR.
+        releaseIdleWork();
+        pumpStoppedForCapture = true;
+        return scheduleCaptureRic();
+      }
       let id = 0;
       let settled = false;
       const release = () => {
@@ -406,6 +574,9 @@ function installIdleFastPath(win, opts = {}) {
     };
 
     win.cancelIdleCallback = function cancelIdleCallback(id) {
+      if (captureRicPending.delete(id)) {
+        return;
+      }
       if (pendingRicIds.delete(id)) {
         releaseIdleWork();
       }

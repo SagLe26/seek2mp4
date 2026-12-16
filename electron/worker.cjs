@@ -718,17 +718,42 @@ async function runWorkerSlot(slotId) {
     if (!adapter || !adapter.installed) {
       throw new Error(`window.seek(t) is not defined on ${targetUrl} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
     }
+    const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
     await wc.executeJavaScript(`(async () => {
+      const eager = ${eagerImgs ? 'true' : 'false'};
+      const nativeST = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.setTimeout) || setTimeout;
+      const nativeCT = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.clearTimeout) || clearTimeout;
       for (const f of window.__atlasCells) {
         const d = f.contentDocument;
         if (d.fonts && d.fonts.ready) await d.fonts.ready;
+        if (eager && d.images && d.images.length > 0) {
+          const decodes = [];
+          for (const img of d.images) {
+            if (img.loading === 'lazy' && (img.currentSrc || img.getAttribute('src') || img.getAttribute('srcset') || (img.parentElement && img.parentElement.tagName === 'PICTURE'))) {
+              img.loading = 'eager';
+              if (typeof img.decode === 'function') decodes.push(img.decode().catch(() => {}));
+            }
+          }
+          if (decodes.length > 0) {
+            let tid = null;
+            await Promise.race([
+              Promise.allSettled(decodes),
+              new Promise((r) => { tid = nativeST(r, 5000); })
+            ]);
+            if (tid !== null) nativeCT(tid);
+          }
+        }
       }
       return 1;
     })()`);
     const css =
       `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
-      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important}`
+      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk2!important}`
+      + `::view-transition-group(__seek2mp4_mk),::view-transition-group(__seek2mp4_mk2){animation:none!important;z-index:2147483647!important}`
+      + `::view-transition-image-pair(__seek2mp4_mk),::view-transition-image-pair(__seek2mp4_mk2){animation:none!important}`
+      + `::view-transition-old(__seek2mp4_mk),::view-transition-old(__seek2mp4_mk2){display:none!important;animation:none!important}`
+      + `::view-transition-new(__seek2mp4_mk),::view-transition-new(__seek2mp4_mk2){animation:none!important;mix-blend-mode:normal!important}`;
     await wc.executeJavaScript(`(() => {
       const mks = [], mk2s = [];
       for (const f of window.__atlasCells) {
@@ -765,10 +790,36 @@ async function runWorkerSlot(slotId) {
       await prepareAtlasPage(targetUrl, currentSeekMode);
     } else {
     pageSeekModes.set(wc.id, currentSeekMode);
+    const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
+    const eagerImagesJs = eagerImgs
+      ? `if (document.images && document.images.length > 0) {
+          const __decodes = [];
+          for (const __img of document.images) {
+            if (__img.loading === 'lazy' && (__img.currentSrc || __img.getAttribute('src') || __img.getAttribute('srcset') || (__img.parentElement && __img.parentElement.tagName === 'PICTURE'))) {
+              __img.loading = 'eager';
+              if (typeof __img.decode === 'function') __decodes.push(__img.decode().catch(() => {}));
+            }
+          }
+          if (__decodes.length > 0) {
+            const __st = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.setTimeout) || setTimeout;
+            const __ct = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.clearTimeout) || clearTimeout;
+            let __tid = null;
+            await Promise.race([
+              Promise.allSettled(__decodes),
+              new Promise((r) => { __tid = __st(r, 5000); })
+            ]);
+            if (__tid !== null) __ct(__tid);
+          }
+        }`
+      : '';
     const css =
       `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`
-      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none}`;
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important}`
+      + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk2!important}`
+      + `::view-transition-group(__seek2mp4_mk),::view-transition-group(__seek2mp4_mk2){animation:none!important;z-index:2147483647!important}`
+      + `::view-transition-image-pair(__seek2mp4_mk),::view-transition-image-pair(__seek2mp4_mk2){animation:none!important}`
+      + `::view-transition-old(__seek2mp4_mk),::view-transition-old(__seek2mp4_mk2){display:none!important;animation:none!important}`
+      + `::view-transition-new(__seek2mp4_mk),::view-transition-new(__seek2mp4_mk2){animation:none!important;mix-blend-mode:normal!important}`;
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
       subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
@@ -789,6 +840,7 @@ async function runWorkerSlot(slotId) {
       const res = await window.__seek2mp4InstallAdapter(${adapterOpts});
       if (res && res.installed) {
         if (document.fonts && document.fonts.ready) await document.fonts.ready;
+        ${eagerImagesJs}
         const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
         const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
         if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect();
@@ -818,10 +870,11 @@ async function runWorkerSlot(slotId) {
             timerCalls: m ? m.timerCalls : 0,
             errors: m ? m.errors : [],
             videos: document.querySelectorAll('video').length,
-            waapi: typeof document.getAnimations === 'function' ? document.getAnimations().length : 0
+            waapi: typeof document.getAnimations === 'function' ? document.getAnimations().length : 0,
+            smil: document.querySelectorAll('svg animate, svg animateTransform, svg animateMotion, svg set').length
           };
         })()`);
-        diag = ` [signals: raf=${info.rafCalls}, timers=${info.timerCalls}, waapi=${info.waapi}, videos=${info.videos}`
+        diag = ` [signals: raf=${info.rafCalls}, timers=${info.timerCalls}, waapi=${info.waapi}, smil=${info.smil}, videos=${info.videos}`
           + (info.errors && info.errors.length > 0 ? `; JS errors: ${info.errors.join('; ')}` : '')
           + ']';
       } catch {}
@@ -838,6 +891,7 @@ async function runWorkerSlot(slotId) {
         cssPromise,
         wc.executeJavaScript(`(async () => {
           if (document.fonts && document.fonts.ready) await document.fonts.ready;
+          ${eagerImagesJs}
           const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
           const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
           if (typeof window.__seek2mp4SyncNativeVideoRect === 'function') await window.__seek2mp4SyncNativeVideoRect();
@@ -1065,6 +1119,7 @@ async function runWorkerSlot(slotId) {
     const seekArg = Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0));
     const genNum = Number(segGen) || 0;
     await wc.executeJavaScript(`(async () => {
+      if (typeof window.__seek2mp4StopIdlePump === 'function') window.__seek2mp4StopIdlePump();
       if (typeof window.__seek2mp4ResetSegState === 'function') window.__seek2mp4ResetSegState(${genNum});
       const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
@@ -1092,7 +1147,7 @@ async function runWorkerSlot(slotId) {
   const resetCompositorForNextSegment = async (t0) => {
     const hasT0 = t0 !== undefined;
     const seekArg = !hasT0 ? '' : (Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0)));
-    const preSeek = hasT0 ? `if (typeof window.seek === 'function') await Promise.resolve(window.seek(${seekArg}));` : '';
+    const preSeek = hasT0 ? `if (typeof window.__seek2mp4StopIdlePump === 'function') window.__seek2mp4StopIdlePump(); if (typeof window.seek === 'function') await Promise.resolve(window.seek(${seekArg}));` : '';
     if (atlas) {
       await wc.executeJavaScript(`(async () => {
         if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
@@ -1694,7 +1749,8 @@ async function runWorkerSlot(slotId) {
       type: 'seg-captured',
       segIndex: cmd.segIndex,
       memMB: workerMemMB(),
-      ...(typeof streamStats?.vtLastFrame === 'number' ? { vtLastFrame: streamStats.vtLastFrame } : {})
+      ...(typeof streamStats?.vtLastFrame === 'number' ? { vtLastFrame: streamStats.vtLastFrame } : {}),
+      ...(streamStats?.vtObservers ? { vtObservers: streamStats.vtObservers } : {})
     });
     if (earlyDrainResults.has(drainEpoch)) {
       const early = earlyDrainResults.get(drainEpoch);

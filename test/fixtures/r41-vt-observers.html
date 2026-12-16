@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+#box { position: absolute; left: 40px; top: 130px; width: 100px; height: 100px; background: #38bdf8; }
+</style></head><body><div id="box"></div><script>
+const box = document.getElementById('box');
+const io = new IntersectionObserver(() => {});
+io.observe(box);
+const ro = new ResizeObserver(() => {});
+ro.observe(box);
+let t0 = null;
+function tick(now) {
+  if (t0 === null) t0 = now;
+  const t = Math.min(2, (now - t0) / 1000);
+  box.style.transform = 'translate3d(' + (t * 200).toFixed(1) + 'px,0,0)';
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

@@ -1123,6 +1123,57 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
   - **Kiểm tra tự động:** **114/114 PASS** (`unit` + `virtual-time` + `render`, gồm 3 test mới: unit test `installIdleFastPath`, ma trận trùng byte `toBlob` trên Chromium thuần và fixture tích hợp `test/fixtures/idle-ready.html` `w1 == w2 == w4` + cờ thoát `SEEK2MP4_TOBLOB_FAST=0` / `SEEK2MP4_IDLE_PUMP=0`), `setup` + `scripts/ai-corpus.mjs` **9/9 PASS**, `npm pack --dry-run` sạch (48 file, có `electron/idle-fast-path.cjs`), 0 tiến trình `electron.exe` tồn dư.
 - **Kiểm lại của orchestrator sau vòng 39:** `effects` 3 s CLI lạnh xen kẽ: bật `2,17–2,23 s`, tắt (`SEEK2MP4_TOBLOB_FAST=0 SEEK2MP4_IDLE_PUMP=0`) `3,15–8,91 s`. Bản đầu của agy có test `idle-ready` hỏng chập chờn (1/4 lần chạy riêng, `2394 ms` so với nền `711 ms`); đã trả lại cho agy, nguyên nhân là `VideoCaptureOracle` còn giữ nhịp 20 Hz ngay sau khi trả về 720 Hz. Sau khi sửa: chạy riêng 6/6 pass, cả bộ 114/114, không còn Electron sót lại.
 
+### Vòng 40 — Khảo sát diện rộng 36 mẫu trang HTML/CSS/Canvas/WebGPU/Video/SVG phát hiện 9 lỗi ẩn & nghẽn tiềm ẩn (`865472c`)
+
+- **Mục tiêu & phương pháp:** Quét 31 trang chuẩn + 5 mẫu truy nguyên (`.tmp/r40/`, 1920×1080 @ 60 fps, 3 s = 180 frame, trung vị 3 lượt CLI lạnh ở `w=1` và `w=default`, đối chiếu pixel + ảnh chuẩn Electron 45 `capturePage` 39–50 dB) so với 2 đối chứng (`00-ctrl-seek` `1.037/1.033 ms`, `p50=1,4 ms`; `00-ctrl-vt` `1.034/1.034 ms`, `p50=1,6 ms`).
+- **22 mẫu sạch ngay từ đầu (`EXACT`, `PASS`, ≤ +110 ms so với đối chứng):** `@font-face` cục bộ (`swap`/`block`), `document.fonts.load`, `fetch()` JSON `file://`, CSS `background-image` / SVG `<image>` / `data:` / `Blob` URL, `createImageBitmap` + `ImageDecoder`, `performance.now()` rAF, CSS `@property` conic-gradient, CSS `transition` ở VT, Canvas `ctx.filter` + `shadowBlur`, WebGL2, WebGPU (`+104 ms`), SVG filter, `backdrop-filter` + `mix-blend-mode`, CSS 3D `perspective`/`preserve-3d`, Lottie canvas.
+- **9 lỗi / điểm nghẽn thật được xác nhận:**
+
+| # | Mẫu / Nhóm lỗi | Hiện tượng trên HEAD `865472c` | Nguyên nhân gốc |
+| --- | --- | --- | --- |
+| 1 | `07-messagechannel-vt`, `08-microtask-interval-vt`, `22a-video-local`, `24-offscreen-worker-seek` | `frame_p50` tăng gấp đôi **`1,4 → 3,2–3,3 ms`** (`+302..333 ms` / 3 s) | `preload.cjs` đặt `queueMicrotask(() => sameRafMicrotask = false)` chỉ chịu đúng 1 bước microtask; `media-seek.cjs` bọc thừa `Promise.resolve(vtPromise).then(...)` |
+| 2 | `22b-video-drawimage-vt` | `<video>` vẽ qua `ctx.drawImage(video)` / WebGL **đóng băng 100%** (`vidDiff = 0`) | Driver WebCodecs dừng `<video>` thật và vẽ sang overlay `<canvas>` riêng; `vt.seekTo` chạy trước `d.seekTo` *(để sang vòng kế tiếp)* |
+| 3 | `06a-ric-in-seek`, `06b-converttoblob-in-seek` | `rIC` trong `window.seek` **treo > 22 s**; `convertToBlob` khựng **`+2.042..2.104 ms`** (`1.016 ms`/lần) | Bơm idle vòng 39 tắt sau `prepareSourcePage`; `OffscreenCanvas.convertToBlob` chưa có đường nhanh |
+| 4 | `12-view-transitions` | **Crash nặng sau 7,75 s** (4 lần watchdog + rewind VT `64 → 62`) | `::view-transition-group(root)` che `#__mk` ở Top Layer cao hơn `z-index: 2147483647` |
+| 5 | `11c-scroll-vt` | CSS Scroll-Driven Animation (`scroll()`/`view()`) **đóng băng** trong VT | `virtual-time.cjs` `syncWaapi` gọi `a.pause(); a.currentTime = number` lên cả `ScrollTimeline` |
+| 6 | `14b-waapi-rate` | WAAPI thuần bỏ qua `playbackRate` (chạy 2× thành 1×) | `media-seek.cjs` gán thẳng `a.currentTime = ms` không tính `playbackRate`, `reverse()`, `startTime` |
+| 7 | `15-svg-smil`, `15c-svg-smil-hybrid-vt` | SMIL độc lập **crash** (`no animation driver`); hybrid VT **đứng/trôi theo đồng hồ thật** | `document.getAnimations()` không chứa SMIL; chưa gọi `svg.pauseAnimations()` / `setCurrentTime(t)` |
+| 8 | `03-img-lazy-decode` | `<img loading="lazy">` **mất frame pop-in f60** và **lệch đa worker** (min `22,0 dB`) | Ảnh ngoài màn hình chỉ bắt đầu tải bất đồng bộ khi trượt vào khung hình ở f60 |
+| 9 | `10b-observers-transient-vt` | Callback `IntersectionObserver`/`ResizeObserver` thoáng qua bị rơi ở `w > 1` (`w1 != w2`) | Fast-forward JS không chạy vòng đời render của Blink |
+
+### Vòng 41 — Sửa 7 nhóm lỗi/nghẽn ít rủi ro từ vòng 40 (`sameRafTurn`, `convertToBlob`/`rIC`, ảnh lazy, WAAPI rate, ScrollTimeline, View Transitions, SVG SMIL & cảnh báo IO/RO)
+
+- **Thay đổi triển khai trên đường mặc định:**
+  1. **`sameRafTurn` & rút ngắn bước async (`electron/preload.cjs`, `electron/media-seek.cjs`):** Thay cờ 1-microtask `sameRafMicrotask` bằng chốt cuối lượt rAF bằng `MessageChannel` gốc (gửi *trước* `window.seek` ngay khi đã thấy khung async, nên toàn bộ chuỗi microtask của cùng lượt rAF đều giữ `sameRafTurn = true`, còn macrotask thực sự mới bật `skipNextRaf`); bổ sung `postCommitPump` sau `BeginMainFrame` commit cho các seek macrotask trên DOM (tự tắt khi trang gọi `transferControlToOffscreen()` để tránh tranh chấp `SurfaceLayer` của Web Worker với Viz); bỏ bước bọc `Promise.resolve(vtPromise).then(...)` thừa trong `virtual-time+media`. Trang `window.seek` đồng bộ trả đúng **0 cấp phát `MessageChannel`, 0 `postMessage`**.
+  2. **Đường nhanh `OffscreenCanvas.convertToBlob` & `requestIdleCallback` trong pha chụp (`electron/idle-fast-path.cjs`, `electron/worker.cjs`):** Mở rộng `SEEK2MP4_TOBLOB_FAST` sang `OffscreenCanvas.prototype.convertToBlob` theo đúng ma trận trùng byte 100% của vòng 39 (copy qua canvas 2D phần mềm `willReadFrequently: true`, giữ đúng mặc định `quality = 1.0` của `ImageEncodeOptions` cho JPEG/WebP, uỷ quyền nguyên bản các trường hợp chưa có context `InvalidStateError`, `0×0` `IndexSizeError`, `{ alpha: false }` PNG, WebGL, MIME lạ và `quality` ngoài `[0, 1]`). Trong pha chụp / pre-seek (`stopPump` ở cuối `prepareSourcePage` / trước `warmupAt` và tự dự phòng khi main process từ chối bơm idle), `requestIdleCallback` chạy qua macrotask tất định với `{ didTimeout: false, timeRemaining: () => 16 }` (cờ thoát `SEEK2MP4_RIC_CAPTURE=0`).
+  3. **Tải sớm `<img loading="lazy">` trong `prepareSourcePage` (`electron/worker.cjs`, cờ thoát `SEEK2MP4_EAGER_IMAGES=0`):** Đổi `img.loading = 'eager'` và `await img.decode()` có giới hạn thời gian 5 s (dùng `natives.setTimeout` để hoạt động cả ở chế độ VT, ảnh lỗi 404 không treo render), chạy ở cả trang đơn lẫn atlas; chi phí ~0 ms khi trang không có ảnh lazy.
+  4. **WAAPI `playbackRate` / `reverse()` / `startTime` & bỏ qua `ScrollTimeline`/`ViewTimeline` (`electron/media-seek.cjs`, `electron/virtual-time.cjs`):** Chỉ chốt các animation có `a.timeline === document.timeline` ở cả 2 driver (gồm cả `beginCompositorReset`/`endCompositorReset`); ghi nhận `startTime`, `currentTime`, `playbackRate`, `reverse()` và `updatePlaybackRate()` từ `virtual-time.cjs` sang `media-seek.cjs` để khớp đúng thời gian thực với tốc độ âm, đảo chiều và độ trễ.
+  5. **Bảo vệ `#__mk` / `#__mk2` khỏi View Transitions (`electron/worker.cjs`, `electron/preload.cjs`, `electron/virtual-time.cjs`):** Gán `view-transition-name: __seek2mp4_mk/mk2 !important` + `animation: none !important` + `::view-transition-old { display: none !important }`; lọc mọi pseudo-animation chứa `__seek2mp4_mk` khỏi `Document.prototype.getAnimations()`; trong VT fast-forward chạy thẳng callback cập nhật DOM của `startViewTransition` và ở lượt chạy thường đợi `vt.ready` ở đầu frame kế tiếp để cố định pha 100% giữa các lần chạy và giữa `w=1` vs `w=2`.
+  6. **Hỗ trợ SVG SMIL toàn diện (`electron/media-seek.cjs`, `electron/virtual-time.cjs`):** Dùng 5 `TagCollectionNS` sống (`animate`, `animateTransform`, `animateMotion`, `set`, `animateColor`) nên chi phí kiểm tra khi không có SMIL là O(1) (~10 ns), tự phát hiện SMIL thêm động và gom cả `<svg>` lồng nhau (vì Blink cấp `SMILTimeContainer` độc lập cho mỗi `<svg>` lồng nhau) để `pauseAnimations()` + `setCurrentTime(t)` ở cả driver độc lập (`smil` / `waapi+smil`) lẫn hybrid VT.
+  7. **Cảnh báo một dòng cho `IntersectionObserver` / `ResizeObserver` đa worker (`electron/virtual-time.cjs`, `electron/preload.cjs`, `electron/worker.cjs`, `src/pool.ts`, `src/index.ts`, `src/cli.ts`):** Không thay đổi lập lịch; phát một dòng cảnh báo trên `stderr` và `--stats` khi trang VT tạo IO/RO với `workers > 1`.
+- **Kết quả đo kiểm (RTX 3060 Laptop, CLI tiến trình mới, 1920×1080 @ 60 fps, 3 s):**
+
+| Mẫu vòng 40 | HEAD `865472c` (`w1` / `p50`) | Vòng 41 (`w1` / `w2` / `p50`) | Trùng byte / Đúng pixel |
+| --- | --- | --- | --- |
+| `03-img-lazy-decode` | `1.042 ms` / mất f60 (`DIFF`, 22 dB) | **`1.054 / 1.106 ms`** (`1,4 ms`) | f60 `[167,84,247]` ĐÚNG, **`w1 == w2` `EXACT`** |
+| `06a-ric-in-seek` | **TREO > 22 s** | **`1.023 / 1.047 ms`** (`1,4 ms`) | **`w1 == w2` `EXACT`** (`674b42201ed22e89`, 5/5 lượt) |
+| `06b-converttoblob-in-seek` | `3.079 ms` (`+2.042 ms`) | **`1.052 / 1.159 ms`** (`1,4 ms`) | **−65,8%**, **`BYTE_EQ`** với HEAD (`717059754fef71c3`) |
+| `07-messagechannel-vt` | `1.367 ms` (`3,3 ms`) | **`1.082 / 1.132 ms`** (`1,6 ms`) | **−20,8%**, **`BYTE_EQ`** với HEAD (`f148b61bb7ac6b13`) |
+| `08-microtask-interval-vt` | `1.346 ms` (`3,3 ms`) | **`1.052 / 1.073 ms`** (`1,4 ms`) | **−21,8%**, **`BYTE_EQ`** với HEAD (`ea94890a3d2390a4`) |
+| `11c-scroll-vt` | `1.050 ms` / **đóng băng** | **`1.043 / 1.084 ms`** (`1,5 ms`) | `x=[354,860,1367]` ĐÚNG, **`w1 == w2` `EXACT`** |
+| `12-view-transitions` | **CRASH 7,75 s** | **`1.051 / 1.062 ms`** (`1,4 ms`) | Không crash, **`w1 == w2` `EXACT`** (`f82b24893d37662c`, 5/5 lượt) |
+| `15-svg-smil` & `15c-hybrid` | **CRASH** / **đứng-trôi** | **`1.011–1.024 ms`** (`1,5 ms`) | `x=[354,860,1367]` ĐÚNG, **`w1 == w2` `EXACT`** |
+| `22a-video-local` | `1.572 ms` (`3,3 ms`) | **`1.256–1.523 ms`** (`1,4 ms`) | **`BYTE_EQ`** với HEAD (`df3577770af2456e`) |
+| `24-offscreen-worker-seek` | `1.351 ms` (`2,9 ms`) | **`1.309–1.347 ms`** (`2,9 ms`) | **`BYTE_EQ`** với HEAD (`dd4405fc2e26b315`, giữ `postCommitPump` tắt để tránh race Viz) |
+| `b-react-framer` (6 s, `w=1`) | `1.987 ms` | **`1.479 ms`** (**−25,6%**) | **`BYTE_EQ`** với HEAD (`cdcc2a0d36455bad`, hưởng lợi trực tiếp từ `postCommitPump`) |
+
+  - **Độ khớp byte toàn tập với HEAD `865472c`:** **25/25 trang đậu ở `.tmp/r40/pages` `BYTE_EQ` 100%**; trên tập benchmark + 9 trang AI (`w=1` và `w=4`), **21/24 cặp `BYTE_EQ` 100%** (`dom-motion`, `webgl`, `canvas-reel`, `a-gsap`, `b-react-framer`, `c-threejs`, `d-lottie w=1`, `f-anime`, `g-canvas-particles`, `h-css-toggle`, `i-slides-timers`), 3 cặp còn lại là sai số làm tròn GPU Skia/WebGL vốn có của HEAD (`d-lottie w=4` PSNR `72,14 dB`, `e-pixi w=1` `101,57 dB` và `w=4` `79,22 dB`).
+  - **Không thoái lui (> 2%) xen kẽ lạnh & ấm (HEAD `865472c` vs Vòng 41):**
+    - Lạnh CLI: `dom-motion 3 s w=1` (7× xen kẽ) `1.028 → 1.021 ms` (**−0,68%**), `c-threejs 6 s w=4` `1.570 → 1.561 ms` (**−0,57%**), `a-gsap 6 s w=4` `1.447 → 1.426 ms` (**−1,45%**), `canvas-reel 6 s w=2` `2.200 → 2.203 ms` (**+0,14%**), `motion-dom 6 s w=4` (7× xen kẽ) `3.052 → 3.107 ms` (**+1,80%**).
+    - Ấm (`createRenderer`, 6× xen kẽ): `dom-motion` `280 → 283 ms` (**+1,07%**), `c-threejs` `476 → 479 ms` (**+0,63%**), `a-gsap` `428 → 426 ms` (**−0,47%**), `canvas-reel` `1.109 → 1.107 ms` (**−0,18%**), `motion-dom` `1.257 → 1.249 ms` (**−0,64%**).
+  - **Kiểm tra tự động:** Thêm 9 fixture bền vững dưới `test/fixtures/r41-*.html` (+ `r41-lazy-tile.png`), xác minh **9/9 đều FAIL trên HEAD và PASS trên bản mới**; **124/124 PASS × 2 lần liên tiếp** (`168,9 s` và `174,6 s`, nền 114 + 10 test mới), `setup` + `scripts/ai-corpus.mjs` **9/9 PASS**, `npm pack --dry-run` sạch (48 file, 1,0 MB), 0 tiến trình `electron.exe` tồn dư.
+- **Kiểm lại của orchestrator sau vòng 41:** CLI lạnh 1080p60 3 s, 1 và 2 worker: `12-view-transitions` 883/909 ms (trước: sập sau 7,75 s), `15-svg-smil` 822/911 ms (trước: sập), `07-messagechannel-vt` 906/957 ms, `06a-ric-in-seek` 869/934 ms (trước: treo > 22 s); cả 4 trang w1 == w2 trùng hash. Bộ test pass 124/124, không còn Electron sót lại.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1344,8 +1395,10 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | `SEEK2MP4_DURATION_WORKER_CAP=0` | Tắt giới hạn worker theo độ dài clip ngắn (`<= 4 s → 1`, `<= 8 s → 2`) trên `render()` một lần |
 | `SEEK2MP4_DETACH_EXIT=0` | Bắt CLI một lần chờ Electron tắt hẳn ở mức OS trước khi thoát |
 | `SEEK2MP4_ASYNC_INIT=0` | Chạy `addon.init()` đồng bộ trên main thread Electron thay vì `napi_create_async_work` |
-| `SEEK2MP4_TOBLOB_FAST=0` | Tắt đường nhanh `HTMLCanvasElement.prototype.toBlob` (`toDataURL → Blob`), uỷ quyền toàn bộ về `toBlob` nguyên bản của Chromium (vẫn được bơm idle hỗ trợ lúc tải trang) |
-| `SEEK2MP4_IDLE_PUMP=0` | Tắt bơm chu kỳ rảnh OSR 20 Hz theo nhu cầu trong lúc tải trang / `window.ready` cho `requestIdleCallback`, `OffscreenCanvas.convertToBlob` và `toBlob` uỷ quyền |
+| `SEEK2MP4_TOBLOB_FAST=0` | Tắt đường nhanh `HTMLCanvasElement.prototype.toBlob` và `OffscreenCanvas.prototype.convertToBlob` (`toDataURL → Blob`), uỷ quyền về Chromium nguyên bản (vẫn được bơm idle hỗ trợ lúc tải trang) |
+| `SEEK2MP4_IDLE_PUMP=0` | Tắt bơm chu kỳ rảnh OSR 20 Hz theo nhu cầu trong lúc tải trang / `window.ready` cho `requestIdleCallback`, `OffscreenCanvas.convertToBlob` uỷ quyền và `toBlob` uỷ quyền |
+| `SEEK2MP4_RIC_CAPTURE=0` | Tắt phân phát macrotask tất định cho `requestIdleCallback` trong lúc chụp / `window.seek(t)` (uỷ quyền thẳng về `requestIdleCallback` nguyên bản) |
+| `SEEK2MP4_EAGER_IMAGES=0` | Tắt tự động chuyển `<img loading="lazy">` sang `loading="eager"` và chờ `img.decode()` (tối đa 5 s) trước khi chụp |
 
 ### 10.2. Đường đi của một frame hiện nay
 

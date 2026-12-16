@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+#c { display: block; width: 640px; height: 360px; }
+</style></head><body><canvas id="c" width="640" height="360"></canvas><script>
+const ctx = document.getElementById('c').getContext('2d');
+let lastStep = -1;
+let cachedBmp = null;
+window.seek = async (t) => {
+  const step = Math.floor(t * 2);
+  if (step !== lastStep) {
+    lastStep = step;
+    await new Promise((resolve) => requestIdleCallback((dl) => {
+      if (typeof dl.timeRemaining !== 'function') throw new Error('bad deadline');
+      resolve();
+    }));
+    const oc = new OffscreenCanvas(96, 96);
+    const octx = oc.getContext('2d');
+    octx.fillStyle = step % 2 === 0 ? '#ef4444' : '#22c55e';
+    octx.fillRect(0, 0, 96, 96);
+    cachedBmp = await createImageBitmap(await oc.convertToBlob({ type: 'image/png' }));
+  }
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, 640, 360);
+  if (cachedBmp) ctx.drawImage(cachedBmp, Math.round(40 + (t / 2) * 440), 132);
+};
+</script></body></html>

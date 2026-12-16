@@ -85,6 +85,8 @@ function install(win) {
     zeroTimers: 0,
     canvasDraws: 0,
     webglDraws: 0,
+    intersectionObserverCalls: 0,
+    resizeObserverCalls: 0,
     errors: [],
     ffStats: null
   };
@@ -260,9 +262,25 @@ function install(win) {
     });
   }
 
-  // 5. WAAPI / CSS animation birth-time tracker
+  // 5. WAAPI / CSS animation & SVG SMIL tracker
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   const animBirthTime = new WeakMap();
+  const explicitStartTime = new WeakMap();
+  const explicitCurrentTime = new WeakMap();
+  const effectivePlaybackRate = new WeakMap();
+  let settingInternalAnimTime = false;
+
+  function isDocTimelineAnim(a) {
+    return Boolean(a && win.document && a.timeline === win.document.timeline);
+  }
+
+  function getAnimRate(a) {
+    if (effectivePlaybackRate.has(a)) return effectivePlaybackRate.get(a);
+    return (typeof a.playbackRate === 'number' && Number.isFinite(a.playbackRate)) ? a.playbackRate : 1;
+  }
+
   function trackAndPinAnim(a, tMs) {
+    if (!isDocTimelineAnim(a)) return;
     try {
       let birth = animBirthTime.get(a);
       if (birth === undefined) {
@@ -270,17 +288,79 @@ function install(win) {
         animBirthTime.set(a, birth);
       }
       if (a.playState !== 'paused') a.pause();
-      const rate = typeof a.playbackRate === 'number' ? a.playbackRate : 1;
-      a.currentTime = Math.max(0, (tMs - birth) * rate);
+      const rate = getAnimRate(a);
+      const baseCt = explicitCurrentTime.has(a) ? explicitCurrentTime.get(a) : 0;
+      let ct = explicitStartTime.has(a)
+        ? (tMs - explicitStartTime.get(a)) * rate
+        : baseCt + (tMs - birth) * rate;
+      if (rate >= 0 && !explicitStartTime.has(a) && !explicitCurrentTime.has(a)) {
+        ct = Math.max(0, ct);
+      }
+      settingInternalAnimTime = true;
+      try {
+        a.currentTime = ct;
+      } finally {
+        settingInternalAnimTime = false;
+      }
     } catch {}
   }
 
-  function syncWaapi(tMs) {
-    if (!isVirtual() || !win.document || typeof win.document.getAnimations !== 'function') return;
-    const anims = win.document.getAnimations();
-    for (const a of anims) {
-      trackAndPinAnim(a, tMs);
+  let smilCols = null;
+  const smilBirthSec = new WeakMap();
+  const smilPaused = new WeakSet();
+
+  function getSmilCollections() {
+    if (smilCols) return smilCols;
+    if (!win.document || typeof win.document.getElementsByTagNameNS !== 'function') return null;
+    smilCols = [
+      win.document.getElementsByTagNameNS(SVG_NS, 'animate'),
+      win.document.getElementsByTagNameNS(SVG_NS, 'animateTransform'),
+      win.document.getElementsByTagNameNS(SVG_NS, 'animateMotion'),
+      win.document.getElementsByTagNameNS(SVG_NS, 'set'),
+      win.document.getElementsByTagNameNS(SVG_NS, 'animateColor')
+    ];
+    return smilCols;
+  }
+
+  function syncSmil(tSec) {
+    const cols = getSmilCollections();
+    if (!cols) return;
+    if ((cols[0].length | cols[1].length | cols[2].length | cols[3].length | cols[4].length) === 0) return;
+    const roots = new Set();
+    for (let i = 0; i < cols.length; i++) {
+      const col = cols[i];
+      for (let j = 0; j < col.length; j++) {
+        let cur = col[j] && col[j].ownerSVGElement;
+        while (cur) {
+          roots.add(cur);
+          cur = cur.ownerSVGElement;
+        }
+      }
     }
+    for (const svg of roots) {
+      try {
+        if (!smilBirthSec.has(svg)) smilBirthSec.set(svg, tSec);
+        if (typeof svg.pauseAnimations === 'function'
+          && (!smilPaused.has(svg) || (typeof svg.animationsPaused === 'function' && !svg.animationsPaused()))) {
+          svg.pauseAnimations();
+          smilPaused.add(svg);
+        }
+        if (typeof svg.setCurrentTime === 'function') {
+          svg.setCurrentTime(Math.max(0, tSec - smilBirthSec.get(svg)));
+        }
+      } catch {}
+    }
+  }
+
+  function syncWaapi(tMs) {
+    if (!isVirtual() || !win.document) return;
+    if (typeof win.document.getAnimations === 'function') {
+      const anims = win.document.getAnimations();
+      for (const a of anims) {
+        trackAndPinAnim(a, tMs);
+      }
+    }
+    syncSmil(tMs / 1000);
   }
 
   // Preserve CSS animation birth times across compositor resets (display:none -> display:prev)
@@ -290,7 +370,7 @@ function install(win) {
     if (!isVirtual() || !win.document || typeof win.document.getAnimations !== 'function') return;
     const list = [];
     for (const a of win.document.getAnimations()) {
-      if (a && a.animationName && a.effect && a.effect.target) {
+      if (isDocTimelineAnim(a) && a.animationName && a.effect && a.effect.target) {
         const birth = animBirthTime.get(a);
         list.push({
           target: a.effect.target,
@@ -311,7 +391,7 @@ function install(win) {
     if (win.document && typeof win.document.getAnimations === 'function') {
       const anims = win.document.getAnimations();
       for (const a of anims) {
-        if (a && a.animationName && a.effect && a.effect.target) {
+        if (isDocTimelineAnim(a) && a.animationName && a.effect && a.effect.target) {
           const idx = list.findIndex((item) => item.target === a.effect.target && item.animationName === a.animationName);
           if (idx !== -1) {
             animBirthTime.set(a, list[idx].birth);
@@ -346,6 +426,9 @@ function install(win) {
   // Prevent libraries (e.g. Framer Motion) that anchor WAAPI animations via
   // `animation.startTime = performance.now()` from unpausing against real-wall
   // `document.timeline.currentTime` when the page has waited before rendering.
+  // Also record explicit startTime / currentTime / reverse() / updatePlaybackRate()
+  // so both virtual-time and pure WAAPI (media-seek.cjs) honor playbackRate, negative rates,
+  // and startTime accurately.
   if (win.Animation && win.Animation.prototype) {
     const startTimeDesc = Object.getOwnPropertyDescriptor(win.Animation.prototype, 'startTime');
     if (startTimeDesc && typeof startTimeDesc.set === 'function' && startTimeDesc.configurable) {
@@ -355,12 +438,19 @@ function install(win) {
         enumerable: startTimeDesc.enumerable,
         get: startTimeDesc.get,
         set(v) {
-          if (isVirtual() && typeof v === 'number' && Number.isFinite(v)) {
+          if (isVirtual() && isDocTimelineAnim(this) && typeof v === 'number' && Number.isFinite(v)) {
             animBirthTime.set(this, v);
+            explicitStartTime.set(this, v);
+            explicitCurrentTime.delete(this);
             try {
               if (this.playState !== 'paused') this.pause();
-              const rate = typeof this.playbackRate === 'number' ? this.playbackRate : 1;
-              this.currentTime = Math.max(0, (virtualNow - v) * rate);
+              const rate = getAnimRate(this);
+              settingInternalAnimTime = true;
+              try {
+                this.currentTime = (virtualNow - v) * rate;
+              } finally {
+                settingInternalAnimTime = false;
+              }
             } catch {}
             return;
           }
@@ -368,6 +458,129 @@ function install(win) {
         }
       });
     }
+    const currentTimeDesc = Object.getOwnPropertyDescriptor(win.Animation.prototype, 'currentTime');
+    if (currentTimeDesc && typeof currentTimeDesc.set === 'function' && currentTimeDesc.configurable) {
+      patchedDescriptors.push([win.Animation.prototype, 'currentTime', currentTimeDesc]);
+      Object.defineProperty(win.Animation.prototype, 'currentTime', {
+        configurable: true,
+        enumerable: currentTimeDesc.enumerable,
+        get: currentTimeDesc.get,
+        set(v) {
+          if (!settingInternalAnimTime && active && isDocTimelineAnim(this) && typeof v === 'number' && Number.isFinite(v)) {
+            explicitCurrentTime.set(this, v);
+            explicitStartTime.delete(this);
+            animBirthTime.set(this, virtualNow);
+          }
+          return currentTimeDesc.set.call(this, v);
+        }
+      });
+    }
+    const playbackRateDesc = Object.getOwnPropertyDescriptor(win.Animation.prototype, 'playbackRate');
+    if (playbackRateDesc && typeof playbackRateDesc.set === 'function' && playbackRateDesc.configurable) {
+      patchedDescriptors.push([win.Animation.prototype, 'playbackRate', playbackRateDesc]);
+      Object.defineProperty(win.Animation.prototype, 'playbackRate', {
+        configurable: true,
+        enumerable: playbackRateDesc.enumerable,
+        get: playbackRateDesc.get,
+        set(v) {
+          if (active && typeof v === 'number' && Number.isFinite(v)) {
+            effectivePlaybackRate.set(this, v);
+          }
+          return playbackRateDesc.set.call(this, v);
+        }
+      });
+    }
+    patchProto(win.Animation.prototype, 'reverse', (orig) => function (...args) {
+      const prevRate = getAnimRate(this);
+      const res = orig.apply(this, args);
+      if (active && isDocTimelineAnim(this)) {
+        effectivePlaybackRate.set(this, -prevRate);
+        explicitStartTime.delete(this);
+        animBirthTime.set(this, virtualNow);
+        if (typeof this.currentTime === 'number' && Number.isFinite(this.currentTime)) {
+          explicitCurrentTime.set(this, this.currentTime);
+        }
+        if (isVirtual()) {
+          try { if (this.playState !== 'paused') this.pause(); } catch {}
+        }
+      }
+      return res;
+    });
+    patchProto(win.Animation.prototype, 'updatePlaybackRate', (orig) => function (rate, ...rest) {
+      const res = orig.apply(this, [rate, ...rest]);
+      if (active && typeof rate === 'number' && Number.isFinite(rate)) {
+        effectivePlaybackRate.set(this, rate);
+      }
+      return res;
+    });
+  }
+
+  // During virtual-time fast-forward (multi-worker segments starting at t > 0), no compositor
+  // frames are painted. If a page calls document.startViewTransition(cb) during fast-forward,
+  // run the DOM update callback synchronously without starting a deferred visual transition so
+  // the DOM state at the segment start matches single-worker rendering deterministically.
+  // During normal VT playback, track the active transition's `ready` promise so the very next
+  // frame deterministically waits for Blink's async snapshot capture before pinning ::view-transition-*
+  // animations (eliminating 1-frame phase jitter across runs/workers).
+  let pendingViewTransitionReady = null;
+  if (win.Document && win.Document.prototype && typeof win.Document.prototype.startViewTransition === 'function') {
+    patchProto(win.Document.prototype, 'startViewTransition', (orig) => function startViewTransition(cbOrOpts) {
+      if (!isVirtual()) {
+        return orig.apply(this, arguments);
+      }
+      if (!isFastForwarding) {
+        const vtObj = orig.apply(this, arguments);
+        if (vtObj && vtObj.ready && typeof vtObj.ready.then === 'function') {
+          const p = vtObj.ready.then(() => undefined, () => undefined);
+          pendingViewTransitionReady = p;
+          p.then(() => { if (pendingViewTransitionReady === p) pendingViewTransitionReady = null; });
+        }
+        return vtObj;
+      }
+      const updateFn = typeof cbOrOpts === 'function'
+        ? cbOrOpts
+        : (cbOrOpts && typeof cbOrOpts.update === 'function' ? cbOrOpts.update : null);
+      let updatePromise;
+      if (updateFn) {
+        try {
+          updatePromise = Promise.resolve(updateFn());
+        } catch (err) {
+          updatePromise = Promise.reject(err);
+        }
+      } else {
+        updatePromise = Promise.resolve();
+      }
+      const settled = updatePromise.then(() => undefined, () => undefined);
+      return {
+        updateCallbackDone: updatePromise,
+        ready: settled,
+        finished: settled,
+        types: new Set(),
+        skipTransition() {}
+      };
+    });
+  }
+
+  // Track IntersectionObserver / ResizeObserver construction for multi-worker VT warnings.
+  if (typeof win.IntersectionObserver === 'function') {
+    const OrigIO = win.IntersectionObserver;
+    patchedMethods.push([win, 'IntersectionObserver', OrigIO]);
+    win.IntersectionObserver = new Proxy(OrigIO, {
+      construct(target, args, newTarget) {
+        if (active) metrics.intersectionObserverCalls++;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+  }
+  if (typeof win.ResizeObserver === 'function') {
+    const OrigRO = win.ResizeObserver;
+    patchedMethods.push([win, 'ResizeObserver', OrigRO]);
+    win.ResizeObserver = new Proxy(OrigRO, {
+      construct(target, args, newTarget) {
+        if (active) metrics.resizeObserverCalls++;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
   }
 
   // Capture CSS animationstart / transitionstart synchronously
@@ -772,6 +985,16 @@ function install(win) {
   }
 
   async function stepSingleFrame(frameIdx, stepFps) {
+    if (pendingViewTransitionReady && !isFastForwarding) {
+      const p = pendingViewTransitionReady;
+      pendingViewTransitionReady = null;
+      let tid = null;
+      await Promise.race([
+        p,
+        new Promise((r) => { tid = natives.setTimeout(r, 500); })
+      ]);
+      if (tid !== null) natives.clearTimeout(tid);
+    }
     const targetMs = (frameIdx / stepFps) * 1000;
     const timersFired = await drainTimersUpTo(targetMs);
     if (messageChannelUsed && timersFired > 0) {
@@ -858,7 +1081,7 @@ function install(win) {
     if (targetFrame === lastSteppedFrame) return undefined;
 
     const framesToSkip = targetFrame - lastSteppedFrame - 1;
-    if (framesToSkip === 0 && !messageChannelUsed && allowSyncSeek) {
+    if (framesToSkip === 0 && !messageChannelUsed && !pendingViewTransitionReady && allowSyncSeek) {
       const targetMs = (targetFrame / stepFps) * 1000;
       if (!hasDueTimer(targetMs)) {
         return stepSingleFrameSync(targetFrame, stepFps);
@@ -953,6 +1176,15 @@ function install(win) {
     bootstrapDone = true;
   }
 
+  function getWaapiState(a) {
+    if (!a) return null;
+    return {
+      explicitStartTime: explicitStartTime.has(a) ? explicitStartTime.get(a) : null,
+      explicitCurrentTime: explicitCurrentTime.has(a) ? explicitCurrentTime.get(a) : null,
+      effectivePlaybackRate: effectivePlaybackRate.has(a) ? effectivePlaybackRate.get(a) : null
+    };
+  }
+
   const api = {
     natives,
     seekTo,
@@ -961,6 +1193,7 @@ function install(win) {
     beginCompositorReset,
     endCompositorReset,
     markBootstrapDone,
+    getWaapiState,
     isActive: () => active,
     getMetrics: () => ({ ...metrics, noOpUnsafe, messageChannelUsed, virtualNow, lastSteppedFrame })
   };

@@ -234,6 +234,8 @@ export interface RenderResult {
   segmentStats: SegmentStats[];
   /** Pool scheduling Gantt, idle ratios, and per-frame duration percentiles. */
   poolStats: PoolTelemetry;
+  /** Non-fatal warnings detected during rendering (e.g. multi-worker VT observers). */
+  warnings?: string[];
 }
 
 export interface RendererOptions {
@@ -1443,6 +1445,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       }
       if (muxErr) throw muxErr;
 
+      const warnings = buildVtObserverWarnings(poolResult.vtObservers, effectiveWorkers);
+      for (const w of warnings) process.stderr.write(w + '\n');
+
       return {
         frames: totalFrames,
         wallMs: Math.round(performance.now() - tStart),
@@ -1458,7 +1463,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
         gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
         segmentStats: poolResult.stats,
-        poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers)
+        poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers),
+        ...(warnings.length > 0 ? { warnings } : {})
       };
     } finally {
       if (!detached) {
@@ -1532,6 +1538,8 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       pool.releaseShm();
       await pool.close();
       pool = null;
+      const warnings = buildVtObserverWarnings(res.vtObservers, effectiveWorkers);
+      for (const w of warnings) process.stderr.write(w + '\n');
       return {
         frames: totalFrames,
         wallMs: Math.round(performance.now() - tStart),
@@ -1545,7 +1553,8 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         workers: effectiveWorkers,
         gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
         segmentStats: res.stats,
-        poolStats: computePoolTelemetry(res.stats, effectiveWorkers)
+        poolStats: computePoolTelemetry(res.stats, effectiveWorkers),
+        ...(warnings.length > 0 ? { warnings } : {})
       };
     } catch (err) {
       if (pool) { try { pool.releaseShm(); await pool.close(); } catch {} }
@@ -1721,6 +1730,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (fmp4Fd !== null) { try { fs.closeSync(fmp4Fd); } catch {} fmp4Fd = null; }
           if (directStream) pool.releaseShm();
         }
+        const usedWorkers = Math.min(pool.workerCount, segments.length);
+        const warnings = buildVtObserverWarnings(res.vtObservers, usedWorkers);
+        for (const w of warnings) process.stderr.write(w + '\n');
         return {
           frames: totalFrames,
           wallMs: Math.round(performance.now() - tStart),
@@ -1731,12 +1743,13 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           muxMs: muxRes.muxMs,
           nvencEngines: rc.detectedNvencEngines,
           segments: segments.length,
-          workers: Math.min(pool.workerCount, segments.length),
+          workers: usedWorkers,
           audio: Boolean(audioTrack),
           ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
           gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
           segmentStats: res.stats,
-          poolStats: computePoolTelemetry(res.stats, Math.min(pool.workerCount, segments.length))
+          poolStats: computePoolTelemetry(res.stats, usedWorkers),
+          ...(warnings.length > 0 ? { warnings } : {})
         };
       } finally {
         fmp4Emitter?.dispose();
@@ -1795,6 +1808,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           }
           stream.end();
           pool.releaseShm();
+          const usedWorkers = Math.min(pool.workerCount, segments.length);
+          const warnings = buildVtObserverWarnings(res.vtObservers, usedWorkers);
+          for (const w of warnings) process.stderr.write(w + '\n');
           return {
             frames: totalFrames,
             wallMs: Math.round(performance.now() - tStart),
@@ -1805,10 +1821,11 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             muxMs: emitter.muxMs,
             nvencEngines: rc.detectedNvencEngines,
             segments: segments.length,
-            workers: Math.min(pool.workerCount, segments.length),
+            workers: usedWorkers,
             gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
             segmentStats: res.stats,
-            poolStats: computePoolTelemetry(res.stats, Math.min(pool.workerCount, segments.length))
+            poolStats: computePoolTelemetry(res.stats, usedWorkers),
+            ...(warnings.length > 0 ? { warnings } : {})
           };
         } catch (err) {
           pool.releaseShm();
@@ -1847,6 +1864,18 @@ export {
   type Fmp4MediaSegmentOptions
 } from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';
+function buildVtObserverWarnings(vtObservers: { io: number; ro: number } | undefined, workers: number): string[] {
+  if (!vtObservers || workers <= 1) return [];
+  const names: string[] = [];
+  if (vtObservers.io > 0) names.push('IntersectionObserver');
+  if (vtObservers.ro > 0) names.push('ResizeObserver');
+  if (names.length === 0) return [];
+  return [
+    `seek2mp4: warning — virtual-time page registered ${names.join('/')} with workers=${workers}; `
+    + 'transient observer callbacks during multi-worker fast-forward may be skipped. Use --workers 1 if output diverges.'
+  ];
+}
+
 export {
   computePoolTelemetry,
   formatPoolTelemetryLines,

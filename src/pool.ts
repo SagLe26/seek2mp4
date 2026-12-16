@@ -151,6 +151,7 @@ export interface PoolJobResult {
   directSegments: Array<DirectSegmentRecord | undefined>;
   headLastSegIndex: number;
   headEndOffset: number;
+  vtObservers?: { io: number; ro: number };
 }
 
 export interface PersistentPool {
@@ -550,6 +551,7 @@ interface ActiveJobState {
   results: SegmentStats[];
   avccSegments: Array<AvccSegment | undefined>;
   directSegments: Array<DirectSegmentRecord | undefined>;
+  vtObservers: { io: number; ro: number };
   completedSegs: number;
   shutdownWhenIdle: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
@@ -1260,6 +1262,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               activeJob.coopSegments.delete(capSegIdx);
             }
             activeJob.workerLastCapEndMs.set(targetId, capRel);
+            if (ev.vtObservers && typeof ev.vtObservers === 'object') {
+              const io = Number(ev.vtObservers.io) || 0;
+              const ro = Number(ev.vtObservers.ro) || 0;
+              if (io > activeJob.vtObservers.io) activeJob.vtObservers.io = io;
+              if (ro > activeJob.vtObservers.ro) activeJob.vtObservers.ro = ro;
+            }
           }
           if (typeof ev.vtLastFrame === 'number' && ev.vtLastFrame >= 0) {
             slot.vtLastFrame = ev.vtLastFrame;
@@ -1376,7 +1384,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
                 avccSegments: finished.avccSegments,
                 directSegments: finished.directSegments,
                 headLastSegIndex: finished.headLastSegIndex,
-                headEndOffset: finished.headEndOffset
+                headEndOffset: finished.headEndOffset,
+                ...((finished.vtObservers.io > 0 || finished.vtObservers.ro > 0)
+                  ? { vtObservers: { ...finished.vtObservers } }
+                  : {})
               });
             };
             if (finished.pendingNavPromise) {
@@ -1681,6 +1692,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         results: new Array<SegmentStats>(jobOpts.segments.length),
         avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
         directSegments: new Array<DirectSegmentRecord | undefined>(jobOpts.segments.length).fill(undefined),
+        vtObservers: { io: 0, ro: 0 },
         completedSegs: 0,
         shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
         onSegmentDone: jobOpts.onSegmentDone,

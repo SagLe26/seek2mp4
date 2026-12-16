@@ -1957,9 +1957,262 @@ app.whenReady().then(async () => {
           await oc.convertToBlob({ type: 'image/png' });
         })();
       </script></body></html>`);
-    const pumpOn = runOne(optOutHtml, 'idle-optout-on.mp4', ['--workers', '1'], { SEEK2MP4_IDLE_PUMP: '1' });
-    const pumpOff = runOne(optOutHtml, 'idle-optout-off.mp4', ['--workers', '1'], { SEEK2MP4_IDLE_PUMP: '0' });
+    const pumpOn = runOne(optOutHtml, 'idle-optout-on.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '1' });
+    const pumpOff = runOne(optOutHtml, 'idle-optout-off.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '0' });
     assert.equal(pumpOn.sha, pumpOff.sha, 'idle pump on vs off must be byte-identical');
     assert.ok(pumpOff.ms - pumpOn.ms >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(pumpOff.ms)} ms) must show idle stall vs pump on (${Math.round(pumpOn.ms)} ms)`);
+  });
+});
+
+describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, WAAPI rate, ScrollTimeline, View Transitions, SMIL, VT observer warning)', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const fix = (name) => path.join(rootDir, 'test', 'fixtures', name);
+  const probeRgbAtTime = (mp4, tSec, w, h, x, y) => {
+    const buf = execFileSync(ffmpegBin, [
+      '-v', 'error', '-ss', String(tSec), '-i', mp4,
+      '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const o = (y * w + x) * 3;
+    return [buf[o], buf[o + 1], buf[o + 2]];
+  };
+  const probeRgbAtFrame = (mp4, frameIdx, w, h, x, y) => {
+    const buf = execFileSync(ffmpegBin, [
+      '-v', 'error', '-i', mp4, '-vf', `select=eq(n\\,${frameIdx})`,
+      '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const o = (y * w + x) * 3;
+    return [buf[o], buf[o + 1], buf[o + 2]];
+  };
+  const findBoxLeftX = (mp4, tSec, w, y, pred) => {
+    const buf = execFileSync(ffmpegBin, [
+      '-v', 'error', '-ss', String(tSec), '-i', mp4,
+      '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 3;
+      if (pred(buf[o], buf[o + 1], buf[o + 2])) return x;
+    }
+    return -1;
+  };
+
+  it('sameRafTurn keeps multi-microtask timer VT at ~1.5 ms frame p50 (not 3.2 ms)', async () => {
+    const o1 = path.join(tmpDir, 'r41-raf-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-raf-w2.mp4');
+    const res1 = await render({ entry: fix('r41-async-raf-turn.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-async-raf-turn.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'timer VT must be byte-identical w1 == w2');
+    assert.ok(res1.poolStats.frameP50Ms < 2.4, `expected frameP50Ms < 2.4 ms after sameRafTurn fix, got ${res1.poolStats.frameP50Ms} ms`);
+  });
+
+  it('OffscreenCanvas.convertToBlob byte-parity matrix matches native Chromium across 2D GPU/SW/opaque/WebGL', () => {
+    const require = createRequire(import.meta.url);
+    const electronBin = require('electron');
+    const idleModPath = path.join(rootDir, 'electron', 'idle-fast-path.cjs');
+    const blankHtml = path.join(tmpDir, 'r41-ctb-blank.html');
+    fs.writeFileSync(blankHtml, '<!doctype html><html><body></body></html>');
+    const harnessPath = path.join(tmpDir, 'r41-ctb-matrix.cjs');
+    const outJson = path.join(tmpDir, 'r41-ctb-matrix.json');
+    fs.writeFileSync(harnessPath, `
+      const fs = require('fs');
+      const { pathToFileURL } = require('url');
+      const { app, BrowserWindow } = require('electron');
+      const BLANK_HTML = ${JSON.stringify(blankHtml)};
+      const IDLE_MOD = ${JSON.stringify(idleModPath)};
+      const OUT_JSON = ${JSON.stringify(outJson)};
+      app.whenReady().then(async () => {
+        let code = 0;
+        const win = new BrowserWindow({ show: false, width: 320, height: 240, webPreferences: { offscreen: true, nodeIntegration: true, contextIsolation: false } });
+        try {
+          win.webContents.setFrameRate(20);
+          await win.loadURL(pathToFileURL(BLANK_HTML).href);
+          const rep = await win.webContents.executeJavaScript(\`(async () => {
+            const { installIdleFastPath } = require(\${JSON.stringify(IDLE_MOD)});
+            const draw = (ctx) => {
+              ctx.clearRect(0, 0, 96, 64);
+              ctx.fillStyle = 'rgba(255, 60, 120, 0.45)';
+              ctx.fillRect(4, 4, 60, 40);
+              ctx.fillStyle = 'rgba(10, 200, 255, 0.75)';
+              ctx.beginPath(); ctx.arc(54, 34, 22, 0, Math.PI * 2); ctx.fill();
+            };
+            const bytes = async (b) => Array.from(new Uint8Array(await b.arrayBuffer()));
+            const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+            const mk = () => {
+              const gpu = new OffscreenCanvas(96, 64); draw(gpu.getContext('2d'));
+              const sw = new OffscreenCanvas(96, 64); draw(sw.getContext('2d', { willReadFrequently: true }));
+              const opq = new OffscreenCanvas(96, 64); draw(opq.getContext('2d', { alpha: false }));
+              const glc = new OffscreenCanvas(32, 32); const gl = glc.getContext('webgl2');
+              if (gl) { gl.clearColor(0.2, 0.5, 0.8, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+              return { gpu, sw, opq, glc };
+            };
+            const cases = [
+              ['gpu', undefined, true],
+              ['gpu', { type: 'image/png' }, true],
+              ['gpu', { type: 'image/jpeg' }, true],
+              ['gpu', { type: 'image/jpeg', quality: 0.72 }, true],
+              ['gpu', { type: 'image/webp' }, true],
+              ['gpu', { type: 'image/webp', quality: 0.65 }, true],
+              ['sw', { type: 'image/png' }, true],
+              ['opq', { type: 'image/png' }, false],
+              ['opq', { type: 'image/jpeg', quality: 0.8 }, true],
+              ['gpu', { type: 'image/bmp' }, false],
+              ['glc', { type: 'image/png' }, false]
+            ];
+            const refs = [];
+            {
+              const cs = mk();
+              for (const [k, opt] of cases) {
+                const b = await (opt === undefined ? cs[k].convertToBlob() : cs[k].convertToBlob(opt));
+                refs.push({ type: b.type, bytes: await bytes(b) });
+              }
+            }
+            const inst = installIdleFastPath(window, { toBlobFast: true, idlePump: false, ricCapture: true });
+            const cs = mk();
+            const failures = [];
+            for (let i = 0; i < cases.length; i++) {
+              const [k, opt, expectFast] = cases[i];
+              const bf = inst.getStats().fastConvertToBlobCount;
+              const b = await (opt === undefined ? cs[k].convertToBlob() : cs[k].convertToBlob(opt));
+              const usedFast = inst.getStats().fastConvertToBlobCount > bf;
+              const got = await bytes(b);
+              if (usedFast !== expectFast || b.type !== refs[i].type || !eq(got, refs[i].bytes)) {
+                failures.push({ case: k + ':' + JSON.stringify(opt), expectFast, usedFast, typeMatch: b.type === refs[i].type, len: [refs[i].bytes.length, got.length] });
+              }
+            }
+            let noCtxErr = null;
+            try { await new OffscreenCanvas(32, 32).convertToBlob(); } catch (e) { noCtxErr = e.name; }
+            return { failures, noCtxErr };
+          })()\`);
+          fs.writeFileSync(OUT_JSON, JSON.stringify(rep));
+        } catch (err) {
+          console.error(err);
+          code = 1;
+        } finally {
+          win.destroy();
+          app.exit(code);
+        }
+      });
+    `);
+    const r = spawnSync(electronBin, [harnessPath], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    assert.equal(r.status, 0, `convertToBlob matrix harness failed: ${r.stderr}`);
+    const rep = JSON.parse(fs.readFileSync(outJson, 'utf8'));
+    assert.deepEqual(rep.failures, [], `convertToBlob byte-parity failures: ${JSON.stringify(rep.failures)}`);
+    assert.equal(rep.noCtxErr, 'InvalidStateError');
+  });
+
+  it('requestIdleCallback and OffscreenCanvas.convertToBlob inside window.seek complete fast and deterministically', async () => {
+    const o1 = path.join(tmpDir, 'r41-ric-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-ric-w2.mp4');
+    const t0 = performance.now();
+    await render({ entry: fix('r41-ric-converttoblob.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    const elapsed = performance.now() - t0;
+    await render({ entry: fix('r41-ric-converttoblob.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'rIC + convertToBlob in seek must be byte-identical w1 == w2');
+    assert.ok(elapsed < 4000, `expected < 4000 ms (no idle stall/hang), took ${Math.round(elapsed)} ms`);
+    const redPx = probeRgbAtTime(o1, 0.25, 640, 360, 120, 180);
+    const greenPx = probeRgbAtTime(o1, 0.75, 640, 360, 240, 180);
+    assert.ok(redPx[0] > 180 && redPx[1] < 100, `expected red tile at 0.25s, got ${redPx}`);
+    assert.ok(greenPx[1] > 160 && greenPx[0] < 100, `expected green tile at 0.75s, got ${greenPx}`);
+  });
+
+  it('eager-loads <img loading="lazy"> before capture (no missing pop-in frame, broken image does not hang)', async () => {
+    const o1 = path.join(tmpDir, 'r41-lazy-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-lazy-w2.mp4');
+    await render({ entry: fix('r41-lazy-img.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-lazy-img.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'lazy img render must be byte-identical w1 == w2');
+    // Frame 30 (t=0.5s) is the exact pop-in frame; purple tile (#a855f7) must already be decoded
+    const px = probeRgbAtFrame(o1, 30, 640, 360, 320, 160);
+    assert.ok(px[0] > 140 && px[1] < 120 && px[2] > 210, `expected decoded purple tile on pop-in frame 30, got rgb(${px.join(',')})`);
+  });
+
+  it('pure WAAPI respects playbackRate, reverse(), startTime, and delay accurately', async () => {
+    const o1 = path.join(tmpDir, 'r41-waapi-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-waapi-w2.mp4');
+    await render({ entry: fix('r41-waapi-rate.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-waapi-rate.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'WAAPI rate/reverse/startTime must be byte-identical w1 == w2');
+    // At t=1.0s:
+    // fast (dur 4s, rate 2 -> ct=2s -> 50% -> x = 40 + 240 = 280)
+    // rev (dur 2s, reverse -> ct=1s -> 50% -> x = 280; at t=0.25s -> ct=1.75s -> x = 40 + 420 = 460)
+    // start (startTime=500ms, dur 1s -> at t=0.25s x=40; at t=1.0s ct=500ms -> x=280)
+    // delay (delay=500ms, dur 2s, rate=2 -> at t=1.0s ct=2000ms, active=1500ms -> 75% -> x = 40 + 360 = 400)
+    const fastX = findBoxLeftX(o1, 1.0, 640, 55, (r, g, b) => b > 180 && r < 100);
+    const revX025 = findBoxLeftX(o1, 0.25, 640, 135, (r, g, b) => r > 180 && g < 100);
+    const startX025 = findBoxLeftX(o1, 0.25, 640, 215, (r, g, b) => g > 160 && r < 100);
+    const startX100 = findBoxLeftX(o1, 1.0, 640, 215, (r, g, b) => g > 160 && r < 100);
+    const delayX100 = findBoxLeftX(o1, 1.0, 640, 295, (r, g, b) => r > 180 && g > 120 && b < 80);
+    assert.ok(Math.abs(fastX - 280) <= 15, `playbackRate=2 box x expected ~280, got ${fastX}`);
+    assert.ok(Math.abs(revX025 - 460) <= 15, `reverse() box x at 0.25s expected ~460, got ${revX025}`);
+    assert.ok(Math.abs(startX025 - 40) <= 10, `startTime=500 box x at 0.25s expected ~40, got ${startX025}`);
+    assert.ok(Math.abs(startX100 - 280) <= 15, `startTime=500 box x at 1.0s expected ~280, got ${startX100}`);
+    assert.ok(Math.abs(delayX100 - 400) <= 15, `delay=500+rate=2 box x at 1.0s expected ~400, got ${delayX100}`);
+  });
+
+  it('CSS Scroll-Driven Animations (ScrollTimeline) animate smoothly in virtual-time mode', async () => {
+    const o1 = path.join(tmpDir, 'r41-scroll-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-scroll-w2.mp4');
+    await render({ entry: fix('r41-scroll-vt.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-scroll-vt.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'ScrollTimeline VT must be byte-identical w1 == w2');
+    const x05 = findBoxLeftX(o1, 0.5, 640, 180, (r, g, b) => b > 180 && g > 140);
+    const x1 = findBoxLeftX(o1, 1.0, 640, 180, (r, g, b) => b > 180 && g > 140);
+    const x2 = findBoxLeftX(o1, 1.8, 640, 180, (r, g, b) => b > 180 && g > 140);
+    assert.ok(Math.abs(x05 - 155) <= 20, `ScrollTimeline bar x at 0.5s expected ~155, got ${x05}`);
+    assert.ok(Math.abs(x1 - 270) <= 20, `ScrollTimeline bar x at 1.0s expected ~270, got ${x1}`);
+    assert.ok(x2 > 420, `ScrollTimeline bar x at 1.8s expected > 420, got ${x2}`);
+  });
+
+  it('View Transitions render without crashing, stay deterministic w1 == w2, and hide #__mk from document.getAnimations()', async () => {
+    const o1 = path.join(tmpDir, 'r41-vt-trans-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-vt-trans-w2.mp4');
+    await render({ entry: fix('r41-view-transitions.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-view-transitions.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'View Transitions must be byte-identical w1 == w2');
+    const cleanPx = probeRgbAtTime(o1, 1.5, 640, 360, 70, 50);
+    const endCardPx = probeRgbAtTime(o1, 1.5, 640, 360, 520, 190);
+    assert.ok(cleanPx[1] > 160 && cleanPx[0] < 100, `document.getAnimations() leaked internal #__mk pseudo: indicator rgb(${cleanPx.join(',')})`);
+    assert.ok(endCardPx[1] > 160 && endCardPx[0] < 100, `moved card expected green at 1.5s, got rgb(${endCardPx.join(',')})`);
+  });
+
+  it('standalone SVG SMIL (outer + nested <svg>) and hybrid VT SMIL (incl. dynamic <svg>) render accurately and deterministically', async () => {
+    const s1 = path.join(tmpDir, 'r41-smil-w1.mp4');
+    const s2 = path.join(tmpDir, 'r41-smil-w2.mp4');
+    await render({ entry: fix('r41-svg-smil.html'), output: s1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-svg-smil.html'), output: s2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(s1), sha256File(s2), 'standalone SMIL must be byte-identical w1 == w2');
+    const outerX = findBoxLeftX(s1, 1.0, 640, 100, (r, g, b) => b > 180 && g > 140);
+    const innerX = findBoxLeftX(s1, 1.0, 640, 270, (r, g, b) => r > 190 && g > 80 && b < 80);
+    // cx at t=1.0s is 320, r=35 -> left edge ~285
+    assert.ok(Math.abs(outerX - 285) <= 15, `outer SMIL circle left x expected ~285, got ${outerX}`);
+    assert.ok(Math.abs(innerX - 285) <= 15, `nested <svg> SMIL circle left x expected ~285, got ${innerX}`);
+
+    const h1 = path.join(tmpDir, 'r41-smil-hyb-w1.mp4');
+    const h2 = path.join(tmpDir, 'r41-smil-hyb-w2.mp4');
+    await render({ entry: fix('r41-svg-smil-hybrid-vt.html'), output: h1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r41-svg-smil-hybrid-vt.html'), output: h2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(h1), sha256File(h2), 'hybrid VT SMIL must be byte-identical w1 == w2');
+    const hybStaticX = findBoxLeftX(h1, 1.0, 640, 80, (r, g, b) => b > 180 && g > 140);
+    // Dynamic yellow circle inserted at t=0.5s with dur=1s -> at t=1.0s (elapsed 0.5s), cx=320, r=30 -> left ~290
+    const hybDynX = findBoxLeftX(h1, 1.0, 640, 210, (r, g, b) => r > 180 && g > 160 && b < 100);
+    assert.ok(Math.abs(hybStaticX - 285) <= 15, `hybrid static SMIL x expected ~285, got ${hybStaticX}`);
+    assert.ok(Math.abs(hybDynX - 290) <= 20, `hybrid dynamically-added SMIL x expected ~290, got ${hybDynX}`);
+  });
+
+  it('emits a one-line warning in warnings/stderr/--stats when a VT page registers IO/RO with workers > 1', () => {
+    const cli = path.join(rootDir, 'dist', 'cli.js');
+    const o1 = path.join(tmpDir, 'r41-obs-w1.mp4');
+    const o2 = path.join(tmpDir, 'r41-obs-w2.mp4');
+    const run = (out, w) => spawnSync(process.execPath, [
+      cli, 'render', fix('r41-vt-observers.html'), '-o', out,
+      '--width', '640', '--height', '360', '--fps', '60', '--duration', '2', '--subframes', '1',
+      '--segment-seconds', '1', '--workers', String(w), '--stats'
+    ], { cwd: rootDir, encoding: 'utf8', timeout: 60000, env: { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' } });
+    const r1 = run(o1, 1);
+    const r2 = run(o2, 2);
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.doesNotMatch(r1.stderr, /IntersectionObserver|ResizeObserver/, 'workers=1 must not warn');
+    assert.match(r2.stderr, /IntersectionObserver\/ResizeObserver.*workers=2/, 'workers=2 stderr must warn');
+    assert.match(r2.stdout, /IntersectionObserver\/ResizeObserver.*workers=2/, 'workers=2 --stats must include warning');
   });
 });
