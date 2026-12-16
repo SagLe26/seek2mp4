@@ -754,6 +754,38 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
   - **SHA-256:** trùng 100% trên `examples/dom-motion.html` (default, w=1, w=2), `examples/motion-reel/index.html` 4 s (w=1, w=2), `bench/pages/webgl.html` (w=1, w=2), `test/fixtures/video.html` (w=1, w=2), và `test/fixtures/m-pure-waapi.html` (w=2; w=1 nay trùng w=2 nhờ `--disable-threaded-animation`, khắc phục lệch mỗi lần chạy trên `8ebbd08`).
   - **Tốc độ ấm (`--warm 3 --workers 2`, đo xen kẽ 2 lượt):** `dom-motion` 1,10 / 1,11 s vs `8ebbd08` 1,10 / 1,11 s (0,0%); `canvas-reel` 5,93 / 6,02 s vs `8ebbd08` 5,99 / 5,99 s (−0,25%, trong nhiễu).
 
+### Vòng 27 — Điều tra sâu nút thắt đa worker và raster thừa trên trang nặng (`37aa422`)
+
+- **Phương pháp:** đo bão hoà tài nguyên (CPU từng tiến trình, GPU SM/3D/Copy/NVENC/VRAM qua `nvidia-smi` + Performance Counters), CDP trace `cc` + `disabled-by-default-cc.debug`, và cô lập từng cổng chặn của seek2mp4 trên 4 trang nặng (`motion-dom`, `effects`, `canvas-reel`, `particles-only`).
+- **Tìm ra hai "mỏ vàng" thực sự:**
+  1. **Nghẽn bộ lập lịch `protectHead` (`src/pool.ts:440`) + chia hàng đợi liền kề (`buildContiguousQueues`):** ở chế độ `direct-file`, `if (protectHead && j === 0) continue` cấm worker khác lấy segment của worker 0. Trên `motion-dom` w=4, hai segment nặng nhất (`s0`, `s1`) bị nhốt chung ở `workerQueues[0]` khiến w=1..3 ngồi rỗi ~7 s trong khi w=0 chạy nối tiếp `s0 → s1`. Đó mới là lý do chính khiến w=4 → w=6 từng nhảy vọt −34% ở vòng 25 (chứ không phải phần cứng). Thử bỏ `protectHead` + hàng đợi chung ở bản nháp giảm `motion-dom` w=4 từ `14,36–16,38 s → 9,92–10,58 s` (−30% đến −35%).
+  2. **Chromium raster lại thừa 100% layer mỗi frame khi JS sửa `style.transform` không có `will-change: transform`:** trên `motion-dom`, **177/177 layer (176–194 tile/frame)** — gồm `bgGrid` (`L187`, 15 tile/frame), 40 `.chip`, 18 `.orb` (`box-shadow: 0 0 80px`), 12 `.hero-word` — bị raster lại mỗi frame; trên `effects`, **10/11 layer (16–18 tile/frame)** gồm 3 ảnh Ken Burns 2160×1320 và 6 `.floating-badge` cũng bị raster lại mỗi frame. Nguyên nhân: thiếu `will-change: transform` khiến `PictureLayerImpl::ShouldAdjustRasterScale` huỷ tiling cũ mỗi lần đổi scale `0,003` hoặc dịch chuyển lẻ dưới 1 px.
+- **Tài nguyên bão hoà thực sự:**
+  - `motion-dom`: bão hoà **6 nhân CPU (90–99% CPU)** ở w=4 (`CrGpuMain` 1,18 nhân/worker); GPU 3D chỉ bận 9–30%, Copy 0%.
+  - `effects`: chạm **3 trần cùng lúc** ở w=4–6: CPU (86%), GPU SM/Power (71–78%, 63–69 W), và VRAM ở w=6 (5,06 GiB / 6 GiB).
+  - `canvas-reel`: cảnh hạt (77% thời gian) nằm gọn trong `s3–s4` (`segmentSeconds=2`) nên w=4 không chia nhỏ thêm được; nếu cắt `segS=0,5` + hàng đợi chung thì giảm 5,58–5,70 s → 3,98–4,29 s (−28%); bản thân `particles-only` scale **2,93×** ở w=4 (`26,50 → 9,05 s`) và bị giới hạn bởi `CrGpuMain::internalDrawPath` của Skia Ganesh.
+- **Loại trừ các cổng phía seek2mp4:** bỏ `compositorSyncArgs`, tăng `paintRate`/`maxInFlight`, hay chạy rAF tự do đều cho 0,0% trên `motion-dom` (`47,70` vs `47,72 ms/f`).
+
+### Vòng 28 — Gỡ nghẽn lập lịch (mặc định) và tuỳ chọn `--composite-transforms`
+
+- **Phần A — Hàng đợi FIFO dùng chung (`src/pool.ts:createSharedSchedule`):** thay `buildContiguousQueues` + `protectHead` bằng một hàng đợi dùng chung sắp theo `seg.index` tăng dần. Không worker nào bị rỗi khi còn segment chưa chạy; mỗi worker luôn nhận chỉ số segment tăng nghiêm ngặt (0 rewind virtual-time). Ở chế độ `direct-file`: với `w=1`, worker 0 vẫn ghi thẳng toàn bộ `0..N-1` ra file đầu ra (0 copy SHM); với `w > 1`, worker nào nhận `seg 0` ghi thẳng `seg 0` tại `reserveBytes` (`closeDirect = true`), còn `seg 1..N-1` đi qua SHM/spill bình thường và ghép ở `finalizeDirectMp4()`.
+  - **Đo xen kẽ A/B/A/B (`37aa422` vs mới, `--warm 3` × 2 lượt = 6 lần ấm mỗi phía, `segmentSeconds=2` mặc định):**
+    - `motion-dom` w=4: **14,67 s → 10,33 s (−29,6%)** (khi máy nguội: **8,78 s**); w=6: **9,86 s → 9,10 s (−7,7%)**.
+    - `effects` w=4 (đo nguội xen kẽ A/B/A/B riêng): **4,35 s → 4,39 s (+1,0%, nhiễu)**; w=6: **5,12 s → 5,16 s (+0,7%)**.
+    - `canvas-reel` w=4: **5,17 s → 5,13 s (−0,7%)**; w=6: **5,02 s → 5,11 s (+1,9%)**.
+    - Trang nhẹ không chậm thêm: `dom-motion` w=2 **1,10 → 1,11 s (+0,2%)**, w=4 **1,07 → 1,07 s (+0,3%)**; `webgl` w=2 **1,60 → 1,65 s (+2,7%)**, w=4 **1,61 → 1,62 s (+0,4%)**.
+  - **SHA-256 trùng 100% với `37aa422` (12/12 cấu hình):** `dom-motion` (mặc định, w=1, w=2, w=4), `webgl` (w=1, w=4), `motion-reel` 4 s (w=1, w=2), `test/fixtures/video.html` (w=1, w=2), `a-gsap` (w=1, w=2).
+- **Phần B1 — Điều tra bỏ raster thừa không đổi pixel (lossless):**
+  - Thử `noop_seek` (vô hiệu `window.seek` sau frame đầu): số `RasterTask/frame` rơi từ **172,7 → 1,0** (`motion-dom`) và **15,8 → 1,0** (`effects`). 1 tile duy nhất đó là `#__mk` (`<0,05 ms/f`); gắn `will-change: transform` cho `#__mk` đưa về `0,0 RT/f` (`3,87 → 3,83 ms/f`). Bỏ `--disable-partial-raster` không giảm bất kỳ `RasterTask` nào (`172,7 → 172,7`, `15,8 → 15,8`).
+  - **Kết luận có bằng chứng (`cc.debug`):** `L186` (nền root) thực tế chỉ raster 1 lần lúc tạo segment (4 tile tổng), không raster lặp; toàn bộ 176 layer trên `motion-dom` (`L187` `bgGrid` đổi bounds `2040×1200 → 2041×1201`, `L188` `.orb` tạo tiling mới theo scale `0,875 → 0,878 → 0,882`, `.chip`) và 10 layer trên `effects` bị raster lại hoàn toàn do heuristic của Chromium, **không có cách lossless nào loại bỏ mà giữ nguyên pixel**. Không sửa `#__mk` hay cờ sync để giữ nguyên tuyệt đối SHA-256 mặc định.
+- **Phần B2 — Tuỳ chọn `--composite-transforms` / `compositeTransforms: true` (mặc định TẮT):**
+  - Cài đặt trong `electron/composite-transforms.cjs` (chỉ `require()` khi bật, 0 chi phí khi tắt): theo dõi inline `style.transform !== 'none'` qua `MutationObserver` + `flush()` đồng bộ ngay sau `window.seek()` (cả trong `warmupAt` và `resetCompositorForNextSegment` để giữ trùng byte giữa w=1 và w=2 trên `dom-motion`). Bảo vệ biên: bỏ qua `#__mk`/`#__mk2`/root/SVG con/author `will-change`, bỏ qua hoặc hạ cấp khi `scale > 2,0×` (`parseTransformMaxScale`), bỏ qua `perspective`/`preserve-3d`, giới hạn diện tích layer (8,5 Mpx/layer, 32 Mpx tổng/worker, tối đa 512 layer).
+  - **Tốc độ xen kẽ A/B/A/B (`--warm 3` × 2 lượt) và VRAM đỉnh (`nvidia-smi`):**
+    - `motion-dom` w=4: **8,78 s → 2,71 s (−69,2%, 3,24×)**, VRAM đỉnh **3.623 → 2.720 MiB (−903 MiB)**; w=6: **8,01 s → 2,44 s (−69,5%, 3,28×)**, VRAM **4.589 → 3.478 MiB (−1.111 MiB)**.
+    - `effects` w=4: **4,34 s → 3,14 s (−27,7%)**, VRAM **3.454 → 2.897 MiB (−557 MiB)**; w=6: **4,78 s → 3,40 s (−28,9%)**, VRAM **4.705 → 4.069 MiB (−636 MiB)**. (VRAM giảm mạnh vì Chromium không còn giữ đồng thời 2 bộ GPU tiling + scratch blur target cho mỗi layer đổi scale.)
+    - `canvas-reel` w=4/w=6 (+1,5%/+1,4%), `dom-motion` w=2/w=4 (+0,1%/+0,8%), `webgl` w=2/w=4 (−0,5%/+0,3%): đi ngang.
+  - **Đánh đổi chất lượng (RGB24 PSNR so với mặc định, 1080p60, ảnh crop 1:1 tại `.tmp/r28/quality/`):** `motion-dom` avg **36,43 dB** / min **31,14 dB** (`f162`); `effects` avg **35,35 dB** / min **31,03 dB** (`f398`); `dom-motion` avg **45,48 dB** / min **42,60 dB** (`f213`); `a-gsap` avg **61,78 dB** / min **58,68 dB** (`f238`); `b-react-framer` **∞ dB** (360/360 frame trùng byte). Chênh lệch đến từ nội suy bilinear trên GPU từ tile đã cache so với raster bám lưới subpixel từng frame.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -790,6 +822,10 @@ ms: 1761 1722 1701 1715 1693 1696 1686 1691 | 1783 | 2087 2167 2273 2114 2098
 | `ll`/`ull` tuning nhanh hơn `hq` | `hq` 683/709/1.456 ms, `ll` 688/708/1.461, `ull` 691/738/1.476 | 14 |
 | CDP `Emulation.setVirtualTimePolicy` đủ để lái rAF/CSS/OSR trong Electron 45 | Đẩy được `performance.now`/`setTimeout` nhưng `rafCount=0`, CSS `animTime=0`, OSR `paintCount=0`; `HeadlessExperimental.beginFrame` không tồn tại | 26 |
 | Kiểm tra đóng băng 3 mốc (`0 / 0,5 / 1,5 s`) làm cổng chặn cứng | Dương tính giả trên trang khởi động chậm (`l-slow-start`, bắt đầu lúc 2 s) và làm bẩn trạng thái trang | 26 |
+| `maxInFlight`, `paintRate`, hay `compositorSyncArgs` (`--run-all-compositor-stages-before-draw`, `--disable-partial-raster`, `--disable-new-content-rendering-timeout`) đang bóp cổ trang nặng | Thả toàn bộ cổng seek2mp4 + chạy rAF tự do cho 0,0% trên `motion-dom` (`47,70` vs `47,72 ms/f`), −8,9% trên `particles`, −12,3% trên `effects`; nút thắt là raster trong `CrGpuMain` | 27 |
+| `--num-raster-threads` giúp tăng tốc trang DOM nặng ở `w >= 4` | Với OOP-Raster GPU, raster chạy trên luồng `CrGpuMain` chứ không phải CPU raster pool; quét 2..8 luồng ở w=4 chỉ −1,2% đến −1,8% (nhiễu) | 25, 27 |
+| WDDM GPU time-slicing hoặc Copy engine nghẽn trên `motion-dom` / `particles` | Performance Counters WDDM cho thấy 3D engine chỉ bận 9–30% (`0,09–0,30×` wall), Copy engine 0%; tài nguyên bão hoà là 6 nhân CPU (90–99%) | 27 |
+| Marker `#__mk` hoặc `--disable-partial-raster` gây invalidation toàn trang khiến 177 layer bị raster lại | Cô lập `noop_seek` cho `1,0 RT/f` (`#__mk` tự raster 1 tile 8×1, <0,05 ms/f) và `0` layer trang nào bị chạm; bỏ `--disable-partial-raster` giữ nguyên `172,7` và `15,8 RT/f`. Toàn bộ re-raster do heuristic raster-scale/subpixel của Chromium | 28 |
 
 ---
 

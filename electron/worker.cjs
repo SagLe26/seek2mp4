@@ -89,7 +89,10 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
 // before page scripts run, to set up Remotion/HyperFrames host globals (page-hosts.cjs).
 const pageSeekModes = new Map();
 ipcMain.on('seek2mp4-page-config', (ev) => {
-  ev.returnValue = pageSeekModes.get(ev.sender.id) || null;
+  ev.returnValue = {
+    seekMode: pageSeekModes.get(ev.sender.id) || null,
+    compositeTransforms: Boolean(cfg.compositeTransforms)
+  };
 });
 
 // Slots of one host take turns for their first warm-up. Twice, when two slots started their
@@ -792,6 +795,7 @@ async function runWorkerSlot(slotId) {
       const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
       await Promise.resolve(window.seek(${seekArg}));
+      if (typeof window.__seek2mp4FlushCompositeTransforms === 'function') window.__seek2mp4FlushCompositeTransforms();
       await new Promise((res) => nraf(() => nraf(() => res(1))));
       return 1;
     })()`);
@@ -826,6 +830,7 @@ async function runWorkerSlot(slotId) {
     await wc.executeJavaScript(`(async () => {
       if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
       ${preSeek}
+      if (typeof window.__seek2mp4FlushCompositeTransforms === 'function') window.__seek2mp4FlushCompositeTransforms();
       if (window.__seek2mp4VT && typeof window.__seek2mp4VT.beginCompositorReset === 'function') {
         window.__seek2mp4VT.beginCompositorReset();
       }

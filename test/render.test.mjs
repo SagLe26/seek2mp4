@@ -1364,4 +1364,55 @@ window.seek(0);
     assert.equal(cli.status, 0, `CLI --audio failed: ${cli.stderr}`);
     assert.match(cli.stdout, /audio=mp4a/);
   });
+
+  it('avoids idle worker stall on heavy early segments and stays byte-identical across w=1/2/4', async () => {
+    const heavyHtml = path.join(tmpDir, 'heavy-early.html');
+    // s0 (t in [0,0.5)) and s1 (t in [0.5,1.0)) each burn ~30ms/frame (~450ms/seg at 30fps);
+    // s2..s7 (t >= 1.0) are fast. Under the old contiguous queue + protectHead, w0 serialized
+    // s0 and s1 while w1..w3 sat idle. Under the shared queue, s0 and s1 run on different workers.
+    fs.writeFileSync(heavyHtml, `<!doctype html><html><body style="margin:0;background:#111">
+      <div id="box" style="position:absolute;left:0;top:40px;width:40px;height:40px;background:#38bdf8"></div>
+      <script>
+        const box = document.getElementById('box');
+        window.seek = (t) => {
+          if (t < 1.0) {
+            const end = performance.now() + 30;
+            while (performance.now() < end) {}
+          }
+          box.style.transform = 'translate3d(' + (t * 60).toFixed(2) + 'px, 0, 0)';
+        };
+      </script></body></html>`);
+
+    const outHeavy = path.join(tmpDir, 'heavy-early-w4.mp4');
+    const resHeavy = await render({
+      entry: heavyHtml, output: outHeavy, width: 160, height: 120, fps: 30, duration: 4,
+      segmentSeconds: 0.5, workers: 4, preset: 'fast'
+    });
+    assert.equal(resHeavy.segments, 8);
+    const s0 = resHeavy.segmentStats.find((s) => s.segIndex === 0);
+    const s1 = resHeavy.segmentStats.find((s) => s.segIndex === 1);
+    assert.ok(s0 && s1, 'segments 0 and 1 must be present in stats');
+    assert.notEqual(s0.worker, s1.worker, `heavy early segments s0 (w${s0.worker}) and s1 (w${s1.worker}) must run on different workers instead of serializing behind direct-file head`);
+    const usedWorkers = new Set(resHeavy.segmentStats.map((s) => s.worker));
+    assert.equal(usedWorkers.size, 4, `all 4 workers must participate (used: ${[...usedWorkers].join(',')})`);
+
+    // Verify light page byte-identical output across w=1, w=2, w=4 (and opt-in compositeTransforms)
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
+    const outW1 = path.join(tmpDir, 'sched-dom-w1.mp4');
+    const outW2 = path.join(tmpDir, 'sched-dom-w2.mp4');
+    const outW4 = path.join(tmpDir, 'sched-dom-w4.mp4');
+    const outCt1 = path.join(tmpDir, 'sched-dom-ct-w1.mp4');
+    const outCt2 = path.join(tmpDir, 'sched-dom-ct-w2.mp4');
+    await render({ entry: domHtml, output: outW1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1 });
+    await render({ entry: domHtml, output: outW2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2 });
+    await render({ entry: domHtml, output: outW4, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 4 });
+    const h1 = sha256File(outW1);
+    assert.equal(sha256File(outW2), h1, 'dom-motion w=2 must match w=1 byte-for-byte');
+    assert.equal(sha256File(outW4), h1, 'dom-motion w=4 must match w=1 byte-for-byte');
+
+    await render({ entry: domHtml, output: outCt1, width: 320, height: 180, fps: 30, duration: 2, segmentSeconds: 1, workers: 1, compositeTransforms: true });
+    await render({ entry: domHtml, output: outCt2, width: 320, height: 180, fps: 30, duration: 2, segmentSeconds: 1, workers: 2, compositeTransforms: true });
+    assert.equal(sha256File(outCt2), sha256File(outCt1), 'compositeTransforms w=2 must match w=1 byte-for-byte on dom-motion');
+  });
 });

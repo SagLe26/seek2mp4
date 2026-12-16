@@ -61,6 +61,8 @@ Render options:
                               (local files only; slower on <video> pages)
   --graphite                  Experimental: rasterize with Skia Graphite. Heavy canvas 2D is ~2.5x
                               faster, but output is not byte-repeatable and some paths can mis-draw
+  --composite-transforms      Promote JS-animated style.transform elements with will-change: transform
+                              (faster on heavy DOM/CSS; pixels differ ~39-42 dB vs default)
   --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
   --audio [auto|none|<path>]  Pass-through mux AAC/MP4 audio without FFmpeg (default: none; bare --audio = auto)
@@ -155,6 +157,7 @@ function parseArgs(argv: string[]) {
   let stats = false;
   let atlas = false;
   let graphite = false;
+  let compositeTransforms = false;
   let daemon = false;
   let chunkFrames: number | undefined;
 
@@ -200,6 +203,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--stats') { stats = true; }
     else if (a === '--atlas') { atlas = true; }
     else if (a === '--graphite') { graphite = true; }
+    else if (a === '--composite-transforms') { compositeTransforms = true; }
     else if (a === '--daemon') { daemon = true; }
     else if (a === '--chunk-frames') { chunkFrames = Number(take(i++, a)); }
     else if (a.startsWith('-')) {
@@ -213,7 +217,7 @@ function parseArgs(argv: string[]) {
 
   return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
-    encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, graphite, daemon, chunkFrames };
+    encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
 
 function printStats(res: RenderResult): void {

@@ -9,11 +9,12 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeFaststartReserve, extractMp4AudioTrack, getGpuCapabilities, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
-import { shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
+const { parseTransformMaxScale, createCompositeTransformPromoter } = require(path.join(root, 'electron', 'composite-transforms.cjs'));
 const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 
@@ -746,5 +747,112 @@ describe('render preflight (setup state)', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('createSharedSchedule (shared dynamic queue)', () => {
+  const mkSegs = (n) => Array.from({ length: n }, (_, i) => ({ index: i, frames: 120, times: [], ffmpegArgs: [] }));
+
+  it('orders segments ascending and gives all segments to direct-file head when workers === 1', () => {
+    const segs = [mkSegs(4)[2], mkSegs(4)[0], mkSegs(4)[3], mkSegs(4)[1]];
+    const sched = createSharedSchedule(segs, 1, true);
+    assert.deepEqual(sched.pendingQueue.map((s) => s.index), [0, 1, 2, 3]);
+    assert.deepEqual([...sched.headSegSet], [0, 1, 2, 3]);
+    assert.equal(sched.headFirstSegIndex, 0);
+    assert.equal(sched.headLastSegIndex, 3);
+  });
+
+  it('only assigns segment 0 to direct-file head when workers > 1 so segment 1+ never stall behind worker 0', () => {
+    const sched = createSharedSchedule(mkSegs(8), 4, true);
+    assert.deepEqual(sched.pendingQueue.map((s) => s.index), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual([...sched.headSegSet], [0]);
+    assert.equal(sched.headFirstSegIndex, 0);
+    assert.equal(sched.headLastSegIndex, 0);
+  });
+
+  it('leaves headSegSet empty when not in direct-file mode', () => {
+    const sched = createSharedSchedule(mkSegs(4), 4, false);
+    assert.equal(sched.headSegSet.size, 0);
+    assert.equal(sched.headFirstSegIndex, -1);
+    assert.equal(sched.headLastSegIndex, -1);
+  });
+});
+
+describe('composite-transforms promoter', () => {
+  it('parseTransformMaxScale computes scale accurately across transform functions', () => {
+    assert.equal(parseTransformMaxScale('none'), 1);
+    assert.equal(parseTransformMaxScale('translate3d(12.5px, 4.2px, 0) rotate(15deg)'), 1);
+    assert.equal(parseTransformMaxScale('translate3d(0,0,0) scale(1.5)'), 1.5);
+    assert.equal(parseTransformMaxScale('scale(0.5, 2.5)'), 2.5);
+    assert.equal(parseTransformMaxScale('scaleX(-2.2)'), 2.2);
+    assert.equal(parseTransformMaxScale('scale3d(1.1, 2.3, 1)'), 2.3);
+    assert.equal(parseTransformMaxScale('scale(1.5) scale(1.5)'), 2.25);
+    assert.ok(Math.abs(parseTransformMaxScale('matrix(1.5, 1.5, -1.5, 1.5, 10, 20)') - Math.hypot(1.5, 1.5)) < 1e-9);
+    assert.ok(Math.abs(parseTransformMaxScale('matrix3d(2.5,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1)') - 2.5) < 1e-9);
+  });
+
+  it('promotes eligible elements and enforces scale, perspective, marker, and pixel-budget guards', () => {
+    const mkEl = (id, tf, w, h, extra = {}) => ({
+      nodeType: 1,
+      id,
+      tagName: extra.tagName || 'DIV',
+      offsetWidth: w,
+      offsetHeight: h,
+      parentElement: extra.parent || null,
+      style: { transform: tf, willChange: extra.willChange || '', transformStyle: extra.transformStyle || '' },
+      _cs: { transformStyle: extra.transformStyle || 'flat', perspective: extra.perspective || 'none' }
+    });
+    const body = mkEl('', 'translate3d(1px,0,0)', 1920, 1080, { tagName: 'BODY' });
+    const html = mkEl('', 'translate3d(1px,0,0)', 1920, 1080, { tagName: 'HTML' });
+    const mk = mkEl('__mk', 'translate3d(1px,0,0)', 8, 1);
+    const authorWc = mkEl('a', 'translate3d(1px,0,0)', 100, 100, { willChange: 'opacity' });
+    const bigScale = mkEl('s', 'translate3d(1px,0,0) scale(2.5)', 100, 100);
+    const persp = mkEl('p', 'perspective(800px) rotateY(20deg)', 100, 100);
+    const p3dParent = mkEl('pp', '', 200, 200, { transformStyle: 'preserve-3d' });
+    const p3dChild = mkEl('pc', 'translate3d(10px,0,0)', 100, 100, { parent: p3dParent });
+    const huge = mkEl('h', 'translate3d(1px,0,0)', 4000, 3000);
+    const hidden = mkEl('hid', 'translate3d(1px,0,0)', 0, 0);
+    const ok1 = mkEl('ok1', 'translate3d(5px,10px,0) scale(1.2)', 200, 200);
+    const ok2 = mkEl('ok2', 'translate3d(5px,10px,0)', 200, 200);
+    const ok3 = mkEl('ok3', 'translate3d(5px,10px,0)', 200, 200);
+
+    const all = [body, html, mk, authorWc, bigScale, persp, p3dChild, huge, hidden, ok1, ok2, ok3];
+    const fakeWin = {
+      document: { documentElement: html, body, querySelectorAll: () => all },
+      getComputedStyle: (el) => el._cs || { transformStyle: 'flat', perspective: 'none' }
+    };
+    const promoter = createCompositeTransformPromoter(fakeWin, {
+      maxScale: 2.0,
+      maxSinglePixels: 1_000_000,
+      maxTotalPixels: 90_000 // fits two 200x200 (40k each = 80k), not three (120k)
+    });
+    promoter.flush();
+
+    assert.equal(body.style.willChange, '');
+    assert.equal(html.style.willChange, '');
+    assert.equal(mk.style.willChange, '');
+    assert.equal(authorWc.style.willChange, 'opacity');
+    assert.equal(bigScale.style.willChange, '');
+    assert.equal(persp.style.willChange, '');
+    assert.equal(p3dChild.style.willChange, '');
+    assert.equal(huge.style.willChange, '');
+    assert.equal(hidden.style.willChange, '');
+    assert.equal(ok1.style.willChange, 'transform');
+    assert.equal(ok2.style.willChange, 'transform');
+    assert.equal(ok3.style.willChange, '', 'total pixel budget must cap additional promotions');
+    assert.deepEqual(promoter.getStats(), { promotedCount: 2, promotedPixels: 80_000 });
+
+    // When ok1 later scales above 2.0x, it is demoted and its pixel budget is reclaimed.
+    ok1.style.transform = 'translate3d(5px,10px,0) scale(2.4)';
+    promoter.inspectElement(ok1);
+    assert.equal(ok1.style.willChange, '');
+    assert.deepEqual(promoter.getStats(), { promotedCount: 1, promotedPixels: 40_000 });
+
+    // Hidden element becomes visible later and now gets promoted within reclaimed budget.
+    hidden.offsetWidth = 100;
+    hidden.offsetHeight = 100;
+    promoter.inspectElement(hidden);
+    assert.equal(hidden.style.willChange, 'transform');
+    assert.deepEqual(promoter.getStats(), { promotedCount: 2, promotedPixels: 50_000 });
   });
 });

@@ -223,6 +223,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const commitPaint = (idx) => {
+    if (flushCompositeTransforms) flushCompositeTransforms();
     setMarker(idx);
     const id = idx + 1;
     ctrl.onSent({ id, frame: Math.floor(idx / sub), k: idx % sub }, true);
@@ -391,13 +392,21 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   schedulePump();
 });
 
+let flushCompositeTransforms = null;
+
 if (typeof window !== 'undefined') {
   // Before any page script: set up the host environment Remotion bundles and HyperFrames
   // compositions expect from their own renderers (see page-hosts.cjs).
   if (ipcRenderer) {
     try {
-      const seekModeWire = ipcRenderer.sendSync('seek2mp4-page-config');
+      const pageCfg = ipcRenderer.sendSync('seek2mp4-page-config');
+      const seekModeWire = typeof pageCfg === 'string' ? pageCfg : (pageCfg && pageCfg.seekMode);
       if (seekModeWire) require('./page-hosts.cjs').primePageHost(window, seekModeWire);
+      if (pageCfg && typeof pageCfg === 'object' && pageCfg.compositeTransforms) {
+        const promoter = require('./composite-transforms.cjs').installCompositeTransforms(window);
+        flushCompositeTransforms = promoter.flush;
+        window.__seek2mp4FlushCompositeTransforms = promoter.flush;
+      }
     } catch {}
   }
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top

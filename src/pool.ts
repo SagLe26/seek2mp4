@@ -62,6 +62,7 @@ export interface PersistentPoolOptions {
   subframes: number;
   seekMode?: string;
   atlas?: boolean;
+  compositeTransforms?: boolean;
   blurMode?: 'subframe' | 'optical-flow';
   shutter?: number;
   encoder?: string;
@@ -173,35 +174,45 @@ interface WorkerSlot {
   pendingSegs: Set<number>;
 }
 
-function buildContiguousQueues(segments: SegmentJob[], workerCount: number): SegmentJob[][] {
-  const ordered = [...segments].sort((a, b) => a.index - b.index);
-  const queues: SegmentJob[][] = Array.from({ length: workerCount }, () => []);
-  const totalFrames = ordered.reduce((s, j) => s + j.frames, 0);
-  let idx = 0;
-  let remainingFrames = totalFrames;
-  for (let w = 0; w < workerCount; w++) {
-    const remainingWorkers = workerCount - w;
-    const remainingSegs = ordered.length - idx;
-    if (remainingSegs <= 0) break;
-    if (w === workerCount - 1) {
-      while (idx < ordered.length) queues[w].push(ordered[idx++]);
-      break;
-    }
-    const target = remainingFrames / remainingWorkers;
-    let acc = 0;
-    while (idx < ordered.length && (ordered.length - idx) > (remainingWorkers - 1)) {
-      const next = ordered[idx];
-      if (queues[w].length > 0 && acc + next.frames > target && Math.abs(acc - target) <= Math.abs(acc + next.frames - target)) {
-        break;
+export interface SharedSchedule {
+  pendingQueue: SegmentJob[];
+  headSegSet: Set<number>;
+  headFirstSegIndex: number;
+  headLastSegIndex: number;
+}
+
+/**
+ * Shared dynamic FIFO segment queue ordered by segment index.
+ * - No worker sits idle while any segment remains unstarted.
+ * - Every worker receives strictly increasing segment indices (no backward virtual-time rewinds).
+ * - In direct-file mode:
+ *   - workerCount === 1: worker 0 writes every segment directly to outputPath (zero SHM copies).
+ *   - workerCount > 1: whichever worker claims the first segment writes it directly to outputPath
+ *     at reserveBytes (closeDirect = true); all later segments use the normal SHM/spill path and
+ *     are appended in order after headEndOffset in finalizeDirectMp4().
+ */
+export function createSharedSchedule(
+  segments: SegmentJob[],
+  workerCount: number,
+  directFile: boolean
+): SharedSchedule {
+  const pendingQueue = [...segments].sort((a, b) => a.index - b.index);
+  const headSegSet = new Set<number>();
+  let headFirstSegIndex = -1;
+  let headLastSegIndex = -1;
+  if (directFile && pendingQueue.length > 0) {
+    headFirstSegIndex = pendingQueue[0].index;
+    if (workerCount <= 1) {
+      for (const seg of pendingQueue) {
+        headSegSet.add(seg.index);
+        headLastSegIndex = seg.index;
       }
-      queues[w].push(next);
-      acc += next.frames;
-      remainingFrames -= next.frames;
-      idx++;
-      if (acc >= target) break;
+    } else {
+      headSegSet.add(headFirstSegIndex);
+      headLastSegIndex = headFirstSegIndex;
     }
   }
-  return queues;
+  return { pendingQueue, headSegSet, headFirstSegIndex, headLastSegIndex };
 }
 
 export function shouldUseSharedHost(opts: {
@@ -233,9 +244,10 @@ function readUint32ArrayLE(buf: Buffer): Uint32Array {
 interface ActiveJobState {
   segments: SegmentJob[];
   totalFrames: number;
-  workerQueues: SegmentJob[][];
+  pendingQueue: SegmentJob[];
   directStream?: DirectStreamConfig;
   headSegSet: Set<number>;
+  headFirstSegIndex: number;
   headLastSegIndex: number;
   headEndOffset: number;
   tailShmEstBytes: number;
@@ -430,29 +442,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
   };
 
-  const takeNextJob = (job: ActiveJobState, workerId: number): SegmentJob | undefined => {
-    const own = job.workerQueues[workerId];
-    if (own && own.length > 0) return own.shift();
-    const protectHead = job.directStream?.mode === 'direct-file';
-    let bestIdx = -1;
-    let bestFrames = 0;
-    for (let j = 0; j < job.workerQueues.length; j++) {
-      if (protectHead && j === 0) continue;
-      const q = job.workerQueues[j];
-      if (!q || q.length === 0) continue;
-      const rem = q.reduce((s, seg) => s + seg.frames, 0);
-      if (rem > bestFrames) {
-        bestFrames = rem;
-        bestIdx = j;
-      }
-    }
-    if (bestIdx !== -1) return job.workerQueues[bestIdx].pop();
-    return undefined;
-  };
+  const takeNextJob = (job: ActiveJobState): SegmentJob | undefined => job.pendingQueue.shift();
 
   const dispatchNext = (slot: WorkerSlot) => {
     if (closed || poolFatal || !activeJob || activeJob.settled || !slot.ready || !slot.sock || slot.busy) return;
-    const seg = takeNextJob(activeJob, slot.id);
+    const seg = takeNextJob(activeJob);
     if (!seg) {
       if (activeJob.shutdownWhenIdle) {
         slot.shuttingDown = true;
@@ -468,10 +462,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     let closeDirect = true;
     const ds = activeJob.directStream;
     if (ds?.mode === 'direct-file') {
-      if (slot.id === 0 && activeJob.headSegSet.has(seg.index)) {
+      if (activeJob.headSegSet.has(seg.index)) {
         outMode = 1;
         directTarget = ds.outputPath;
-        directOffset = seg.index === 0 ? ds.reserveBytes : -1;
+        directOffset = seg.index === activeJob.headFirstSegIndex ? ds.reserveBytes : -1;
         closeDirect = seg.index === activeJob.headLastSegIndex;
       } else {
         const segEst = seg.frames * ds.estBytesPerFrame;
@@ -740,6 +734,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sub: opts.subframes,
     seekMode: currentSeekMode,
     atlas: Boolean(opts.atlas),
+    compositeTransforms: Boolean(opts.compositeTransforms),
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
     encoder: opts.encoder || 'nvenc',
@@ -852,15 +847,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
 
     const totalFrames = jobOpts.segments.reduce((sum, s) => sum + s.frames, 0);
-    const workerQueues = buildContiguousQueues(jobOpts.segments, workerCount);
-    const headSegSet = new Set<number>();
-    let headLastSegIndex = -1;
-    if (jobOpts.directStream?.mode === 'direct-file' && workerQueues[0] && workerQueues[0].length > 0) {
-      for (const seg of workerQueues[0]) {
-        headSegSet.add(seg.index);
-        headLastSegIndex = seg.index;
-      }
-    }
+    const schedule = createSharedSchedule(
+      jobOpts.segments,
+      workerCount,
+      jobOpts.directStream?.mode === 'direct-file'
+    );
 
     return await new Promise<PoolJobResult>((resolve, reject) => {
       const onAbort = () => failPool(new Error('Render aborted'));
@@ -868,10 +859,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       activeJob = {
         segments: jobOpts.segments,
         totalFrames,
-        workerQueues,
+        pendingQueue: schedule.pendingQueue,
         directStream: jobOpts.directStream,
-        headSegSet,
-        headLastSegIndex,
+        headSegSet: schedule.headSegSet,
+        headFirstSegIndex: schedule.headFirstSegIndex,
+        headLastSegIndex: schedule.headLastSegIndex,
         headEndOffset: jobOpts.directStream?.mode === 'direct-file' ? jobOpts.directStream.reserveBytes : 0,
         tailShmEstBytes: 0,
         segDirectTarget: new Map(),

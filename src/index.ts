@@ -145,6 +145,15 @@ export interface RenderOptions {
    */
   graphite?: boolean;
   /**
+   * Automatically promote JS-animated DOM elements (inline `style.transform !== 'none'`) with
+   * `will-change: transform` so Chromium composites cached GPU tiles instead of re-rasterizing
+   * them every frame. Faster on heavy DOM/CSS pages, but pixels differ (~39-42 dB PSNR vs default)
+   * because moving layers are sampled bilinearly from cached rasters instead of re-rastered at
+   * each subpixel/scale delta. Skips elements scaled >2x, perspective/preserve-3d, and caps
+   * promoted layer area to protect VRAM. Off by default.
+   */
+  compositeTransforms?: boolean;
+  /**
    * With subframes >= 2, paint up to 8 subframes of a frame in one Chromium paint, one per copy
    * of the page in a grid (local file entries only). Output is repeatable but not byte-identical
    * to a normal render: gradients can differ by one level. Pages that decode video get slower,
@@ -205,6 +214,7 @@ export interface RendererOptions {
   allowStatic?: boolean;
   remotion?: RemotionOptions;
   graphite?: boolean;
+  compositeTransforms?: boolean;
   atlas?: boolean;
   encoder?: EncoderChoice;
   preset?: NvencPreset;
@@ -1188,6 +1198,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       poolResult = await runWorkerPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+        compositeTransforms: Boolean(options.compositeTransforms),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, segments, directStream,
@@ -1280,6 +1291,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+        compositeTransforms: Boolean(options.compositeTransforms),
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
         tmpDir, waitReady: false
@@ -1361,6 +1373,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+      compositeTransforms: Boolean(options.compositeTransforms),
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
       tmpDir, waitReady: true
