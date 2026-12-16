@@ -9,7 +9,11 @@
 // Guards:
 // - Never touches #__mk/#__mk2, <html>/<body>, non-root SVG shapes, or author-defined will-change.
 // - Skips/demotes elements scaled above maxScale (default 1.25x), below minScale (default 0.5x),
-//   or zoomed more than maxScaleRatio (default 1.25x) above their promoted scale so text stays sharp.
+//   or zoomed more than maxScaleRatio (default 1.25x) above their promoted scale so text/sharp
+//   elements stay crisp. Elements whose painted content is confirmed smooth-only (empty of
+//   children/text/pseudo-elements, no replaced/media tags, no visible border/outline or url()
+//   background, and styled with gradient/box-shadow/blur) keep promotion across [minScale, maxScale]
+//   so smooth orbs/glows do not demote and re-raster every frame (opt-out: SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0).
 // - Skips/demotes elements using 3D perspective/rotateX/rotateY/rotate3d or preserve-3d (including
 //   when perspective or preserve-3d is set on an ancestor).
 // - Bounds total promoted layer area (default 32 Mpx ~ 128 MB RGBA8 per worker) and single-layer
@@ -24,6 +28,11 @@ const DEFAULT_MAX_TOTAL_PIXELS = 32_000_000;
 
 const TF_FN_RE = /([a-z0-9]+)\s*\(([^)]*)\)/gi;
 const PERSPECTIVE_FN_RE = /\b(?:perspective|rotate[xy]|rotate3d)\s*\(/i;
+const NON_SMOOTH_TAGS = new Set([
+  'IMG', 'SVG', 'CANVAS', 'VIDEO', 'PICTURE', 'IFRAME',
+  'OBJECT', 'EMBED', 'INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'
+]);
+const BORDER_SIDES = ['Top', 'Right', 'Bottom', 'Left'];
 
 function parseTransformMaxScale(tf) {
   if (!tf || tf === 'none') return 1;
@@ -103,7 +112,61 @@ function createCompositeTransformPromoter(win, opts = {}) {
   let fullScansRemaining = 2;
   let mo = null;
 
+  const allowSmoothScaleRatio = opts.smoothScaleRatio !== undefined
+    ? Boolean(opts.smoothScaleRatio)
+    : !(typeof process !== 'undefined' && process.env && process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE === '0');
+
   const isNonRootSvg = (el) => Boolean(SVGEl && el instanceof SVGEl && String(el.tagName || '').toLowerCase() !== 'svg');
+
+  const hasVisibleBorder = (cs) => {
+    for (let i = 0; i < BORDER_SIDES.length; i++) {
+      const s = BORDER_SIDES[i];
+      const style = cs['border' + s + 'Style'];
+      if (style && style !== 'none' && style !== 'hidden') {
+        if (parseFloat(cs['border' + s + 'Width']) > 0) return true;
+      }
+    }
+    const outStyle = cs.outlineStyle;
+    if (outStyle && outStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) return true;
+    if (cs.borderImageSource && cs.borderImageSource !== 'none') return true;
+    return false;
+  };
+
+  const hasPseudoBox = (el, pseudo) => {
+    try {
+      const pcs = win.getComputedStyle(el, pseudo);
+      if (!pcs) return false;
+      const c = pcs.content;
+      return Boolean(c && c !== 'none' && c !== 'normal');
+    } catch {
+      return false;
+    }
+  };
+
+  const isSmoothPaintedElement = (el) => {
+    if (!getCS) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (NON_SMOOTH_TAGS.has(tag)) return false;
+    if (typeof el.childElementCount === 'number' ? el.childElementCount > 0 : Boolean(el.firstElementChild)) {
+      return false;
+    }
+    if (el.textContent && String(el.textContent).trim().length > 0) return false;
+    if (hasPseudoBox(el, '::before') || hasPseudoBox(el, '::after')) return false;
+    let cs;
+    try {
+      cs = getCS(el);
+    } catch {
+      return false;
+    }
+    if (!cs) return false;
+    if (hasVisibleBorder(cs)) return false;
+    const bgImg = String(cs.backgroundImage || '');
+    if (/\burl\s*\(/i.test(bgImg)) return false;
+    const hasGradient = /gradient\s*\(/i.test(bgImg);
+    const hasShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+    const hasBlur = /\bblur\s*\(/i.test(String(cs.filter || ''));
+    return hasGradient || hasShadow || hasBlur;
+  };
 
   const has3dPerspective = (el, tf) => {
     if (PERSPECTIVE_FN_RE.test(tf)) return true;
@@ -143,11 +206,13 @@ function createCompositeTransformPromoter(win, opts = {}) {
       if (tf && tf !== 'none') {
         const curScale = parseTransformMaxScale(tf);
         const rec = ourPromoted.get(el);
-        if (
-          curScale > maxScale
-          || (rec && rec.scale > 0 && curScale > rec.scale * maxScaleRatio)
-          || PERSPECTIVE_FN_RE.test(tf)
-        ) {
+        if (curScale > maxScale || PERSPECTIVE_FN_RE.test(tf)) {
+          demote(el);
+        } else if (rec && rec.scale > 0 && curScale > rec.scale * maxScaleRatio) {
+          if (allowSmoothScaleRatio) {
+            if (rec.smooth === undefined) rec.smooth = isSmoothPaintedElement(el);
+            if (rec.smooth) return;
+          }
           demote(el);
         }
       }

@@ -87,7 +87,8 @@ const pageSeekModes = new Map();
 ipcMain.on('seek2mp4-page-config', (ev) => {
   ev.returnValue = {
     seekMode: pageSeekModes.get(ev.sender.id) || null,
-    compositeTransforms: cfg.compositeTransforms !== false
+    compositeTransforms: cfg.compositeTransforms !== false,
+    smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0'
   };
 });
 

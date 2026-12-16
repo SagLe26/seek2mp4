@@ -1502,4 +1502,54 @@ window.seek(0);
       'Canvas 2D > 162 px SDFT text across segments must be byte-identical between w=1 and w=2'
     );
   });
+
+  it('smooth-only scale-ratio guard keeps animated glow orbs promoted (w=1 == w=2 byte-identical) and honors SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0', async () => {
+    const orbsHtml = path.join(tmpDir, 'smooth-orbs-scale.html');
+    fs.writeFileSync(orbsHtml, `<!doctype html><html><head><meta charset="utf-8"><style>
+      *{box-sizing:border-box;margin:0;padding:0}
+      html,body{width:1920px;height:1080px;overflow:hidden;background:#0b1020}
+      .orb{position:absolute;border-radius:50%;box-shadow:0 0 80px rgba(56,189,248,0.28)}
+    </style></head><body><div id="wrap"></div><script>
+      const pal=['#38bdf8','#818cf8'];
+      const orbs=[];
+      for(let i=0;i<2;i++){
+        const d=document.createElement('div'); d.className='orb';
+        const sz=60+(i*11)%160; d.style.width=sz+'px'; d.style.height=sz+'px';
+        d.style.background='radial-gradient(circle at 35% 35%,'+pal[i]+'55,'+pal[i]+'08 70%,transparent)';
+        wrap.appendChild(d);
+        orbs.push({el:d, bx:(i*107)%1700, by:(i*193)%900, ph:i*0.7});
+      }
+      window.seek = (t) => {
+        for (const o of orbs) {
+          const x = (o.bx + Math.sin(t * 0.6 + o.ph) * 60).toFixed(1);
+          const y = (o.by + Math.cos(t * 0.5 + o.ph) * 50).toFixed(1);
+          const sc = (0.85 + 0.25 * Math.sin(t * 0.9 + o.ph)).toFixed(3);
+          o.el.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + sc + ')';
+        }
+      };
+      window.seek(0);
+    </script></body></html>`);
+
+    const common = { entry: orbsHtml, width: 1920, height: 1080, fps: 60, duration: 4, segmentSeconds: 2, preset: 'fast' };
+    const outW1 = path.join(tmpDir, 'smooth-orbs-w1.mp4');
+    const outW2 = path.join(tmpDir, 'smooth-orbs-w2.mp4');
+    const outOptOut = path.join(tmpDir, 'smooth-orbs-optout-w1.mp4');
+
+    const prevEnv = process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
+    delete process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
+    try {
+      await render({ ...common, output: outW1, workers: 1 });
+      await render({ ...common, output: outW2, workers: 2 });
+      const h1 = sha256File(outW1);
+      const h2 = sha256File(outW2);
+      assert.equal(h1, h2, 'smooth-only orbs scaling 0.6..1.1 must remain promoted and match w=1 == w=2 byte-for-byte');
+
+      process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE = '0';
+      await render({ ...common, output: outOptOut, workers: 1 });
+      assert.notEqual(sha256File(outOptOut), h1, 'SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0 must restore legacy demotion path');
+    } finally {
+      if (prevEnv === undefined) delete process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
+      else process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE = prevEnv;
+    }
+  });
 });

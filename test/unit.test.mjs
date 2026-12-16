@@ -903,6 +903,110 @@ describe('composite-transforms promoter', () => {
     promoter.inspectElement(smallStart);
     assert.equal(smallStart.style.willChange, 'transform');
   });
+
+  it('keeps promotion across maxScaleRatio for smooth-only painted elements and demotes text, borders, media, pseudo-boxes, and opt-out', () => {
+    const mkEl = (id, tf, cs = {}, extra = {}) => ({
+      nodeType: 1,
+      id,
+      tagName: extra.tagName || 'DIV',
+      offsetWidth: 160,
+      offsetHeight: 160,
+      childElementCount: extra.childElementCount ?? 0,
+      textContent: extra.textContent ?? '',
+      parentElement: null,
+      style: { transform: tf, willChange: '', transformStyle: '' },
+      _cs: {
+        transformStyle: 'flat',
+        perspective: 'none',
+        borderTopStyle: 'none', borderTopWidth: '0px',
+        borderRightStyle: 'none', borderRightWidth: '0px',
+        borderBottomStyle: 'none', borderBottomWidth: '0px',
+        borderLeftStyle: 'none', borderLeftWidth: '0px',
+        outlineStyle: 'none', outlineWidth: '0px',
+        borderImageSource: 'none',
+        backgroundImage: 'none',
+        boxShadow: 'none',
+        filter: 'none',
+        ...cs
+      },
+      _pseudo: extra.pseudo || {}
+    });
+    const html = mkEl('', '', {}, { tagName: 'HTML' });
+    const body = mkEl('', '', {}, { tagName: 'BODY' });
+
+    const smoothOrb = mkEl('orb', 'scale(0.6)', {
+      backgroundImage: 'radial-gradient(circle at 35% 35%, #38bdf855, transparent)',
+      boxShadow: '0 0 80px rgba(56,189,248,0.28)'
+    });
+    const smoothBlur = mkEl('blur', 'scale(0.6)', { filter: 'blur(18px)' });
+    const withText = mkEl('txt', 'scale(0.6)', { backgroundImage: 'linear-gradient(#fff, #000)' }, { textContent: 'Hello' });
+    const withChild = mkEl('ch', 'scale(0.6)', { boxShadow: '0 0 20px #000' }, { childElementCount: 1 });
+    const withBorder = mkEl('bd', 'scale(0.6)', {
+      backgroundImage: 'linear-gradient(#fff, #000)',
+      borderTopStyle: 'solid',
+      borderTopWidth: '2px'
+    });
+    const withUrlBg = mkEl('url', 'scale(0.6)', { backgroundImage: 'url(photo.png), linear-gradient(#000, #fff)' });
+    const imgTag = mkEl('img', 'scale(0.6)', { boxShadow: '0 0 20px #000' }, { tagName: 'IMG' });
+    const withPseudo = mkEl('ps', 'scale(0.6)', { boxShadow: '0 0 20px #000' }, { pseudo: { '::before': { content: '""' } } });
+    const plainSolid = mkEl('flat', 'scale(0.6)', {});
+
+    const all = [smoothOrb, smoothBlur, withText, withChild, withBorder, withUrlBg, imgTag, withPseudo, plainSolid];
+    const fakeWin = {
+      document: { documentElement: html, body, querySelectorAll: () => all },
+      getComputedStyle: (el, pseudo) => {
+        if (pseudo) return (el._pseudo && el._pseudo[pseudo]) || { content: 'none' };
+        return el._cs;
+      }
+    };
+
+    const promoter = createCompositeTransformPromoter(fakeWin);
+    promoter.flush();
+    for (const el of all) assert.equal(el.style.willChange, 'transform', `${el.id} must promote at 0.6x`);
+
+    // Zoom 0.6 -> 1.1 (1.83x > 1.25 maxScaleRatio, still <= 1.25 maxScale)
+    for (const el of all) {
+      el.style.transform = 'scale(1.1)';
+      promoter.inspectElement(el);
+    }
+    assert.equal(smoothOrb.style.willChange, 'transform', 'smooth radial-gradient+shadow orb must stay promoted');
+    assert.equal(smoothBlur.style.willChange, 'transform', 'smooth blur element must stay promoted');
+    assert.equal(withText.style.willChange, '', 'element with text must demote');
+    assert.equal(withChild.style.willChange, '', 'element with children must demote');
+    assert.equal(withBorder.style.willChange, '', 'element with visible border must demote');
+    assert.equal(withUrlBg.style.willChange, '', 'element with url() background must demote');
+    assert.equal(imgTag.style.willChange, '', 'IMG element must demote');
+    assert.equal(withPseudo.style.willChange, '', 'element with ::before pseudo-box must demote');
+    assert.equal(plainSolid.style.willChange, '', 'plain solid element without gradient/shadow/blur must demote');
+
+    // Above absolute maxScale (1.25), even smooth elements must still demote.
+    smoothOrb.style.transform = 'scale(1.3)';
+    promoter.inspectElement(smoothOrb);
+    assert.equal(smoothOrb.style.willChange, '', 'smooth element above maxScale 1.25 must still demote');
+
+    // Opt-out via smoothScaleRatio: false (and SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0) restores demotion on smooth orbs.
+    const smoothOptOut = mkEl('orb2', 'scale(0.6)', {
+      backgroundImage: 'radial-gradient(circle, #38bdf8, transparent)',
+      boxShadow: '0 0 40px #38bdf8'
+    });
+    const fakeWin2 = {
+      document: { documentElement: html, body, querySelectorAll: () => [smoothOptOut] },
+      getComputedStyle: (el, pseudo) => (pseudo ? { content: 'none' } : el._cs)
+    };
+    const prevEnv = process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
+    process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE = '0';
+    try {
+      const pOptOut = createCompositeTransformPromoter(fakeWin2);
+      pOptOut.flush();
+      assert.equal(smoothOptOut.style.willChange, 'transform');
+      smoothOptOut.style.transform = 'scale(1.1)';
+      pOptOut.inspectElement(smoothOptOut);
+      assert.equal(smoothOptOut.style.willChange, '', 'SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0 must demote smooth orbs');
+    } finally {
+      if (prevEnv === undefined) delete process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE;
+      else process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE = prevEnv;
+    }
+  });
 });
 
 describe('virtual-time sync fast path', () => {

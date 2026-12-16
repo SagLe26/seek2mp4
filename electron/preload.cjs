@@ -520,7 +520,9 @@ if (typeof window !== 'undefined') {
       const seekModeWire = typeof pageCfg === 'string' ? pageCfg : (pageCfg && pageCfg.seekMode);
       if (seekModeWire) require('./page-hosts.cjs').primePageHost(window, seekModeWire);
       if (pageCfg && typeof pageCfg === 'object' && pageCfg.compositeTransforms) {
-        const promoter = require('./composite-transforms.cjs').installCompositeTransforms(window);
+        const promoter = require('./composite-transforms.cjs').installCompositeTransforms(window, {
+          smoothScaleRatio: pageCfg.smoothScaleRatio !== false
+        });
         flushCompositeTransforms = promoter.flush;
         window.__seek2mp4FlushCompositeTransforms = promoter.flush;
       }
