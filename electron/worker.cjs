@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
+const { resolvePaintRate } = require('./paint-rate.cjs');
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const emitRaw = (obj) => {
@@ -54,19 +55,6 @@ const MAX_IN_FLIGHT_CAP = 8;
 // at preset P1 with 2 workers is ~3% slower (2.86 vs 2.76 s). Bytes do not depend on depth.
 const DEFAULT_MAX_IN_FLIGHT = 3;
 const SEEK_GRACE_MS = 3000;
-// Core v4.3: with demand-driven requestAnimationFrame in preload.cjs (zero idle Blink BeginMainFrames),
-// 720 Hz (1.39 ms period) matches Chromium's ~1.35 ms 1080p OSR paint latency cleanly: avoids both the
-// 960 Hz (1.04 ms) Nyquist beat penalty (-8.6% wall & -22% CPU on dom-motion sub=8) and the 480 Hz
-// quantization floor on shared-host motion-reel/NVOF. Atlas paints 4-8x fewer times and stays at 480 Hz.
-const DEFAULT_PAINT_RATE = 720;
-const ADAPTIVE_ATLAS_PAINT_RATE = 480;
-
-const resolvePaintRate = (isAtlas = false, _sharedSlots = 1) => {
-  const n = Number(process.env.SEEK2MP4_PAINT_RATE);
-  if (Number.isInteger(n) && n >= 1 && n <= 1920) return n;
-  if (isAtlas) return ADAPTIVE_ATLAS_PAINT_RATE;
-  return DEFAULT_PAINT_RATE;
-};
 
 const resolveEnvMaxInFlight = (fallback) => {
   const def = Math.max(1, Math.min(MAX_IN_FLIGHT_CAP, Number(fallback) || DEFAULT_MAX_IN_FLIGHT));
@@ -342,9 +330,17 @@ async function runWorkerSlot(slotId) {
   });
   src.setContentSize(winW, winH);
   const wc = src.webContents;
-  const hostSlotCount = Array.isArray(cfg.workerIds) && cfg.workerIds.length > 0 ? cfg.workerIds.length : 1;
-  const activePaintRate = resolvePaintRate(Boolean(atlas), hostSlotCount);
-  let curPaintRate = activePaintRate;
+  let pageUsesWebgl = false;
+  let activeWorkers = 1;
+  let inSegment = false;
+  const computePaintRate = () => resolvePaintRate({
+    webglUsed: pageUsesWebgl,
+    activeWorkers,
+    subframes: sub,
+    atlas: Boolean(atlas),
+    envPaintRate: process.env.SEEK2MP4_PAINT_RATE
+  });
+  let curPaintRate = computePaintRate();
   let idleThrottleTimer = null;
   const setPaintRateFast = (rate) => {
     if (idleThrottleTimer) { clearTimeout(idleThrottleTimer); idleThrottleTimer = null; }
@@ -353,6 +349,15 @@ async function runWorkerSlot(slotId) {
       curPaintRate = rate;
     }
   };
+  const onWebglUsed = (ev) => {
+    if (ev.sender !== wc) return;
+    if (pageUsesWebgl) return;
+    pageUsesWebgl = true;
+    if (!slotClosing && !globalClosing && inSegment) {
+      setPaintRateFast(computePaintRate());
+    }
+  };
+  ipcMain.on('seek2mp4-webgl-used', onWebglUsed);
   const scheduleIdleThrottle = () => {
     if (idleThrottleTimer) clearTimeout(idleThrottleTimer);
     // Only drop to 30 fps after 2 s of true daemon/pool idle so back-to-back warm renders
@@ -365,7 +370,7 @@ async function runWorkerSlot(slotId) {
       }
     }, 2000);
   };
-  wc.setFrameRate(activePaintRate);
+  wc.setFrameRate(curPaintRate);
 
   let fatalReject = null;
   const fatalPromise = new Promise((_, reject) => { fatalReject = reject; });
@@ -572,6 +577,9 @@ async function runWorkerSlot(slotId) {
     if (!targetUrl) return;
     currentUrl = targetUrl;
     currentSeekMode = targetSeekMode || 'auto';
+    pageUsesWebgl = false;
+    activeWorkers = 1;
+    setPaintRateFast(computePaintRate());
     if (atlas) return prepareAtlasPage(targetUrl, currentSeekMode);
     pageSeekModes.set(wc.id, currentSeekMode);
     await wc.loadURL(targetUrl);
@@ -1001,7 +1009,7 @@ async function runWorkerSlot(slotId) {
       await new Promise((resolve) => { wakeReader = resolve; });
       continue;
     }
-    setPaintRateFast(activePaintRate);
+    setPaintRateFast(computePaintRate());
     const rawLine = cmdQueue.shift();
     let cmd;
     try { cmd = JSON.parse(rawLine); } catch { continue; }
@@ -1032,6 +1040,9 @@ async function runWorkerSlot(slotId) {
     }
     if (cmd.type !== 'segment') continue;
 
+    activeWorkers = Math.max(1, Number(cmd.activeWorkers) || 1);
+    inSegment = true;
+    setPaintRateFast(computePaintRate());
     const segStarted = performance.now();
     activeSegIndex = cmd.segIndex;
     activeReportProgress = Boolean(cmd.reportProgress);
@@ -1123,6 +1134,7 @@ async function runWorkerSlot(slotId) {
       ]);
     } finally {
       capturing = false;
+      inSegment = false;
     }
     const runMs = performance.now() - tRun;
     if (!nativeAcc) await sendChain;
@@ -1184,6 +1196,7 @@ async function runWorkerSlot(slotId) {
   if (idleThrottleTimer) { clearTimeout(idleThrottleTimer); idleThrottleTimer = null; }
   ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
+  ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
   ipcMain.removeListener('acc-drain-done', onAccDrainDone);
   try { sock.end(); } catch {}
   await waitActiveTexturesDrained(250);

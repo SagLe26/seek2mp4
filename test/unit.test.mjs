@@ -18,6 +18,7 @@ const { parseTransformMaxScale, createCompositeTransformPromoter } = require(pat
 const { install: installVirtualTime } = require(path.join(root, 'electron', 'virtual-time.cjs'));
 const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
+const { resolvePaintRate, DEFAULT_PAINT_RATE, ADAPTIVE_ATLAS_PAINT_RATE, WEBGL_MULTI_WORKER_PAINT_RATE } = require(path.join(root, 'electron', 'paint-rate.cjs'));
 
 function loadYuvBufferRing() {
   const html = fs.readFileSync(path.join(root, 'electron', 'acc.html'), 'utf8');
@@ -1035,5 +1036,39 @@ describe('pool telemetry and --stats formatting', () => {
     assert.ok(lines.some((l) => l.includes('w1: s1[0.00-0.50s] s2[0.80-1.20s]')));
     assert.ok(lines.some((l) => l.startsWith('Frames (n=8): p50=')));
     assert.ok(lines.some((l) => l.startsWith('Slowest 5: f6(s2:0,w1)=150ms')));
+  });
+});
+
+describe('resolvePaintRate (WebGL-gated multi-worker rule)', () => {
+  it('drops to 360 Hz only when webglUsed && activeWorkers >= 3 && subframes === 1 && !atlas', () => {
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 3, subframes: 1, atlas: false }), WEBGL_MULTI_WORKER_PAINT_RATE);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false }), 360);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 8, subframes: 1, atlas: false }), 360);
+
+    // Below 3 active workers stays at 720 Hz
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 1, subframes: 1, atlas: false }), DEFAULT_PAINT_RATE);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 2, subframes: 1, atlas: false }), DEFAULT_PAINT_RATE);
+
+    // Non-WebGL pages stay at 720 Hz at all worker counts
+    assert.equal(resolvePaintRate({ webglUsed: false, activeWorkers: 1, subframes: 1, atlas: false }), DEFAULT_PAINT_RATE);
+    assert.equal(resolvePaintRate({ webglUsed: false, activeWorkers: 4, subframes: 1, atlas: false }), DEFAULT_PAINT_RATE);
+
+    // subframes > 1 stays at 720 Hz even with WebGL + >=3 workers
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 2, atlas: false }), DEFAULT_PAINT_RATE);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 8, atlas: false }), DEFAULT_PAINT_RATE);
+
+    // Atlas mode stays at 480 Hz regardless of WebGL / activeWorkers
+    assert.equal(resolvePaintRate({ webglUsed: false, activeWorkers: 4, subframes: 1, atlas: true }), ADAPTIVE_ATLAS_PAINT_RATE);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: true }), ADAPTIVE_ATLAS_PAINT_RATE);
+  });
+
+  it('honors SEEK2MP4_PAINT_RATE override and ignores invalid values', () => {
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '720' }), 720);
+    assert.equal(resolvePaintRate({ webglUsed: false, activeWorkers: 1, subframes: 1, atlas: true, envPaintRate: '500' }), 500);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '' }), 360);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '0' }), 360);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '1921' }), 360);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: '360.5' }), 360);
+    assert.equal(resolvePaintRate({ webglUsed: true, activeWorkers: 4, subframes: 1, atlas: false, envPaintRate: 'abc' }), 360);
   });
 });

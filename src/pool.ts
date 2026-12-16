@@ -253,6 +253,7 @@ function readUint32ArrayLE(buf: Buffer): Uint32Array {
 
 interface ActiveJobState {
   segments: SegmentJob[];
+  activeWorkers: number;
   totalFrames: number;
   pendingQueue: SegmentJob[];
   directStream?: DirectStreamConfig;
@@ -510,6 +511,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       JSON.stringify({
         type: 'segment',
         segIndex: seg.index,
+        activeWorkers: activeJob.activeWorkers,
         frames: seg.frames,
         times: seg.times,
         ffmpegArgs: seg.ffmpegArgs,
@@ -904,6 +906,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
       activeJob = {
         segments: jobOpts.segments,
+        activeWorkers: Math.max(1, Math.min(workerCount, jobOpts.segments.length)),
         totalFrames,
         pendingQueue: schedule.pendingQueue,
         directStream: jobOpts.directStream,

@@ -398,6 +398,21 @@ if (typeof window !== 'undefined') {
   // Before any page script: set up the host environment Remotion bundles and HyperFrames
   // compositions expect from their own renderers (see page-hosts.cjs).
   if (ipcRenderer) {
+    let webglNotified = false;
+    const watchWebgl = (Ctor) => {
+      if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
+      const orig = Ctor.prototype.getContext;
+      Ctor.prototype.getContext = function (type) {
+        const res = orig.apply(this, arguments);
+        if (!webglNotified && res && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')) {
+          webglNotified = true;
+          try { ipcRenderer.send('seek2mp4-webgl-used'); } catch {}
+        }
+        return res;
+      };
+    };
+    watchWebgl(window.HTMLCanvasElement);
+    watchWebgl(window.OffscreenCanvas);
     try {
       const pageCfg = ipcRenderer.sendSync('seek2mp4-page-config');
       const seekModeWire = typeof pageCfg === 'string' ? pageCfg : (pageCfg && pageCfg.seekMode);
