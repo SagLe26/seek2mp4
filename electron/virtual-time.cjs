@@ -80,6 +80,7 @@ function install(win) {
   const isVirtual = () => active && !pausedForReady; // timers & idle callbacks
   const isClockVirtual = () => active; // clock, rAF, WAAPI/CSS stay pinned at virtualNow=0 during awaitReady
   const netIdleEnabled = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_NET_IDLE !== '0');
+  const preBootstrapCssGuard = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VT_PRELOAD_CSS_GUARD !== '0');
   const virtualAudioEnabled = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VIRTUAL_AUDIO !== '0');
 
   const metrics = {
@@ -1197,8 +1198,46 @@ function install(win) {
     }
   }
 
-  const onCssAnimStart = () => {
+  // Before the first virtual frame is stepped the page loads in real time while the virtual clock is pinned at 0.
+  // A slow load (busy machine) lets Blink advance CSS animations/transitions in real time and
+  // dispatch start/iteration/end events that cannot have happened at virtual time 0 (round 46:
+  // a 500 ms keyframe animation ended during a 600 ms load). Pin the animation back to virtual 0
+  // and drop the event unless it is legitimate at virtual 0; Blink re-fires it when virtual time
+  // actually reaches it.
+  function cssAnimPhaseAtNow(ev) {
+    try {
+      const target = ev.target;
+      if (!target || typeof target.getAnimations !== 'function') return null;
+      const isTransition = ev.type.startsWith('transition');
+      const key = isTransition ? ev.propertyName : ev.animationName;
+      for (const a of target.getAnimations()) {
+        if (!isDocTimelineAnim(a)) continue;
+        const k = isTransition ? a.transitionProperty : a.animationName;
+        if (k !== key || !a.effect || typeof a.effect.getComputedTiming !== 'function') continue;
+        return a.effect.getComputedTiming();
+      }
+    } catch {}
+    return null;
+  }
+  function dropPreBootstrapCssEvent(ev) {
+    if (lastSteppedFrame >= 0 || dispatchingSyntheticCssEvent || !isClockVirtual() || !preBootstrapCssGuard) return false;
+    syncWaapi(virtualNow);
+    const timing = cssAnimPhaseAtNow(ev);
+    if (!timing) return false;
+    const phase = timing.phase;
+    let drop;
+    if (ev.type === 'animationend' || ev.type === 'transitionend') drop = phase !== 'after';
+    else if (ev.type === 'animationiteration') drop = phase === 'before' || (phase === 'active' && !(timing.currentIteration > 0));
+    else drop = phase === 'before'; // animationstart / transitionstart
+    if (drop) ev.stopImmediatePropagation();
+    return drop;
+  }
+  const onCssAnimStart = (ev) => {
+    if (dropPreBootstrapCssEvent(ev)) return;
     if (!dispatchingSyntheticCssEvent && isClockVirtual()) syncWaapi(virtualNow);
+  };
+  const onCssAnimIteration = (ev) => {
+    dropPreBootstrapCssEvent(ev);
   };
   function flushDeferredNativeCssEnds() {
     if (!deferredNativeCssEnds || deferredNativeCssEnds.length === 0) return;
@@ -1232,6 +1271,7 @@ function install(win) {
   }
 
   const onNativeCssEnd = (ev) => {
+    if (dropPreBootstrapCssEvent(ev)) return;
     if (dispatchingSyntheticCssEvent || isFastForwarding) return;
     const key = ev.type === 'transitionend' ? ev.propertyName : ev.animationName;
     if (suppressedNativeCssEnds.size > 0 && consumeSuppressedNativeCssEnd(ev.target, ev.type, key)) {
@@ -1242,6 +1282,7 @@ function install(win) {
   win.addEventListener('transitionstart', onCssAnimStart, true);
   win.addEventListener('transitionend', onNativeCssEnd, true);
   win.addEventListener('animationend', onNativeCssEnd, true);
+  win.addEventListener('animationiteration', onCssAnimIteration, true);
 
   // 6. Fast-forward no-op terminal draw guard with automatic bypass
   let isFastForwarding = false;
@@ -1887,6 +1928,7 @@ function install(win) {
     win.removeEventListener('transitionstart', onCssAnimStart, true);
     win.removeEventListener('transitionend', onNativeCssEnd, true);
     win.removeEventListener('animationend', onNativeCssEnd, true);
+    win.removeEventListener('animationiteration', onCssAnimIteration, true);
     flushQueuedToNative();
   }
 

@@ -11,7 +11,7 @@ import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/ca
 import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
-import { createSharedSchedule, orderPendingSegments, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -1363,6 +1363,36 @@ describe('orderPendingSegments (round 37 VT schedule order)', () => {
       orderPendingSegments(segs, 4, { vtSchedEnabled: false, isVirtualTime: true, isStreaming: false }).map((s) => s.index),
       [0, 1, 2]
     );
+  });
+});
+
+describe('pickVtSegmentIndex (round 46 contiguous VT blocks)', () => {
+  const none = new Set();
+  it('fresh workers split the timeline into contiguous blocks', () => {
+    // 10 segments, 4 workers arriving one by one.
+    const pending = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const take = (minIndex, cont, inProgress) => {
+      const idx = pickVtSegmentIndex(pending, { continuation: cont, minIndex, inProgress });
+      pending.splice(pending.indexOf(idx), 1);
+      return idx;
+    };
+    assert.equal(take(-Infinity, null, none), 0);
+    assert.equal(take(-Infinity, null, new Set([0])), 5);
+    assert.equal(take(-Infinity, null, new Set([0, 5])), 3);
+    assert.equal(take(-Infinity, null, new Set([0, 3, 5])), 8);
+  });
+  it('a worker that finished segment k continues with k+1 (zero fast-forward)', () => {
+    assert.equal(pickVtSegmentIndex([1, 2, 6, 7], { continuation: 1, minIndex: 1, inProgress: new Set([5]) }), 1);
+  });
+  it('when the continuation is taken, splits the largest reachable run', () => {
+    // Worker finished segment 4; 5 is being rendered by another worker who will continue into 6..9.
+    assert.equal(pickVtSegmentIndex([6, 7, 8, 9], { continuation: null, minIndex: 5, inProgress: new Set([5]) }), 8);
+  });
+  it('takes a run start when nobody is about to continue into it', () => {
+    assert.equal(pickVtSegmentIndex([2, 3, 9], { continuation: null, minIndex: -Infinity, inProgress: new Set([9 - 1]) }), 2);
+  });
+  it('returns undefined when every pending segment is behind the worker (pool reloads it)', () => {
+    assert.equal(pickVtSegmentIndex([1, 2], { continuation: null, minIndex: Infinity, inProgress: none }), undefined);
   });
 });
 

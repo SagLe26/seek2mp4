@@ -2629,3 +2629,59 @@ describe('round 44 regression suite (net-idle, awaitReady pin, WAAPI/CSS FF even
     assert.equal(decMp3.status, 0, `transcoded MP3+MP4 decode failed: ${decMp3.stderr}`);
   });
 });
+
+describe('round 46 contiguous virtual-time scheduling', () => {
+  it('a slow load does not let CSS animation events fire in real time before the first virtual frame', async () => {
+    const os2 = await import('node:os');
+    const crypto2 = await import('node:crypto');
+    const { render: render2 } = await import('../dist/index.js');
+    const { execFileSync: exec2 } = await import('node:child_process');
+    const dir = fs.mkdtempSync(path.join(os2.tmpdir(), 'seek2mp4-r46s-'));
+    const entry = path.resolve('test', 'fixtures', 'r46-slow-load-css.html');
+    const hash = (f) => crypto2.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+    const ffmpegBin = resolveFfmpeg();
+    const rgbAt = (f, t, x, y) => {
+      const buf = exec2(ffmpegBin, ['-nostdin', '-v', 'error', '-ss', String(t), '-i', f, '-frames:v', '1', '-vf', `crop=4:4:${x}:${y}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true });
+      return [buf[0], buf[1], buf[2]];
+    };
+    try {
+      const o1 = path.join(dir, 'w1.mp4');
+      const o2 = path.join(dir, 'w2.mp4');
+      await render2({ entry, output: o1, width: 640, height: 360, fps: 60, duration: 1, segmentSeconds: 0.5, workers: 1 });
+      await render2({ entry, output: o2, width: 640, height: 360, fps: 60, duration: 1, segmentSeconds: 0.5, workers: 2 });
+      assert.equal(hash(o1), hash(o2));
+      const start = rgbAt(o1, 0.05, 60, 160);
+      assert.ok(start[0] < 80 && start[2] < 120, `box must still be grey (#334155) at 0.05 s, got ${JSON.stringify(start)} (purple = animationend fired during load)`);
+      const end = rgbAt(o1, 0.8, 350, 160);
+      assert.ok(end[0] > 200 && end[1] > 120 && end[2] < 60, `box must be orange (#f59e0b) after the animation, got ${JSON.stringify(end)}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('warm multi-wave VT renders (tail-worker reload) stay byte-identical to a cold 1-worker render', async () => {
+    const os2 = await import('node:os');
+    const crypto2 = await import('node:crypto');
+    const { render: render2, createRenderer: createRenderer2 } = await import('../dist/index.js');
+    const dir = fs.mkdtempSync(path.join(os2.tmpdir(), 'seek2mp4-r46-'));
+    const entry = path.resolve('bench', 'ai-pages', 'a-gsap.html');
+    const hash = (f) => crypto2.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+    try {
+      const ref = path.join(dir, 'ref.mp4');
+      await render2({ entry, output: ref, width: 640, height: 360, fps: 30, duration: 6, segmentSeconds: 1, workers: 1 });
+      const r = await createRenderer2({ entry, width: 640, height: 360, fps: 30, workers: 2 });
+      try {
+        for (let i = 0; i < 3; i++) {
+          const o = path.join(dir, `warm${i}.mp4`);
+          await r.render({ output: o, duration: 6, segmentSeconds: 1 });
+          assert.equal(hash(o), hash(ref), `warm run ${i} differs from cold w=1`);
+        }
+      } finally {
+        await r.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

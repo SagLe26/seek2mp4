@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+  #box { position: absolute; left: 20px; top: 120px; width: 160px; height: 120px; background: #334155; }
+  @keyframes slide { from { transform: translateX(0px); } to { transform: translateX(300px); } }
+  .run { animation: slide 200ms linear 100ms 2 forwards; }
+</style>
+</head>
+<body>
+  <div id="box"></div>
+<script>
+  // Round 46 regression: a slow page load (here a deliberate 800 ms main-thread stall after the
+  // CSS animation exists) must not let Blink fire animationend in real time before the first seek.
+  const box = document.getElementById('box');
+  let iter = 0;
+  box.addEventListener('animationiteration', () => { iter++; });
+  box.addEventListener('animationend', () => { box.style.background = iter >= 1 ? '#f59e0b' : '#a855f7'; });
+  box.classList.add('run');
+  void getComputedStyle(box).transform;
+  requestAnimationFrame(() => {});
+  setTimeout(() => {}, 0);
+  // window.ready runs its timers in real time; stall the main thread after the animation has
+  // started its delay phase so the next Blink frame jumps past the animation's end.
+  window.ready = new Promise((resolve) => {
+    setTimeout(() => {
+      const t0 = new Event('x').timeStamp;
+      while (new Event('x').timeStamp - t0 < 800) { /* real-time stall */ }
+      setTimeout(resolve, 100);
+    }, 40);
+  });
+</script>
+</body>
+</html>

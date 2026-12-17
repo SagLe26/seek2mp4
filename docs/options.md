@@ -82,6 +82,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Disable redirecting `<video>` pixel reads in Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`/`texSubImage2D`/`texImage3D`/`texSubImage3D`), and WebGPU (`copyExternalImageToTexture`/`importExternalTexture`) to the active decoded WebCodecs `VideoFrame` (also restores original `window.seek` / virtual-time video seek ordering) |
 | `SEEK2MP4_NET_IDLE=0` | Disable waiting for initial in-flight `fetch()` / `XMLHttpRequest` / `WebAssembly.instantiateStreaming` requests (~50 ms quiet window, 5 s cap, 0 ms when no initial requests) before frame 0 |
 | `SEEK2MP4_VIRTUAL_AUDIO=0` | Disable the virtual `<audio>` element clock (`play`/`pause`/`currentTime`/`paused`/`ended`/`timeupdate`) and `AudioContext.currentTime` virtualization in virtual-time mode |
+| `SEEK2MP4_VT_CONTIG=0` | Disable contiguous virtual-time scheduling (round 46): give each warm worker the next segment of its own block and reload an idle tail worker mid-job; `0` restores the round 37 stride order |
+| `SEEK2MP4_VT_PRELOAD_CSS_GUARD=0` | Disable dropping CSS `animationstart`/`animationiteration`/`animationend`/`transition*` events that Blink fires in real time during a slow page load, before the first virtual frame |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |

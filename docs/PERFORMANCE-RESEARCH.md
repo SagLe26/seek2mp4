@@ -1256,6 +1256,25 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
 - **Kiểm tra tự động:** Thêm 4 fixture bền vững `test/fixtures/r44-*.html` + 9 test mới (không truy cập mạng ngoài, dùng HTTP cục bộ `127.0.0.1:0`), xác minh **9/9 FAIL trên HEAD `acc1164` và PASS trên bản mới**; `npm run build` sạch; **139/139 PASS × 2 lần liên tiếp** (`222,5 s` và `224,5 s`, nền 130 + 9 test mới); `setup` + `scripts/ai-corpus.mjs` **9/9 PASS**; `npm pack --dry-run` sạch (49 file, 1,0 MB); 0 tiến trình `electron.exe` tồn dư.
 - **Kiểm lại của orchestrator sau vòng 44:** 1080p60 5 s, 1 và 2 worker: `08-swiper` 1.108/1.159 ms, `16-threejs-gltf-remote` 1.190/1.234 ms, `12-rive-wasm` 1.402/1.389 ms; cả 3 trang w1 == w2 trùng hash, đúng hash agy báo; frame 2,5 s của trang GLTF có con vịt (trước đây trống), Swiper ở 4,5 s đã sang slide 3. Bộ test lần 1: 138/139, hỏng `toBlob fast path matches native` do harness chạm giới hạn 45 s (Chromium gốc gọi `toBlob` trong cửa sổ ẩn bị đói idle, chậm khi máy bận; test có từ vòng 39, vòng 44 không đụng `idle-fast-path.cjs`); chạy riêng pass, lần 2 pass 139/139. Đã nâng giới hạn harness lên 100 s.
 
+### Vòng 45 — Khảo sát 7 video hoàn chỉnh kiểu AI làm (promo, reel dọc, data story, explainer, title sequence, infographic dọc, brand showcase)
+
+- Corpus `.tmp/r45/pages/`: 4 trang thời gian ảo (GSAP, anime.js, three.js + canvas grain, Chart.js), 3 trang `window.seek` (Canvas2D, Chart.js/D3, Google Fonts + ảnh JPEG lớn).
+- **So với Playwright + ffmpeg (6 browser, cùng QP 11):** nhanh hơn 11–19× khi chạy lạnh, 26–37× khi chạy ấm (`02-social-reel` 60,7 s → 3,18 s lạnh / 1,62 s ấm).
+- **Nút thắt lớn nhất trên trang thời gian ảo:** `planVtSlotAssignments` ghim 1 worker ấm vào segment cuối, xong thì worker đó ngồi chơi 69–92% thời gian; chia việc theo bước nhảy làm 4 worker tua nhanh chồng lên nhau (48 s fast-forward cho video 20 s).
+- **Nút thắt thứ hai:** `CrGpuMain` bị flush liên tục trên trang SVG blur; `--graphite` nhanh hơn 12–23% trên SVG blur nhưng chậm 23,6% với `backdrop-filter`, nên không bật mặc định.
+- **Kiểm lại của orchestrator:** đề xuất "giới hạn 2 worker khi chạy lạnh" không lặp lại được (w4 thắng trên 01, 02, `effects`, reel canvas, `motion-dom`; hoà 03/07; w2 chỉ thắng `dom-motion` ~10%), không đổi. Đề xuất tắt fast-forward đồng bộ cho trang GPU: sau khi sửa lịch ở vòng 46 thì `SEEK2MP4_VT_FAST_FF=0` không khác gì, bỏ. Ba tiến trình ffmpeg mồ côi agy thấy là từ thí nghiệm tay của nó; bản phát hành gọi ffmpeg bằng `execFileSync` có timeout 60 s.
+
+### Vòng 46 — Lịch thời gian ảo theo khối liền nhau + chặn sự kiện CSS chạy giờ thật lúc tải (orchestrator tự làm)
+
+Từ vòng này agy chỉ khảo sát; orchestrator tự sửa, tự test và tự kiểm.
+
+- **Lịch theo khối (`pickVtSegmentIndex`, `src/pool.ts`):** worker ấm ưu tiên segment nối tiếp frame cuối nó vừa vẽ (không phải tua lại); nếu không có thì lấy giữa khối segment chưa làm lớn nhất mà nó còn với tới, hoặc đầu khối nếu segment ngay trước đang có worker khác làm. Worker hết việc nhưng vẫn còn segment ở phía trước frame nó đang đứng thì được nạp lại trang ngay giữa job thay vì ngồi chơi. Tắt bằng `SEEK2MP4_VT_CONTIG=0`.
+  - A/B ấm 4 worker, 3 vòng xen kẽ, trung vị 9 lần: `01-saas-promo` 2,83 → 2,45 s (−13%), `05-title-sequence` 5,46 → 4,72 s (−13,5%), `04-tech-explainer` 1,74 → 1,68 s (−3,5%), `06-vertical-infographic` 2,78 → 2,90 s (+4%, trong nhiễu; Gantt còn 22% đuôi rảnh vì segment 2 s thô).
+  - Trùng byte: GSAP, React + Framer Motion, anime.js, slide timer (12 s 720p30) giữa w1/w2/w4 mới và w4 cũ; 3 lần render ấm GSAP mới/cũ đều cùng hash.
+- **Lỗi có sẵn tìm được khi chạy bộ test dưới tải:** test vòng 44 "Proposal 2b" hỏng 4/6 khi chạy song song. Trang tải chậm (máy bận) thì Blink chạy CSS animation theo giờ thật trong lúc tải, bắn `animationend` trước frame ảo đầu tiên (hộp tím ở frame 6 thay vì xám). Sửa: trước frame ảo đầu tiên, sự kiện CSS start/iteration/end bị bỏ nếu ở thời điểm ảo 0 nó chưa thể xảy ra (animation được ghim lại về 0 trước khi xét); Blink bắn lại đúng lúc thời gian ảo tới. Tắt bằng `SEEK2MP4_VT_PRELOAD_CSS_GUARD=0`. Fixture `r46-slow-load-css.html` (dừng main thread 800 ms trong `window.ready`) hỏng trên HEAD, pass với bản mới, w1 == w2.
+- **Lọc cảnh báo giả:** `net::ERR_CACHE_MISS` (Google Fonts lạnh) không còn bị báo là lỗi mạng.
+- **Kiểm byte HEAD vs mới:** 87/93 trang (r40, r43, 9 trang AI w1/w4, fixture r41–r44, `dom-motion`, reel canvas) trùng hash. 6 trang khác hash đều không tất định ngay trên HEAD (3 lần HEAD ra 2–3 hash): Lottie, PixiJS, Worker giờ thật, WebAudio analyser, ảnh remote — đã biết và đã có cảnh báo.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.

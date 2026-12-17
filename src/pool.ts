@@ -471,6 +471,42 @@ function getUrlMtimeMs(url: string): number {
   }
 }
 
+/**
+ * Picks the next virtual-time segment for a worker on multi-wave jobs (round 46).
+ * Workers keep contiguous blocks so fast-forward is paid once per block instead of once per
+ * segment: a worker that just finished segment k continues with k+1 when it is still pending
+ * (zero fast-forward). Otherwise it takes the largest run of pending segments it can reach;
+ * when another worker is about to continue into that run, the run is split and the worker
+ * takes its second half (classic range splitting). Never changes GOP boundaries or bytes.
+ */
+export function pickVtSegmentIndex(
+  pendingAscending: readonly number[],
+  opts: { continuation: number | null; minIndex: number; inProgress: ReadonlySet<number> }
+): number | undefined {
+  if (opts.continuation !== null && pendingAscending.includes(opts.continuation)) return opts.continuation;
+  const reachable = pendingAscending.filter((i) => i >= opts.minIndex);
+  if (reachable.length === 0) return undefined;
+  let bestStart = reachable[0];
+  let bestLen = 0;
+  let runStart = reachable[0];
+  let runLen = 0;
+  for (let i = 0; i < reachable.length; i++) {
+    if (i > 0 && reachable[i] === reachable[i - 1] + 1) {
+      runLen++;
+    } else {
+      runStart = reachable[i];
+      runLen = 1;
+    }
+    const nextContinues = i + 1 < reachable.length && reachable[i + 1] === reachable[i] + 1;
+    if (!nextContinues && runLen > bestLen) {
+      bestLen = runLen;
+      bestStart = runStart;
+    }
+  }
+  if (!opts.inProgress.has(bestStart - 1)) return bestStart;
+  return bestStart + Math.floor(bestLen / 2);
+}
+
 export function createSharedSchedule(
   segments: SegmentJob[],
   workerCount: number,
@@ -523,6 +559,7 @@ function readUint32ArrayLE(buf: Buffer): Uint32Array {
 
 interface ActiveJobState {
   segments: SegmentJob[];
+  loadTimeout?: number;
   activeWorkers: number;
   totalFrames: number;
   pendingQueue: SegmentJob[];
@@ -614,6 +651,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   };
 
   const vtSchedEnabled = process.env.SEEK2MP4_VT_SCHED !== '0';
+  const vtContigEnabled = vtSchedEnabled && process.env.SEEK2MP4_VT_CONTIG !== '0';
   const poolStepFps = (Number(opts.fps) || 60) * Math.max(1, Number(opts.subframes) || 1);
   const segStartStep = (seg: SegmentJob): number => (
     seg.times.length > 0 ? Math.round(seg.times[0] * poolStepFps) : seg.startFrame
@@ -775,6 +813,35 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (pinned) {
       job.slotAssignedSeg.delete(slot.id);
       return pinned;
+    }
+    if (
+      vtContigEnabled
+      && job.isVirtualTime
+      && job.segments.length > job.activeWorkers
+      && job.directStream?.mode !== 'fmp4-shm'
+    ) {
+      if (slot.vtLastFrame >= 0 && slot.vtStepFps !== poolStepFps) return undefined;
+      let continuation: number | null = null;
+      let minIndex = -Infinity;
+      if (slot.vtLastFrame >= 0) {
+        minIndex = Infinity;
+        for (const seg of job.pendingQueue) {
+          const st = segStartStep(seg);
+          if (st === slot.vtLastFrame + 1) continuation = seg.index;
+          if (st > slot.vtLastFrame && seg.index < minIndex) minIndex = seg.index;
+        }
+      }
+      const inProgress = new Set<number>();
+      for (const s of slots) {
+        if (!s.busy) continue;
+        const a = job.workerActiveSeg.get(s.id);
+        if (a !== undefined) inProgress.add(a);
+      }
+      const pendingAscending = job.pendingQueue.map((seg) => seg.index).sort((a, b) => a - b);
+      const idx = pickVtSegmentIndex(pendingAscending, { continuation, minIndex, inProgress });
+      if (idx === undefined) return undefined;
+      const pos = job.pendingQueue.findIndex((seg) => seg.index === idx);
+      return pos >= 0 ? job.pendingQueue.splice(pos, 1)[0] : undefined;
     }
     if (!job.isVirtualTime || slot.vtLastFrame < 0) {
       return job.pendingQueue.shift();
@@ -944,6 +1011,23 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     maybeInitJobVtState(activeJob, slot.seekDriver);
     const seg = takeNextJob(activeJob, slot);
     if (!seg) {
+      if (
+        vtContigEnabled
+        && activeJob.isVirtualTime
+        && activeJob.pendingQueue.length > 0
+        && slot.vtLastFrame >= 0
+        && currentUrl
+      ) {
+        // Every pending segment is behind this worker's virtual clock: reload it once so it
+        // can take an earlier segment instead of idling until the job ends (round 46).
+        const navGen = ++poolNavGen;
+        slot.navGenSent = navGen;
+        slot.sock!.write(JSON.stringify({
+          type: 'navigate', url: currentUrl, seekMode: currentSeekMode, navGen, forceReload: true,
+          ...(typeof activeJob.loadTimeout === 'number' ? { loadTimeout: activeJob.loadTimeout } : {})
+        }) + '\n');
+        return;
+      }
       if (isCoopJobActive(activeJob)) {
         requestCoopProbe(activeJob);
         return;
@@ -1688,6 +1772,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
       const createdJob: ActiveJobState = {
         segments: jobOpts.segments,
+        ...(typeof jobOpts.loadTimeout === 'number' && Number.isFinite(jobOpts.loadTimeout) && jobOpts.loadTimeout > 0
+          ? { loadTimeout: jobOpts.loadTimeout } : {}),
         activeWorkers: Math.max(1, Math.min(workerCount, jobOpts.segments.length)),
         totalFrames,
         pendingQueue: initialQueue,

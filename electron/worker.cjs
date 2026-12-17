@@ -433,7 +433,7 @@ async function runWorkerSlot(slotId) {
     });
     wc.session.webRequest.onErrorOccurred((details) => {
       if (!preparingPage || details.webContentsId !== wc.id) return;
-      if (!details.error || details.error === 'net::ERR_ABORTED' || isIgnoredSubresourceUrl(details.url)) return;
+      if (!details.error || details.error === 'net::ERR_ABORTED' || details.error === 'net::ERR_CACHE_MISS' || isIgnoredSubresourceUrl(details.url)) return;
       addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
     });
   }
