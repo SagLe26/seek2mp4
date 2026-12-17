@@ -1,0 +1,7 @@
+<!doctype html><html><body style="margin:0;background:#111827;width:640px;height:360px;overflow:hidden">
+<canvas id="f" width="300" height="200" style="position:absolute;left:20px;top:20px"></canvas>
+<canvas id="g" width="300" height="200" style="position:absolute;left:330px;top:20px"></canvas>
+<script>
+const f=document.getElementById('f').getContext('2d'), g=document.getElementById('g').getContext('2d'); let done=false;
+function frame(t){ if(!done){done=true; f.fillStyle='#c084fc'; f.fillRect(10,10,280,180);} g.clearRect(0,0,300,200); g.fillStyle='#22d3ee'; g.fillRect((t/10)%250,50,50,50); requestAnimationFrame(frame);} requestAnimationFrame(frame);
+</script></body></html>

@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 640px; height: 360px; overflow: hidden; background: #111827; }
+  canvas { position: absolute; top: 20px; width: 200px; height: 160px; }
+  #a { left: 10px; } #b { left: 220px; } #c { left: 430px; }
+  #d { left: 10px; top: 190px; } #e { left: 220px; top: 190px; } #f { left: 430px; top: 190px; }
+</style>
+</head>
+<body>
+<canvas id="a" width="200" height="160"></canvas>
+<canvas id="b" width="200" height="160"></canvas>
+<canvas id="c" width="200" height="160"></canvas>
+<canvas id="d" width="200" height="160"></canvas>
+<canvas id="e" width="200" height="160"></canvas>
+<canvas id="f" width="200" height="160"></canvas>
+<script>
+  // Round 47: fast-forward no-op must give the same pixels as SEEK2MP4_NOOP_FF=0 for
+  // (a) clip inside save/restore (Chart.js style), (b) full-canvas putImageData grain,
+  // (c) partial putImageData that accumulates, (d) clip at depth 0 after a width reset,
+  // (e) nested save + clip + restore while the canvas is cleared every frame,
+  // (f) a background drawn only in the first animation frame and never cleared.
+  const ctx = (id) => document.getElementById(id).getContext('2d');
+  const a = ctx('a'), b = ctx('b'), c = ctx('c'), d = ctx('d'), e = ctx('e'), f = ctx('f');
+  let fDone = false;
+  const img = b.createImageData(200, 160);
+  let seed = 1;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  let x = 0;
+  function frame(t) {
+    const s = t / 1000;
+    a.clearRect(0, 0, 200, 160);
+    a.save();
+    a.beginPath(); a.rect(20 + (s * 40) % 100, 20, 80, 100); a.clip();
+    a.fillStyle = '#22d3ee'; a.fillRect(0, 0, 200, 160);
+    a.restore();
+    a.fillStyle = '#f472b6'; a.fillRect(0, 140, 40 + (s * 60) % 160, 10);
+
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = (rnd() * 255) | 0;
+      img.data[i] = v; img.data[i + 1] = (v + s * 50) & 255; img.data[i + 2] = 128; img.data[i + 3] = 255;
+    }
+    b.putImageData(img, 0, 0);
+
+    const tile = c.createImageData(10, 10);
+    for (let i = 0; i < tile.data.length; i += 4) { tile.data[i] = 250; tile.data[i + 1] = (x * 7) & 255; tile.data[i + 2] = 40; tile.data[i + 3] = 255; }
+    c.putImageData(tile, (x * 10) % 200, ((x / 20) | 0) * 10 % 160);
+    x++;
+
+    d.save();
+    d.canvas.width = 200;
+    d.beginPath(); d.arc(100, 80, 20 + (s * 30) % 50, 0, Math.PI * 2); d.clip();
+    d.fillStyle = '#a3e635'; d.fillRect(0, 0, 200, 160);
+
+    e.clearRect(0, 0, 200, 160);
+    e.save(); e.save();
+    e.beginPath(); e.rect(0, 0, 100 + (s * 50) % 100, 160); e.clip();
+    e.restore();
+    e.beginPath(); e.rect(40, 40, 120, 80); e.clip();
+    e.fillStyle = '#fbbf24'; e.fillRect(0, 0, 200, 160);
+    e.restore();
+    e.fillStyle = '#60a5fa'; e.fillRect(0, 0, 30, 30);
+
+    if (!fDone) {
+      fDone = true;
+      f.fillStyle = '#c084fc'; f.fillRect(10, 10, 180, 140);
+      f.fillStyle = '#0f172a'; f.font = '24px sans-serif'; f.fillText('static', 60, 90);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -2685,3 +2685,46 @@ describe('round 46 contiguous virtual-time scheduling', () => {
   });
 });
 
+
+describe('round 47 fast-forward no-op: scoped clip, putImageData, never-cleared canvases', () => {
+  const renderCli = async (entry, output, extra, env) => {
+    const { spawnSync } = await import('node:child_process');
+    const r = spawnSync(process.execPath, [path.resolve('dist', 'cli.js'), 'render', entry, '-o', output,
+      '--width', '640', '--height', '360', '--fps', '30', '--duration', '3', '--segment-seconds', '0.5', ...extra],
+      { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 180000, windowsHide: true });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+  };
+  const hashOf = async (f) => (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+  it('clip inside save/restore, full and partial putImageData: 3 workers == no-op disabled', async () => {
+    const os2 = await import('node:os');
+    const dir = fs.mkdtempSync(path.join(os2.tmpdir(), 'seek2mp4-r47a-'));
+    const entry = path.resolve('test', 'fixtures', 'r47-ff-clip-putimage.html');
+    try {
+      await renderCli(entry, path.join(dir, 'ref.mp4'), ['--workers', '3'], { SEEK2MP4_NOOP_FF: '0' });
+      await renderCli(entry, path.join(dir, 'w3.mp4'), ['--workers', '3'], {});
+      await renderCli(entry, path.join(dir, 'w1.mp4'), ['--workers', '1'], {});
+      const ref = await hashOf(path.join(dir, 'ref.mp4'));
+      assert.equal(await hashOf(path.join(dir, 'w3.mp4')), ref);
+      assert.equal(await hashOf(path.join(dir, 'w1.mp4')), ref);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a canvas drawn only in the first animation frame stays visible in later segments', async () => {
+    const os2 = await import('node:os');
+    const { execFileSync: exec2 } = await import('node:child_process');
+    const dir = fs.mkdtempSync(path.join(os2.tmpdir(), 'seek2mp4-r47b-'));
+    const entry = path.resolve('test', 'fixtures', 'r47-static-first-frame.html');
+    try {
+      const out = path.join(dir, 'w3.mp4');
+      await renderCli(entry, out, ['--workers', '3'], {});
+      const buf = exec2(resolveFfmpeg(), ['-nostdin', '-v', 'error', '-ss', '2.0', '-i', out, '-frames:v', '1',
+        '-vf', 'crop=4:4:150:110', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true });
+      assert.ok(buf[0] > 150 && buf[2] > 200, `static purple background must survive at 2 s, got ${[buf[0], buf[1], buf[2]]}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1275,6 +1275,15 @@ Từ vòng này agy chỉ khảo sát; orchestrator tự sửa, tự test và t�
 - **Lọc cảnh báo giả:** `net::ERR_CACHE_MISS` (Google Fonts lạnh) không còn bị báo là lỗi mạng.
 - **Kiểm byte HEAD vs mới:** 87/93 trang (r40, r43, 9 trang AI w1/w4, fixture r41–r44, `dom-motion`, reel canvas) trùng hash. 6 trang khác hash đều không tất định ngay trên HEAD (3 lần HEAD ra 2–3 hash): Lottie, PixiJS, Worker giờ thật, WebAudio analyser, ảnh remote — đã biết và đã có cảnh báo.
 
+### Vòng 47 — Tua nhanh canvas: `clip()` theo phạm vi, `putImageData`, và sửa lỗi mất hình vẽ một lần (orchestrator tự làm, đề xuất 2a/2b vòng 45)
+
+- **`clip()` không còn tắt no-op fast-forward cho cả trang:** trước đây gọi `clip()` một lần (Chart.js gọi ngay frame 0) là mọi canvas phải vẽ thật trong lúc tua. Giờ đếm độ sâu `save()` theo từng canvas (đặt lại khi `reset()` hoặc gán `width`/`height`); `clip()` nằm trong `save()` thì bị `restore()` huỷ nên an toàn, và được bỏ qua luôn khi đường path cấp cho nó đang bị bỏ qua. `clip()` ở độ sâu 0 vẫn tắt no-op như cũ. Tắt bằng `SEEK2MP4_FF_SCOPED_CLIP=0`.
+- **`putImageData` được bỏ qua lúc tua** trên canvas bị xoá mỗi frame; `putImageData` phủ toàn canvas được tính là một lần xoá. Trang title sequence đẩy 2 MB grain mỗi frame tua. Tắt bằng `SEEK2MP4_FF_PUTIMAGE=0`.
+- **Lỗi có sẵn tìm được khi viết test:** lúc tua, mọi lệnh vẽ 2D đều bị bỏ qua kể cả trên canvas chưa từng bị xoá. Canvas chỉ vẽ một lần ở frame đầu (nền tĩnh) hoặc vẽ tích luỹ thì mất hẳn ở mọi segment do worker thứ 2 trở đi render (trên 0.1.21: nền tím thành nền đen ở giây 2). Trước đây lỗi bị che một phần vì nhiều trang gọi `clip()` và tắt no-op. Sửa: chỉ bỏ qua lệnh vẽ trên canvas đã thấy bị xoá (`clearRect`, `fillRect` hoặc `putImageData` phủ toàn canvas). Tắt bằng `SEEK2MP4_FF_STRICT_2D=0`.
+- **Đo lạnh 4 worker, 3 lần xen kẽ:** title sequence 6,42 → 5,36 s (−16%), infographic dọc (Chart.js) 3,92 → 3,63 s (−7%); canvas hạt, Chart.js r43, p5.js không đổi (±4%, trong nhiễu).
+- **Kiểm byte (bản mới vs cờ cũ):** 86/95 trùng hash; 9 khác đều không tất định ngay ở cờ cũ (Lottie, PixiJS, Worker, WebAudio, ảnh remote, emoji lần chạy lạnh đầu, tech explainer SVG blur 63–78 dB giữa các lần). Fixture `r47-ff-clip-putimage.html` (clip trong save, putImageData toàn phần và cục bộ, clip sau khi reset width, save lồng nhau, canvas vẽ một lần): 1 worker == 3 worker == tắt hẳn no-op. Fixture `r47-static-first-frame.html` hỏng ở cờ cũ, pass ở bản mới.
+- **Bỏ đề xuất 2c** (bỏ `offsetHeight` mỗi frame tua): sau vòng 46 không đo được khác biệt, mà rủi ro bỏ sót animation CSS bắt đầu giữa lúc tua.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.

@@ -1373,6 +1373,36 @@ function install(win) {
     dirtyC2dContexts.clear();
   }
 
+  // Round 47: per-canvas save() depth so a clip() inside save()/restore() does not disable no-op
+  // fast-forward page-wide (Chart.js clips every chart area). Setting canvas width/height resets the
+  // 2D state stack, so the depth is dropped then.
+  const c2dSaveDepth = new WeakMap(); // canvas -> depth
+  const allowScopedClip = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_FF_SCOPED_CLIP !== '0');
+  const allowPutImageNoOp = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_FF_PUTIMAGE !== '0');
+  function saveDepthOf(ctx) {
+    const c = ctx && ctx.canvas;
+    return c ? (c2dSaveDepth.get(c) || 0) : 0;
+  }
+  function isPathSkipped(ctx) {
+    if (!(isFastForwardPathSafe && allowNoOp && !noOpUnsafe)) return false;
+    if (ctx === lastClearedCtx) return true;
+    const st = canvasClearedState.get(ctx);
+    return Boolean(st && st.cleared);
+  }
+
+  // Skip a 2D draw during fast-forward only on a canvas that has been seen cleared (clearRect or a
+  // full-canvas fillRect/putImageData). A canvas that is drawn but never cleared keeps its pixels
+  // across frames, so dropping its first draws (before the trail heuristic below flags it) loses
+  // pixels for good (round 47: a first-frame-only background or accumulating tiles).
+  const strictC2dSkip = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_FF_STRICT_2D !== '0');
+  function canSkip2dDraw(ctx) {
+    if (!(isFastForwarding && allowNoOp && !noOpUnsafe)) return false;
+    if (!strictC2dSkip) return true;
+    if (ctx === lastClearedCtx) return true;
+    const st = canvasClearedState.get(ctx);
+    return Boolean(st && st.cleared);
+  }
+
   function markNoOpUnsafe() {
     if (!noOpUnsafe) {
       noOpUnsafe = true;
@@ -1482,9 +1512,17 @@ function install(win) {
       }
       patchProto(p2d, 'save', (orig) => function () {
         if (dirtyC2dContexts.size > 0) flushC2dContext(this);
+        const c = this.canvas;
+        if (c) c2dSaveDepth.set(c, (c2dSaveDepth.get(c) || 0) + 1);
         return orig.call(this);
       });
       patchProto(p2d, 'restore', (orig) => function () {
+        const c = this.canvas;
+        if (c) {
+          const d = c2dSaveDepth.get(c) || 0;
+          if (d > 1) c2dSaveDepth.set(c, d - 1);
+          else c2dSaveDepth.delete(c);
+        }
         if (dirtyC2dContexts.size > 0) {
           const p = c2dPendingStyle.get(this);
           if (p) {
@@ -1497,6 +1535,7 @@ function install(win) {
       });
       if (typeof p2d.reset === 'function') {
         patchProto(p2d, 'reset', (orig) => function () {
+          if (this.canvas) c2dSaveDepth.delete(this.canvas);
           if (dirtyC2dContexts.size > 0) {
             const p = c2dPendingStyle.get(this);
             if (p) {
@@ -1511,21 +1550,21 @@ function install(win) {
     }
     patchProto(p2d, 'clearRect', (orig) => function (x, y, w, h) {
       noteCanvas2dDraw(this, true);
-      if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
+      if (canSkip2dDraw(this)) return;
       return orig.call(this, x, y, w, h);
     });
     patchProto(p2d, 'fillRect', (orig) => function (x, y, w, h) {
       const c = this.canvas;
       const isFullClear = Boolean(c && x <= 0 && y <= 0 && w >= c.width && h >= c.height);
       noteCanvas2dDraw(this, isFullClear);
-      if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
+      if (canSkip2dDraw(this)) return;
       if (dirtyC2dContexts.size > 0) flushC2dContext(this);
       return orig.call(this, x, y, w, h);
     });
     for (const m of ['strokeRect', 'fill', 'stroke', 'fillText', 'strokeText']) {
       patchProto(p2d, m, (orig) => function () {
         noteCanvas2dDraw(this, false);
-        if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
+        if (canSkip2dDraw(this)) return;
         if (dirtyC2dContexts.size > 0) flushC2dContext(this);
         return orig.apply(this, arguments);
       });
@@ -1535,20 +1574,64 @@ function install(win) {
       if (src && (src instanceof win.HTMLCanvasElement || (win.OffscreenCanvas && src instanceof win.OffscreenCanvas))) {
         markNoOpUnsafe();
       }
-      if (isFastForwarding && allowNoOp && !noOpUnsafe) return;
+      if (canSkip2dDraw(this)) return;
       return orig.apply(this, arguments);
     });
+    if (typeof p2d.putImageData === 'function') {
+      patchProto(p2d, 'putImageData', (orig) => function (img, dx, dy) {
+        if (!allowPutImageNoOp) return orig.apply(this, arguments);
+        // A full-canvas putImageData replaces every pixel (ignores alpha/composite/clip/transform),
+        // so it counts as a per-frame clear; a partial one accumulates like any other draw.
+        const c = this.canvas;
+        const isFull = Boolean(c && arguments.length <= 3 && img && dx <= 0 && dy <= 0
+          && img.width + dx >= c.width && img.height + dy >= c.height);
+        noteCanvas2dDraw(this, isFull);
+        if (canSkip2dDraw(this)) return;
+        return orig.apply(this, arguments);
+      });
+    }
     patchProto(p2d, 'getImageData', (orig) => function () {
       markNoOpUnsafe();
       return orig.apply(this, arguments);
     });
     if (allowFastFf) {
-      for (const m of ['clip', 'isPointInPath', 'isPointInStroke']) {
+      if (typeof p2d.clip === 'function') {
+        patchProto(p2d, 'clip', (orig) => function () {
+          if (allowScopedClip && saveDepthOf(this) > 0) {
+            // restore() discards this clip, so it cannot leak into a painted frame. When the path
+            // feeding it was skipped (fast-forward on a per-frame-cleared canvas), skip it too.
+            if (isPathSkipped(this)) return;
+            return orig.apply(this, arguments);
+          }
+          markNoOpUnsafe();
+          return orig.apply(this, arguments);
+        });
+      }
+      for (const m of ['isPointInPath', 'isPointInStroke']) {
         if (typeof p2d[m] === 'function') {
           patchProto(p2d, m, (orig) => function () {
             markNoOpUnsafe();
             return orig.apply(this, arguments);
           });
+        }
+      }
+      if (win.HTMLCanvasElement) {
+        const cproto = win.HTMLCanvasElement.prototype;
+        for (const dim of ['width', 'height']) {
+          const d = Object.getOwnPropertyDescriptor(cproto, dim);
+          if (d && typeof d.set === 'function' && d.configurable) {
+            const origSet = d.set;
+            patchedDescriptors.push([cproto, dim, d]);
+            Object.defineProperty(cproto, dim, {
+              configurable: true,
+              enumerable: d.enumerable,
+              get: d.get,
+              set(v) {
+                c2dSaveDepth.delete(this);
+                return origSet.call(this, v);
+              }
+            });
+          }
         }
       }
       for (const m of ['beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'arcTo', 'rect', 'roundRect', 'ellipse', 'quadraticCurveTo', 'bezierCurveTo']) {
