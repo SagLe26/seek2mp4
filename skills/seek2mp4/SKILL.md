@@ -40,6 +40,7 @@ Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to
    - Remotion: render the bundle's `build/index.html` (`npx remotion bundle`) with `--composition <id>` (optional with one composition) and the composition's own width/height; `--props <json>` for input props. If the size is wrong, the error says the right one.
    - HyperFrames: render the composition's `index.html` directly; seek2mp4 seeks `window.__timelines` and shows each `.clip` inside its `data-start`/`data-duration` window. Media clips are not supported.
 5. The viewport is exactly `width x height` at DPR 1. Serve fonts as local files for byte-identical output; Google Fonts can occasionally change glyph positions.
+6. **Heavy particle fields:** draw thousands of moving strokes or dots with WebGL (one instanced or batched draw), not Canvas 2D `stroke()`. Chromium tessellates Canvas 2D strokes on one CPU thread per worker; on the bundled reel, switching its 9,000-particle scene from Canvas 2D round-cap strokes to the page's own WebGL path halved single-worker render time (14.4 s to 7.4 s for 15 s at 1080p60) and stayed byte-identical across worker counts.
 
 ## 3. Render
 

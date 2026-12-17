@@ -1284,6 +1284,12 @@ Từ vòng này agy chỉ khảo sát; orchestrator tự sửa, tự test và t�
 - **Kiểm byte (bản mới vs cờ cũ):** 86/95 trùng hash; 9 khác đều không tất định ngay ở cờ cũ (Lottie, PixiJS, Worker, WebAudio, ảnh remote, emoji lần chạy lạnh đầu, tech explainer SVG blur 63–78 dB giữa các lần). Fixture `r47-ff-clip-putimage.html` (clip trong save, putImageData toàn phần và cục bộ, clip sau khi reset width, save lồng nhau, canvas vẽ một lần): 1 worker == 3 worker == tắt hẳn no-op. Fixture `r47-static-first-frame.html` hỏng ở cờ cũ, pass ở bản mới.
 - **Bỏ đề xuất 2c** (bỏ `offsetHeight` mỗi frame tua): sau vòng 46 không đo được khác biệt, mà rủi ro bỏ sót animation CSS bắt đầu giữa lúc tua.
 
+### Vòng 48 — Chốt trạng thái `motion-reel` (reel canvas) trên 0.1.22
+
+- **Hiện tại (RTX 3060 Laptop, 1080p60 15 s, lạnh):** w=2 8,31 s, **w=4 6,54 s**, w=6 6,71 s; 1 worker 14,4 s. `--stats` w=4: `s3` (6–8 s) 5,0 s và `s4` (8–10 s) 4,3 s chiếm gần hết, frame chậm nhất 385 ms (f521), trung vị 4,8 ms, đuôi pool rảnh 28,7%.
+- **Segment nhỏ hơn không còn giúp:** 1 s → 7,08 s, 0,5 s → 6,44 s (file +2,3%); vẫn trùng byte giữa w1 và w4 ở mọi độ dài segment. Khi việc đã chia đều thì 4 tiến trình cùng tessellate path trên CPU 6 nhân bị sụt xung (vòng 29), nên không còn lệch tải để vắt.
+- **Kết luận cho loại trang này:** mọi đòn bẩy giữ trùng byte ở tầng engine đã thử (raster threads, cờ MSAA/AA, segment, paint rate, cướp việc). Còn hai hướng: `--graphite` (≈2,2 s, không trùng byte, có thể vẽ sai path) hoặc **trang tự vẽ hạt bằng WebGL**. Thử ngay trên reel bằng đường WebGL có sẵn của nó (`window.LIVE = true`): 1 worker 14,4 → **7,41 s**, 4 worker 6,5 → 4,9–5,8 s, w1 == w4 == lần chạy lại (cùng hash), nhưng hình hạt khác bản 2D (PSNR trung bình 43,8 dB, thấp nhất 26 dB) vì là cách vẽ khác. Đã thêm hướng dẫn này vào `SKILL.md` và `docs/pages.md` để agent viết trang kiểu reel chọn WebGL cho trường hạt lớn. Không đổi trang ví dụ.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
