@@ -567,6 +567,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
           vtLastFrame: vtMetrics ? vtMetrics.lastSteppedFrame : -1,
           vtObservers: vtMetrics && (vtMetrics.intersectionObserverCalls > 0 || vtMetrics.resizeObserverCalls > 0)
             ? { io: vtMetrics.intersectionObserverCalls, ro: vtMetrics.resizeObserverCalls }
+            : null,
+          vtAudio: vtMetrics && (vtMetrics.audioContextCalls > 0 || vtMetrics.analyserNodeCalls > 0)
+            ? { ac: vtMetrics.audioContextCalls, analyser: vtMetrics.analyserNodeCalls }
             : null
         });
         return;

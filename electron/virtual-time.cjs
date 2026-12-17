@@ -73,11 +73,14 @@ function install(win) {
 
   // 4. Virtual clock & driver state
   let active = true; // armed from line 1; disarmed for explicit seek / Remotion / HyperFrames / pure WAAPI/video
-  let pausedForReady = false; // temporary native passthrough while awaiting window.ready
+  let pausedForReady = false; // temporary native passthrough for timers/idle while awaiting window.ready
   let bootstrapDone = false;
   let virtualNow = 0; // ms
   const EPOCH_MS = 1735689600000; // 2025-01-01T00:00:00.000Z
-  const isVirtual = () => active && !pausedForReady;
+  const isVirtual = () => active && !pausedForReady; // timers & idle callbacks
+  const isClockVirtual = () => active; // clock, rAF, WAAPI/CSS stay pinned at virtualNow=0 during awaitReady
+  const netIdleEnabled = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_NET_IDLE !== '0');
+  const virtualAudioEnabled = (typeof process === 'undefined' || !process.env || process.env.SEEK2MP4_VIRTUAL_AUDIO !== '0');
 
   const metrics = {
     rafCalls: 0,
@@ -87,6 +90,8 @@ function install(win) {
     webglDraws: 0,
     intersectionObserverCalls: 0,
     resizeObserverCalls: 0,
+    audioContextCalls: 0,
+    analyserNodeCalls: 0,
     errors: [],
     ffStats: null
   };
@@ -103,22 +108,22 @@ function install(win) {
   });
 
   // Patch performance.now
-  win.performance.now = () => (isVirtual() ? virtualNow : natives.perfNow());
+  win.performance.now = () => (isClockVirtual() ? virtualNow : natives.perfNow());
 
   // Patch Date (preserves Date.UTC, Date.parse, instanceof, prototype)
   const NativeDate = natives.Date;
   function VirtualDate(...args) {
     if (!new.target) {
-      return isVirtual() ? new NativeDate(Math.floor(EPOCH_MS + virtualNow)).toString() : NativeDate();
+      return isClockVirtual() ? new NativeDate(Math.floor(EPOCH_MS + virtualNow)).toString() : NativeDate();
     }
     if (args.length === 0) {
-      return new NativeDate(isVirtual() ? Math.floor(EPOCH_MS + virtualNow) : natives.dateNow());
+      return new NativeDate(isClockVirtual() ? Math.floor(EPOCH_MS + virtualNow) : natives.dateNow());
     }
     return Reflect.construct(NativeDate, args, new.target);
   }
   VirtualDate.prototype = NativeDate.prototype;
   Object.setPrototypeOf(VirtualDate, NativeDate);
-  VirtualDate.now = () => (isVirtual() ? Math.floor(EPOCH_MS + virtualNow) : natives.dateNow());
+  VirtualDate.now = () => (isClockVirtual() ? Math.floor(EPOCH_MS + virtualNow) : natives.dateNow());
   VirtualDate.parse = NativeDate.parse;
   VirtualDate.UTC = NativeDate.UTC;
   win.Date = VirtualDate;
@@ -128,7 +133,7 @@ function install(win) {
     try {
       Object.defineProperty(win.DocumentTimeline.prototype, 'currentTime', {
         get() {
-          if (!isVirtual()) return natives.docTimelineCurrentTimeDesc.get.call(this);
+          if (!isClockVirtual()) return natives.docTimelineCurrentTimeDesc.get.call(this);
           return virtualNow;
         },
         configurable: true
@@ -142,7 +147,7 @@ function install(win) {
   const remappedRafIds = new Map(); // virtualId -> nativeRafId
 
   win.requestAnimationFrame = function (cb) {
-    if (!isVirtual()) return natives.raf(cb);
+    if (!isClockVirtual()) return natives.raf(cb);
     metrics.rafCalls++;
     const id = 1000000 + nextRafId++;
     rafQueue.set(id, cb);
@@ -155,7 +160,7 @@ function install(win) {
       natives.caf(nid);
       return;
     }
-    if (!isVirtual()) return natives.caf(id);
+    if (!isClockVirtual()) return natives.caf(id);
     rafQueue.delete(id);
   };
 
@@ -268,7 +273,17 @@ function install(win) {
   const explicitStartTime = new WeakMap();
   const explicitCurrentTime = new WeakMap();
   const effectivePlaybackRate = new WeakMap();
+  const animFfState = new WeakMap();
+  const waapiFinished = new WeakSet();
+  const suppressedNativeCssEnds = new Map();
+  let suppressedClearAfterFrame = -1;
   let settingInternalAnimTime = false;
+  let waapiUsed = false;
+  let queueMicrotaskUsed = false;
+  let waapiJustFinished = false;
+  let dispatchingSyntheticCssEvent = false;
+  let pendingCssEvents = null;
+  let deferredNativeCssEnds = null; // [{ kind, type, target, key, elapsedTime, tMs }] for non-FF runAhead determinism
 
   function isDocTimelineAnim(a) {
     return Boolean(a && win.document && a.timeline === win.document.timeline);
@@ -279,15 +294,53 @@ function install(win) {
     return (typeof a.playbackRate === 'number' && Number.isFinite(a.playbackRate)) ? a.playbackRate : 1;
   }
 
+  function markSuppressedNativeCssEnd(target, evType, key) {
+    if (!target) return;
+    let m = suppressedNativeCssEnds.get(target);
+    if (!m) { m = new Map(); suppressedNativeCssEnds.set(target, m); }
+    const k = evType + ':' + key;
+    m.set(k, (m.get(k) || 0) + 1);
+  }
+
+  function clearSuppressedNativeCssEnd(target, evType, key) {
+    const m = suppressedNativeCssEnds.get(target);
+    if (!m) return;
+    m.delete(evType + ':' + key);
+    if (m.size === 0) suppressedNativeCssEnds.delete(target);
+  }
+
+  function consumeSuppressedNativeCssEnd(target, evType, key) {
+    const m = suppressedNativeCssEnds.get(target);
+    if (!m) return false;
+    const k = evType + ':' + key;
+    const n = m.get(k) || 0;
+    if (n <= 0) return false;
+    if (n === 1) m.delete(k);
+    else m.set(k, n - 1);
+    if (m.size === 0) suppressedNativeCssEnds.delete(target);
+    return true;
+  }
+
   function trackAndPinAnim(a, tMs) {
     if (!isDocTimelineAnim(a)) return;
     try {
+      const isCssTransition = typeof a.transitionProperty === 'string' && a.transitionProperty.length > 0;
+      const isCssAnimation = typeof a.animationName === 'string' && a.animationName.length > 0;
+      const isPureWaapi = !isCssTransition && !isCssAnimation;
+      if (isPureWaapi) waapiUsed = true;
+
       let birth = animBirthTime.get(a);
       if (birth === undefined) {
         birth = tMs;
         animBirthTime.set(a, birth);
+        if ((isCssTransition || isCssAnimation) && a.effect && a.effect.target) {
+          clearSuppressedNativeCssEnd(
+            a.effect.target,
+            isCssTransition ? 'transitionend' : 'animationend',
+            isCssTransition ? a.transitionProperty : a.animationName
+          );
+        }
       }
-      if (a.playState !== 'paused') a.pause();
       const rate = getAnimRate(a);
       const baseCt = explicitCurrentTime.has(a) ? explicitCurrentTime.get(a) : 0;
       let ct = explicitStartTime.has(a)
@@ -296,11 +349,109 @@ function install(win) {
       if (rate >= 0 && !explicitStartTime.has(a) && !explicitCurrentTime.has(a)) {
         ct = Math.max(0, ct);
       }
+
+      if (isPureWaapi && waapiFinished.has(a)) {
+        return;
+      }
+
+      if (a.playState !== 'paused') a.pause();
       settingInternalAnimTime = true;
       try {
         a.currentTime = ct;
       } finally {
         settingInternalAnimTime = false;
+      }
+
+      // Pure WAAPI (Element.prototype.animate): when virtual time reaches endTime, call finish()
+      // so anim.finished resolves and anim.onfinish fires deterministically in both normal & FF frames.
+      if (isPureWaapi && rate > 0 && a.effect && typeof a.effect.getComputedTiming === 'function' && typeof a.finish === 'function') {
+        const timing = a.effect.getComputedTiming();
+        const endTime = typeof timing.endTime === 'number' ? timing.endTime : Infinity;
+        if (Number.isFinite(endTime) && ct >= endTime - 1e-3) {
+          waapiFinished.add(a);
+          waapiJustFinished = true;
+          try { a.finish(); } catch {}
+          return;
+        }
+      }
+
+      if ((isCssTransition || isCssAnimation) && rate > 0 && a.effect) {
+        const target = a.effect.target;
+        if (target && typeof target.dispatchEvent === 'function' && typeof a.effect.getComputedTiming === 'function') {
+          let st = animFfState.get(a);
+          if (!st) {
+            st = { run: false, started: false, ended: false, lastIter: 0 };
+            animFfState.set(a, st);
+            clearSuppressedNativeCssEnd(target, isCssTransition ? 'transitionend' : 'animationend', isCssTransition ? a.transitionProperty : a.animationName);
+          }
+          if (!st.ended) {
+            const timing = a.effect.getComputedTiming();
+            const delay = (typeof timing.delay === 'number' && Number.isFinite(timing.delay)) ? timing.delay : 0;
+            const duration = (typeof timing.duration === 'number' && Number.isFinite(timing.duration)) ? timing.duration : 0;
+            const iterations = (typeof timing.iterations === 'number') ? timing.iterations : 1;
+            const activeDuration = (typeof timing.activeDuration === 'number') ? timing.activeDuration : (duration * iterations);
+            const endTime = (typeof timing.endTime === 'number') ? timing.endTime : (delay + activeDuration);
+            if (isFastForwarding) {
+              if (isCssTransition) {
+                const prop = a.transitionProperty;
+                if (!st.run) {
+                  st.run = true;
+                  (pendingCssEvents || (pendingCssEvents = [])).push({ kind: 'transition', type: 'transitionrun', target, prop, elapsedTime: 0 });
+                }
+                if (!st.started && ct >= delay - 1e-3) {
+                  st.started = true;
+                  const elapsed = Math.max(0, Math.min(duration, ct - delay)) / 1000;
+                  (pendingCssEvents || (pendingCssEvents = [])).push({ kind: 'transition', type: 'transitionstart', target, prop, elapsedTime: elapsed });
+                }
+                if (Number.isFinite(endTime) && activeDuration > 0 && ct >= endTime - 1e-3) {
+                  st.ended = true;
+                  markSuppressedNativeCssEnd(target, 'transitionend', prop);
+                  (pendingCssEvents || (pendingCssEvents = [])).push({ kind: 'transition', type: 'transitionend', target, prop, elapsedTime: activeDuration / 1000 });
+                }
+              } else if (isCssAnimation) {
+                const name = a.animationName;
+                if (!st.started && ct >= delay - 1e-3) {
+                  st.started = true;
+                  st.lastIter = 0;
+                  (pendingCssEvents || (pendingCssEvents = [])).push({ kind: 'animation', type: 'animationstart', target, name, elapsedTime: 0 });
+                }
+                if (st.started && duration > 0 && ct > delay) {
+                  const rawIter = Math.floor((ct - delay + 1e-6) / duration);
+                  const maxIter = Number.isFinite(iterations) ? Math.max(0, Math.ceil(iterations) - 1) : rawIter;
+                  const curIter = Math.min(rawIter, maxIter);
+                  if (curIter > st.lastIter) {
+                    const arr = pendingCssEvents || (pendingCssEvents = []);
+                    for (let k = st.lastIter + 1; k <= curIter; k++) {
+                      arr.push({ kind: 'animation', type: 'animationiteration', target, name, elapsedTime: (k * duration) / 1000 });
+                    }
+                    st.lastIter = curIter;
+                  }
+                }
+                if (Number.isFinite(endTime) && ct >= endTime - 1e-3) {
+                  st.ended = true;
+                  markSuppressedNativeCssEnd(target, 'animationend', name);
+                  (pendingCssEvents || (pendingCssEvents = [])).push({ kind: 'animation', type: 'animationend', target, name, elapsedTime: Math.max(0, activeDuration) / 1000 });
+                }
+              }
+            } else if (Number.isFinite(endTime) && (!isCssTransition || activeDuration > 0) && ct >= endTime - 1e-3) {
+              // Normal painted frame: Blink's queued native transitionend/animationend task can race
+              // paint commit on frame N (firing before vs after paint). Suppress the racy native task
+              // and dispatch deterministically right after frame N paints (at start of frame N+1 with virtualNow=tMs).
+              st.ended = true;
+              const evType = isCssTransition ? 'transitionend' : 'animationend';
+              const key = isCssTransition ? a.transitionProperty : a.animationName;
+              markSuppressedNativeCssEnd(target, evType, key);
+              (deferredNativeCssEnds || (deferredNativeCssEnds = [])).push({
+                kind: isCssTransition ? 'transition' : 'animation',
+                type: evType,
+                target,
+                key,
+                elapsedTime: Math.max(0, activeDuration) / 1000,
+                tMs
+              });
+            }
+          }
+        }
       }
     } catch {}
   }
@@ -352,13 +503,47 @@ function install(win) {
     }
   }
 
+  function flushPendingCssEvents(tMs, depth) {
+    if (!pendingCssEvents || pendingCssEvents.length === 0) return;
+    const events = pendingCssEvents;
+    pendingCssEvents = null;
+    dispatchingSyntheticCssEvent = true;
+    try {
+      for (const item of events) {
+        try {
+          let ev;
+          if (item.kind === 'transition') {
+            ev = typeof win.TransitionEvent === 'function'
+              ? new win.TransitionEvent(item.type, { propertyName: item.prop, elapsedTime: item.elapsedTime, bubbles: true, cancelable: false })
+              : new win.Event(item.type, { bubbles: true, cancelable: false });
+          } else {
+            ev = typeof win.AnimationEvent === 'function'
+              ? new win.AnimationEvent(item.type, { animationName: item.name, elapsedTime: item.elapsedTime, bubbles: true, cancelable: false })
+              : new win.Event(item.type, { bubbles: true, cancelable: false });
+          }
+          item.target.dispatchEvent(ev);
+        } catch (err) {
+          metrics.errors.push(err && err.message ? err.message : String(err));
+        }
+      }
+    } finally {
+      dispatchingSyntheticCssEvent = false;
+    }
+    if (win.document && win.document.documentElement) {
+      void win.document.documentElement.offsetHeight;
+    }
+    if (depth < 2 && typeof win.document.getAnimations === 'function') {
+      for (const a of win.document.getAnimations()) trackAndPinAnim(a, tMs);
+      if (pendingCssEvents && pendingCssEvents.length > 0) flushPendingCssEvents(tMs, depth + 1);
+    }
+  }
+
   function syncWaapi(tMs) {
-    if (!isVirtual() || !win.document) return;
+    if (!isClockVirtual() || !win.document) return;
     if (typeof win.document.getAnimations === 'function') {
       const anims = win.document.getAnimations();
-      for (const a of anims) {
-        trackAndPinAnim(a, tMs);
-      }
+      for (const a of anims) trackAndPinAnim(a, tMs);
+      if (pendingCssEvents && pendingCssEvents.length > 0) flushPendingCssEvents(tMs, 0);
     }
     syncSmil(tMs / 1000);
   }
@@ -367,7 +552,7 @@ function install(win) {
   // which cause Blink to destroy and re-create CSSAnimation instances.
   let savedCssAnimBirths = null;
   function beginCompositorReset() {
-    if (!isVirtual() || !win.document || typeof win.document.getAnimations !== 'function') return;
+    if (!isClockVirtual() || !win.document || typeof win.document.getAnimations !== 'function') return;
     const list = [];
     for (const a of win.document.getAnimations()) {
       if (isDocTimelineAnim(a) && a.animationName && a.effect && a.effect.target) {
@@ -382,7 +567,7 @@ function install(win) {
     savedCssAnimBirths = list;
   }
   function endCompositorReset() {
-    if (!isVirtual() || !savedCssAnimBirths) return;
+    if (!isClockVirtual() || !savedCssAnimBirths) return;
     const list = savedCssAnimBirths;
     savedCssAnimBirths = null;
     if (win.document && win.document.documentElement) {
@@ -412,11 +597,19 @@ function install(win) {
     obj[key] = wrapper(orig);
   }
 
+  if (typeof win.queueMicrotask === 'function') {
+    patchProto(win, 'queueMicrotask', (orig) => function (cb) {
+      queueMicrotaskUsed = true;
+      return orig.call(this, cb);
+    });
+  }
+
   // Hook Element.prototype.animate to capture birth time synchronously
   if (natives.elemAnimate) {
     patchProto(win.Element.prototype, 'animate', (orig) => function (...args) {
+      waapiUsed = true;
       const anim = orig.apply(this, args);
-      if (isVirtual() && anim) {
+      if (isClockVirtual() && anim) {
         trackAndPinAnim(anim, virtualNow);
       }
       return anim;
@@ -438,7 +631,7 @@ function install(win) {
         enumerable: startTimeDesc.enumerable,
         get: startTimeDesc.get,
         set(v) {
-          if (isVirtual() && isDocTimelineAnim(this) && typeof v === 'number' && Number.isFinite(v)) {
+          if (isClockVirtual() && isDocTimelineAnim(this) && typeof v === 'number' && Number.isFinite(v)) {
             animBirthTime.set(this, v);
             explicitStartTime.set(this, v);
             explicitCurrentTime.delete(this);
@@ -470,6 +663,7 @@ function install(win) {
             explicitCurrentTime.set(this, v);
             explicitStartTime.delete(this);
             animBirthTime.set(this, virtualNow);
+            waapiFinished.delete(this);
           }
           return currentTimeDesc.set.call(this, v);
         }
@@ -500,7 +694,7 @@ function install(win) {
         if (typeof this.currentTime === 'number' && Number.isFinite(this.currentTime)) {
           explicitCurrentTime.set(this, this.currentTime);
         }
-        if (isVirtual()) {
+        if (isClockVirtual()) {
           try { if (this.playState !== 'paused') this.pause(); } catch {}
         }
       }
@@ -525,7 +719,7 @@ function install(win) {
   let pendingViewTransitionReady = null;
   if (win.Document && win.Document.prototype && typeof win.Document.prototype.startViewTransition === 'function') {
     patchProto(win.Document.prototype, 'startViewTransition', (orig) => function startViewTransition(cbOrOpts) {
-      if (!isVirtual()) {
+      if (!isClockVirtual()) {
         return orig.apply(this, arguments);
       }
       if (!isFastForwarding) {
@@ -584,12 +778,470 @@ function install(win) {
     });
   }
 
-  // Capture CSS animationstart / transitionstart synchronously
+  // Track AudioContext / AnalyserNode usage in VT mode (real-time hardware audio clock warnings)
+  const wrapAudioCtor = (propName) => {
+    if (typeof win[propName] !== 'function') return;
+    const OrigCtor = win[propName];
+    patchedMethods.push([win, propName, OrigCtor]);
+    win[propName] = new Proxy(OrigCtor, {
+      construct(target, args, newTarget) {
+        if (active) metrics.audioContextCalls++;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+  };
+  wrapAudioCtor('AudioContext');
+  wrapAudioCtor('webkitAudioContext');
+  if (typeof win.AnalyserNode === 'function') {
+    const OrigAnalyser = win.AnalyserNode;
+    patchedMethods.push([win, 'AnalyserNode', OrigAnalyser]);
+    win.AnalyserNode = new Proxy(OrigAnalyser, {
+      construct(target, args, newTarget) {
+        if (active) metrics.analyserNodeCalls++;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+  }
+  const BaseAudioCtor = win.BaseAudioContext || win.AudioContext || win.webkitAudioContext;
+  if (BaseAudioCtor && BaseAudioCtor.prototype && typeof BaseAudioCtor.prototype.createAnalyser === 'function') {
+    patchProto(BaseAudioCtor.prototype, 'createAnalyser', (orig) => function (...args) {
+      if (active) metrics.analyserNodeCalls++;
+      return orig.apply(this, args);
+    });
+  }
+
+  // 5b. Initial fetch / XHR / WebAssembly.instantiateStreaming network-idle tracker (opt-out: SEEK2MP4_NET_IDLE=0)
+  let netInflight = 0;
+  let netStarted = 0;
+  let netLastActivity = 0;
+  const netChangeListeners = new Set();
+  const streamingResponses = new WeakSet();
+  const xhrAsyncMap = new WeakMap();
+  const notifyNetChange = () => {
+    if (netChangeListeners.size === 0) return;
+    for (const fn of netChangeListeners) {
+      try { fn(); } catch {}
+    }
+  };
+  const isEventStreamHeader = (val) => typeof val === 'string' && /text\/event-stream|multipart\/x-mixed-replace/i.test(val);
+  const requestWantsEventStream = (input, init) => {
+    try {
+      const checkHeaders = (h) => {
+        if (!h) return false;
+        if (typeof h.get === 'function') return isEventStreamHeader(h.get('accept'));
+        if (Array.isArray(h)) {
+          for (const pair of h) {
+            if (Array.isArray(pair) && String(pair[0] || '').toLowerCase() === 'accept' && isEventStreamHeader(String(pair[1] || ''))) return true;
+          }
+          return false;
+        }
+        if (typeof h === 'object') {
+          for (const k of Object.keys(h)) {
+            if (k.toLowerCase() === 'accept' && isEventStreamHeader(String(h[k] || ''))) return true;
+          }
+        }
+        return false;
+      };
+      if (init && checkHeaders(init.headers)) return true;
+      if (input && typeof input === 'object' && checkHeaders(input.headers)) return true;
+    } catch {}
+    return false;
+  };
+  const beginNetOp = (countAsNetStart) => {
+    netInflight++;
+    if (countAsNetStart) netStarted++;
+    netLastActivity = natives.perfNow();
+    notifyNetChange();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      netInflight = Math.max(0, netInflight - 1);
+      netLastActivity = natives.perfNow();
+      notifyNetChange();
+    };
+  };
+
+  if (netIdleEnabled) {
+    if (typeof win.fetch === 'function') {
+      patchProto(win, 'fetch', (orig) => function (input, init) {
+        if (bootstrapDone || requestWantsEventStream(input, init)) return orig.apply(this, arguments);
+        const finish = beginNetOp(true);
+        let p;
+        try { p = orig.apply(this, arguments); } catch (err) { finish(); throw err; }
+        if (p && typeof p.then === 'function') {
+          p.then((res) => {
+            try {
+              const ct = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') : '';
+              if (isEventStreamHeader(ct)) streamingResponses.add(res);
+            } catch {}
+            finish();
+          }, () => { finish(); });
+        } else { finish(); }
+        return p;
+      });
+    }
+    if (win.Response && win.Response.prototype) {
+      for (const m of ['arrayBuffer', 'json', 'text', 'blob', 'bytes']) {
+        if (typeof win.Response.prototype[m] === 'function') {
+          patchProto(win.Response.prototype, m, (orig) => function (...args) {
+            if (bootstrapDone || streamingResponses.has(this)) return orig.apply(this, args);
+            const finish = beginNetOp(false);
+            let p;
+            try { p = orig.apply(this, args); } catch (err) { finish(); throw err; }
+            if (p && typeof p.then === 'function') p.then(() => finish(), () => finish());
+            else finish();
+            return p;
+          });
+        }
+      }
+    }
+    if (win.XMLHttpRequest && win.XMLHttpRequest.prototype) {
+      patchProto(win.XMLHttpRequest.prototype, 'open', (orig) => function (method, url, asyncArg) {
+        xhrAsyncMap.set(this, asyncArg !== false);
+        return orig.apply(this, arguments);
+      });
+      patchProto(win.XMLHttpRequest.prototype, 'send', (orig) => function () {
+        if (bootstrapDone) return orig.apply(this, arguments);
+        if (xhrAsyncMap.get(this) === false) {
+          netStarted++;
+          netLastActivity = natives.perfNow();
+          return orig.apply(this, arguments);
+        }
+        const finish = beginNetOp(true);
+        const onRsc = () => {
+          try {
+            if (this.readyState === 2) {
+              const ct = this.getResponseHeader && this.getResponseHeader('content-type');
+              if (isEventStreamHeader(ct)) finish();
+            }
+          } catch {}
+        };
+        try {
+          this.addEventListener('loadend', finish, { once: true });
+          this.addEventListener('readystatechange', onRsc);
+        } catch {}
+        try { return orig.apply(this, arguments); } catch (err) { finish(); throw err; }
+      });
+    }
+    if (win.WebAssembly) {
+      for (const m of ['instantiateStreaming', 'compileStreaming']) {
+        if (typeof win.WebAssembly[m] === 'function') {
+          patchProto(win.WebAssembly, m, (orig) => function (...args) {
+            if (bootstrapDone) return orig.apply(this, args);
+            const finish = beginNetOp(true);
+            let p;
+            try { p = orig.apply(this, args); } catch (err) { finish(); throw err; }
+            if (p && typeof p.then === 'function') p.then(() => finish(), () => finish());
+            else finish();
+            return p;
+          });
+        }
+      }
+    }
+    if (typeof win.createImageBitmap === 'function') {
+      patchProto(win, 'createImageBitmap', (orig) => function (...args) {
+        if (bootstrapDone || netStarted === 0) return orig.apply(this, args);
+        const finish = beginNetOp(false);
+        let p;
+        try { p = orig.apply(this, args); } catch (err) { finish(); throw err; }
+        if (p && typeof p.then === 'function') p.then(() => finish(), () => finish());
+        else finish();
+        return p;
+      });
+    }
+    if (BaseAudioCtor && BaseAudioCtor.prototype && typeof BaseAudioCtor.prototype.decodeAudioData === 'function') {
+      patchProto(BaseAudioCtor.prototype, 'decodeAudioData', (orig) => function (buf, onOk, onErr) {
+        if (bootstrapDone || netStarted === 0) return orig.apply(this, arguments);
+        const finish = beginNetOp(false);
+        const wrappedOk = typeof onOk === 'function' ? function (...a) { finish(); return onOk.apply(this, a); } : undefined;
+        const wrappedErr = typeof onErr === 'function' ? function (...a) { finish(); return onErr.apply(this, a); } : undefined;
+        let p;
+        try { p = orig.call(this, buf, wrappedOk, wrappedErr); } catch (err) { finish(); throw err; }
+        if (p && typeof p.then === 'function') p.then(() => finish(), () => finish());
+        else if (!wrappedOk && !wrappedErr) finish();
+        return p;
+      });
+    }
+  }
+
+  async function awaitNetIdle(opts = {}) {
+    if (!netIdleEnabled) return { waitedMs: 0, timedOut: false, requests: 0 };
+    if (netStarted === 0 && netInflight === 0) return { waitedMs: 0, timedOut: false, requests: 0 };
+    if (opts && opts.onlyIfInflight && netInflight === 0) {
+      return { waitedMs: 0, timedOut: false, requests: netStarted };
+    }
+    const quietMs = (opts && typeof opts.quietMs === 'number' && Number.isFinite(opts.quietMs)) ? Math.max(0, opts.quietMs) : 50;
+    const capMs = (opts && typeof opts.capMs === 'number' && Number.isFinite(opts.capMs)) ? Math.max(50, opts.capMs) : 5000;
+    const t0 = natives.perfNow();
+    if (netInflight === 0 && (t0 - netLastActivity) >= quietMs) {
+      return { waitedMs: 0, timedOut: false, requests: netStarted };
+    }
+    return new Promise((resolve) => {
+      let quietTid = null;
+      let capTid = null;
+      let settled = false;
+      const finish = (timedOut) => {
+        if (settled) return;
+        settled = true;
+        if (quietTid !== null) { natives.clearTimeout(quietTid); quietTid = null; }
+        if (capTid !== null) { natives.clearTimeout(capTid); capTid = null; }
+        netChangeListeners.delete(check);
+        resolve({ waitedMs: Math.round(natives.perfNow() - t0), timedOut, requests: netStarted });
+      };
+      const check = () => {
+        if (settled) return;
+        if (netInflight > 0) {
+          if (quietTid !== null) { natives.clearTimeout(quietTid); quietTid = null; }
+          return;
+        }
+        const rem = quietMs - (natives.perfNow() - netLastActivity);
+        if (rem <= 0) {
+          finish(false);
+        } else if (quietTid === null) {
+          quietTid = natives.setTimeout(() => { quietTid = null; check(); }, Math.ceil(rem));
+        }
+      };
+      netChangeListeners.add(check);
+      capTid = natives.setTimeout(() => finish(true), capMs);
+      check();
+    });
+  }
+
+  // 5c. Virtual <audio> element clock & WebAudio currentTime (opt-out: SEEK2MP4_VIRTUAL_AUDIO=0)
+  const audioStates = new WeakMap();
+  const trackedAudios = new Set();
+  let checkedAutoplayAudio = false;
+  const isAudioEl = (el) => Boolean(
+    el && (
+      (typeof win.HTMLAudioElement === 'function' && el instanceof win.HTMLAudioElement)
+      || (el.tagName && String(el.tagName).toUpperCase() === 'AUDIO')
+    )
+  );
+  const isVirtualAudio = (el) => active && virtualAudioEnabled && isAudioEl(el);
+  const mediaProto = win.HTMLMediaElement && win.HTMLMediaElement.prototype;
+  const nativeDurationDesc = mediaProto ? Object.getOwnPropertyDescriptor(mediaProto, 'duration') : null;
+  const nativePlaybackRateDesc = mediaProto ? Object.getOwnPropertyDescriptor(mediaProto, 'playbackRate') : null;
+
+  const getAudioState = (el) => {
+    let st = audioStates.get(el);
+    if (!st) {
+      st = { playing: false, ended: false, baseTimeSec: 0, playStartMs: virtualNow, lastTimeupdateMs: -1 };
+      audioStates.set(el, st);
+    }
+    return st;
+  };
+  const computeAudioTime = (el, st) => {
+    let dur = NaN;
+    try { dur = nativeDurationDesc && nativeDurationDesc.get ? nativeDurationDesc.get.call(el) : NaN; } catch {}
+    if (!st.playing) return Math.max(0, st.baseTimeSec);
+    let rate = 1;
+    try {
+      const r = nativePlaybackRateDesc && nativePlaybackRateDesc.get ? nativePlaybackRateDesc.get.call(el) : 1;
+      if (typeof r === 'number' && Number.isFinite(r) && r >= 0) rate = r;
+    } catch {}
+    const elapsed = Math.max(0, (virtualNow - st.playStartMs) / 1000) * rate;
+    let t = st.baseTimeSec + elapsed;
+    if (Number.isFinite(dur) && dur > 0 && t >= dur) {
+      if (el.loop) { t = t % dur; st.ended = false; }
+      else { t = dur; st.baseTimeSec = dur; st.playing = false; st.ended = true; }
+    }
+    return Math.max(0, t);
+  };
+
+  if (virtualAudioEnabled && mediaProto) {
+    if (typeof mediaProto.play === 'function') {
+      patchProto(mediaProto, 'play', (orig) => function (...args) {
+        if (!isVirtualAudio(this)) return orig.apply(this, args);
+        const st = getAudioState(this);
+        if (st.ended) { st.baseTimeSec = 0; st.ended = false; }
+        st.playing = true;
+        st.playStartMs = virtualNow;
+        trackedAudios.add(this);
+        const el = this;
+        Promise.resolve().then(() => {
+          if (!active) return;
+          try { el.dispatchEvent(new win.Event('play')); } catch {}
+          try { el.dispatchEvent(new win.Event('playing')); } catch {}
+        });
+        return Promise.resolve();
+      });
+    }
+    if (typeof mediaProto.pause === 'function') {
+      patchProto(mediaProto, 'pause', (orig) => function (...args) {
+        if (!isVirtualAudio(this)) return orig.apply(this, args);
+        const st = getAudioState(this);
+        if (st.playing) {
+          st.baseTimeSec = computeAudioTime(this, st);
+          st.playing = false;
+          try { this.dispatchEvent(new win.Event('pause')); } catch {}
+        }
+      });
+    }
+    if (typeof mediaProto.load === 'function') {
+      patchProto(mediaProto, 'load', (orig) => function (...args) {
+        if (isVirtualAudio(this)) {
+          const st = getAudioState(this);
+          st.playing = false; st.ended = false; st.baseTimeSec = 0; st.playStartMs = virtualNow; st.lastTimeupdateMs = -1;
+        }
+        return orig.apply(this, args);
+      });
+    }
+    const ctDesc = Object.getOwnPropertyDescriptor(mediaProto, 'currentTime');
+    if (ctDesc && typeof ctDesc.get === 'function' && typeof ctDesc.set === 'function' && ctDesc.configurable) {
+      patchedDescriptors.push([mediaProto, 'currentTime', ctDesc]);
+      Object.defineProperty(mediaProto, 'currentTime', {
+        configurable: true, enumerable: ctDesc.enumerable,
+        get() {
+          if (!isVirtualAudio(this)) return ctDesc.get.call(this);
+          return computeAudioTime(this, getAudioState(this));
+        },
+        set(v) {
+          if (!isVirtualAudio(this)) return ctDesc.set.call(this, v);
+          const st = getAudioState(this);
+          st.baseTimeSec = Math.max(0, Number(v) || 0);
+          st.playStartMs = virtualNow;
+          st.ended = false;
+          try { this.dispatchEvent(new win.Event('seeked')); } catch {}
+          try { this.dispatchEvent(new win.Event('timeupdate')); } catch {}
+        }
+      });
+    }
+    const pausedDesc = Object.getOwnPropertyDescriptor(mediaProto, 'paused');
+    if (pausedDesc && typeof pausedDesc.get === 'function' && pausedDesc.configurable) {
+      patchedDescriptors.push([mediaProto, 'paused', pausedDesc]);
+      Object.defineProperty(mediaProto, 'paused', {
+        configurable: true, enumerable: pausedDesc.enumerable,
+        get() {
+          if (!isVirtualAudio(this)) return pausedDesc.get.call(this);
+          const st = getAudioState(this);
+          computeAudioTime(this, st);
+          return !st.playing;
+        }
+      });
+    }
+    const endedDesc = Object.getOwnPropertyDescriptor(mediaProto, 'ended');
+    if (endedDesc && typeof endedDesc.get === 'function' && endedDesc.configurable) {
+      patchedDescriptors.push([mediaProto, 'ended', endedDesc]);
+      Object.defineProperty(mediaProto, 'ended', {
+        configurable: true, enumerable: endedDesc.enumerable,
+        get() {
+          if (!isVirtualAudio(this)) return endedDesc.get.call(this);
+          const st = getAudioState(this);
+          computeAudioTime(this, st);
+          return st.ended;
+        }
+      });
+    }
+    if (nativePlaybackRateDesc && typeof nativePlaybackRateDesc.set === 'function' && nativePlaybackRateDesc.configurable) {
+      patchedDescriptors.push([mediaProto, 'playbackRate', nativePlaybackRateDesc]);
+      Object.defineProperty(mediaProto, 'playbackRate', {
+        configurable: true, enumerable: nativePlaybackRateDesc.enumerable,
+        get: nativePlaybackRateDesc.get,
+        set(v) {
+          if (isVirtualAudio(this)) {
+            const st = audioStates.get(this);
+            if (st && st.playing) { st.baseTimeSec = computeAudioTime(this, st); st.playStartMs = virtualNow; }
+          }
+          return nativePlaybackRateDesc.set.call(this, v);
+        }
+      });
+    }
+  }
+
+  if (virtualAudioEnabled && BaseAudioCtor && BaseAudioCtor.prototype) {
+    const acCtDesc = Object.getOwnPropertyDescriptor(BaseAudioCtor.prototype, 'currentTime');
+    if (acCtDesc && typeof acCtDesc.get === 'function' && acCtDesc.configurable) {
+      patchedDescriptors.push([BaseAudioCtor.prototype, 'currentTime', acCtDesc]);
+      Object.defineProperty(BaseAudioCtor.prototype, 'currentTime', {
+        configurable: true, enumerable: acCtDesc.enumerable,
+        get() {
+          if (!active || (typeof win.OfflineAudioContext === 'function' && this instanceof win.OfflineAudioContext)) {
+            return acCtDesc.get.call(this);
+          }
+          return virtualNow / 1000;
+        }
+      });
+    }
+  }
+
+  function syncVirtualAudio(tMs) {
+    if (!active || !virtualAudioEnabled) return;
+    if (!checkedAutoplayAudio) {
+      checkedAutoplayAudio = true;
+      try {
+        if (win.document && typeof win.document.querySelectorAll === 'function') {
+          for (const el of win.document.querySelectorAll('audio[autoplay]')) {
+            const st = getAudioState(el);
+            if (!st.playing && !st.ended) { st.playing = true; st.playStartMs = tMs; trackedAudios.add(el); }
+          }
+        }
+      } catch {}
+    }
+    if (trackedAudios.size === 0) return;
+    for (const el of Array.from(trackedAudios)) {
+      const st = audioStates.get(el);
+      if (!st) { trackedAudios.delete(el); continue; }
+      const wasEnded = st.ended;
+      computeAudioTime(el, st);
+      if (st.playing && (st.lastTimeupdateMs < 0 || tMs - st.lastTimeupdateMs >= 250 - 1e-3)) {
+        st.lastTimeupdateMs = tMs;
+        try { el.dispatchEvent(new win.Event('timeupdate')); } catch {}
+      }
+      if (!wasEnded && st.ended) {
+        st.lastTimeupdateMs = tMs;
+        try { el.dispatchEvent(new win.Event('timeupdate')); } catch {}
+        try { el.dispatchEvent(new win.Event('ended')); } catch {}
+        trackedAudios.delete(el);
+      }
+    }
+  }
+
   const onCssAnimStart = () => {
-    if (isVirtual()) syncWaapi(virtualNow);
+    if (!dispatchingSyntheticCssEvent && isClockVirtual()) syncWaapi(virtualNow);
+  };
+  function flushDeferredNativeCssEnds() {
+    if (!deferredNativeCssEnds || deferredNativeCssEnds.length === 0) return;
+    const list = deferredNativeCssEnds;
+    deferredNativeCssEnds = null;
+    const savedNow = virtualNow;
+    dispatchingSyntheticCssEvent = true;
+    try {
+      for (const item of list) {
+        virtualNow = item.tMs;
+        try {
+          const ev = item.kind === 'transition'
+            ? (typeof win.TransitionEvent === 'function'
+                ? new win.TransitionEvent(item.type, { propertyName: item.key, elapsedTime: item.elapsedTime, bubbles: true, cancelable: false })
+                : new win.Event(item.type, { bubbles: true, cancelable: false }))
+            : (typeof win.AnimationEvent === 'function'
+                ? new win.AnimationEvent(item.type, { animationName: item.key, elapsedTime: item.elapsedTime, bubbles: true, cancelable: false })
+                : new win.Event(item.type, { bubbles: true, cancelable: false }));
+          item.target.dispatchEvent(ev);
+        } catch (err) {
+          metrics.errors.push(err && err.message ? err.message : String(err));
+        }
+      }
+    } finally {
+      dispatchingSyntheticCssEvent = false;
+      virtualNow = savedNow;
+    }
+    if (win.document && win.document.documentElement) {
+      void win.document.documentElement.offsetHeight;
+    }
+  }
+
+  const onNativeCssEnd = (ev) => {
+    if (dispatchingSyntheticCssEvent || isFastForwarding) return;
+    const key = ev.type === 'transitionend' ? ev.propertyName : ev.animationName;
+    if (suppressedNativeCssEnds.size > 0 && consumeSuppressedNativeCssEnd(ev.target, ev.type, key)) {
+      ev.stopImmediatePropagation();
+    }
   };
   win.addEventListener('animationstart', onCssAnimStart, true);
   win.addEventListener('transitionstart', onCssAnimStart, true);
+  win.addEventListener('transitionend', onNativeCssEnd, true);
+  win.addEventListener('animationend', onNativeCssEnd, true);
 
   // 6. Fast-forward no-op terminal draw guard with automatic bypass
   let isFastForwarding = false;
@@ -1012,6 +1664,11 @@ function install(win) {
       void win.document.documentElement.offsetHeight;
     }
     syncWaapi(targetMs);
+    syncVirtualAudio(targetMs);
+    if (!isFastForwarding && suppressedClearAfterFrame >= 0 && frameIdx > suppressedClearAfterFrame) {
+      suppressedNativeCssEnds.clear();
+      suppressedClearAfterFrame = -1;
+    }
     lastSteppedFrame = frameIdx;
   }
 
@@ -1027,6 +1684,11 @@ function install(win) {
           void win.document.documentElement.offsetHeight;
         }
         syncWaapi(targetMs);
+        syncVirtualAudio(targetMs);
+        if (!isFastForwarding && suppressedClearAfterFrame >= 0 && frameIdx > suppressedClearAfterFrame) {
+          suppressedNativeCssEnds.clear();
+          suppressedClearAfterFrame = -1;
+        }
         lastSteppedFrame = frameIdx;
       });
     }
@@ -1034,6 +1696,11 @@ function install(win) {
       void win.document.documentElement.offsetHeight;
     }
     syncWaapi(targetMs);
+    syncVirtualAudio(targetMs);
+    if (!isFastForwarding && suppressedClearAfterFrame >= 0 && frameIdx > suppressedClearAfterFrame) {
+      suppressedNativeCssEnds.clear();
+      suppressedClearAfterFrame = -1;
+    }
     lastSteppedFrame = frameIdx;
     return undefined;
   }
@@ -1046,16 +1713,40 @@ function install(win) {
         const lastPathSafeFrame = targetFrame - 1;
         for (let f = lastSteppedFrame + 1; f < targetFrame; f++) {
           isFastForwardPathSafe = allowFastFf && f < lastPathSafeFrame;
-          if (allowFastFf && allowSyncSeek && !messageChannelUsed && !hasDueTimer((f / stepFps) * 1000)) {
+          waapiJustFinished = false;
+          if (allowFastFf && allowSyncSeek && !messageChannelUsed && !waapiUsed && !hasDueTimer((f / stepFps) * 1000)) {
             const maybeP = stepSingleFrameSync(f, stepFps);
             if (maybeP) await maybeP;
+            else if (queueMicrotaskUsed) await Promise.resolve();
           } else {
             await stepSingleFrame(f, stepFps);
+          }
+          if (waapiJustFinished) {
+            waapiJustFinished = false;
+            await yieldMacrotask();
           }
         }
       } finally {
         isFastForwardPathSafe = false;
         flushAllDeferredC2dStyles();
+        // Only suppress belated native transitionend/animationend for animations STILL alive in
+        // document.getAnimations() that already ended synthetically during fast-forward.
+        suppressedNativeCssEnds.clear();
+        if (win.document && typeof win.document.getAnimations === 'function') {
+          try {
+            for (const a of win.document.getAnimations()) {
+              const st = animFfState.get(a);
+              if (st && st.ended && a.effect && a.effect.target) {
+                if (typeof a.transitionProperty === 'string' && a.transitionProperty.length > 0) {
+                  markSuppressedNativeCssEnd(a.effect.target, 'transitionend', a.transitionProperty);
+                } else if (typeof a.animationName === 'string' && a.animationName.length > 0) {
+                  markSuppressedNativeCssEnd(a.effect.target, 'animationend', a.animationName);
+                }
+              }
+            }
+          } catch {}
+        }
+        suppressedClearAfterFrame = suppressedNativeCssEnds.size > 0 ? targetFrame + 1 : -1;
         isFastForwarding = false;
       }
       const ffMs = natives.perfNow() - ffStart;
@@ -1081,6 +1772,10 @@ function install(win) {
     }
     if (targetFrame === lastSteppedFrame) return undefined;
 
+    if (deferredNativeCssEnds && deferredNativeCssEnds.length > 0) {
+      flushDeferredNativeCssEnds();
+    }
+
     const framesToSkip = targetFrame - lastSteppedFrame - 1;
     if (framesToSkip === 0 && !messageChannelUsed && !pendingViewTransitionReady && allowSyncSeek) {
       const targetMs = (targetFrame / stepFps) * 1000;
@@ -1091,7 +1786,7 @@ function install(win) {
     return seekToAsync(targetFrame, framesToSkip, stepFps);
   }
 
-  function flushQueuedToNative() {
+  function flushTimersAndIdleToNative() {
     if (timers.size > 0) {
       const pending = Array.from(timers.values()).sort((a, b) => a.due - b.due || a.seq - b.seq);
       timers.clear();
@@ -1113,6 +1808,17 @@ function install(win) {
         }
       }
     }
+    if (idleQueue.size > 0 && natives.ric) {
+      const pendingIdle = Array.from(idleQueue.values());
+      idleQueue.clear();
+      for (const cb of pendingIdle) {
+        natives.ric(cb);
+      }
+    }
+  }
+
+  function flushQueuedToNative() {
+    flushTimersAndIdleToNative();
     if (rafQueue.size > 0) {
       const pendingRaf = Array.from(rafQueue.entries());
       rafQueue = new Map();
@@ -1124,33 +1830,39 @@ function install(win) {
         remappedRafIds.set(id, nid);
       }
     }
-    if (idleQueue.size > 0 && natives.ric) {
-      const pendingIdle = Array.from(idleQueue.values());
-      idleQueue.clear();
-      for (const cb of pendingIdle) {
-        natives.ric(cb);
-      }
-    }
   }
 
-  async function awaitReady(readyPromise) {
+  async function awaitReady(readyPromise, timeoutMs) {
     if (!readyPromise || typeof readyPromise.then !== 'function') return;
+    const raceTimeout = (p) => {
+      const ms = Number(timeoutMs);
+      if (!Number.isFinite(ms) || ms <= 0) return p;
+      let tid = null;
+      return Promise.race([
+        p,
+        new Promise((_, reject) => {
+          tid = natives.setTimeout(() => {
+            reject(new Error(`window.ready timed out after ${ms} ms (use --load-timeout <ms> to increase).`));
+          }, ms);
+        })
+      ]).finally(() => { if (tid !== null) natives.clearTimeout(tid); });
+    };
     if (typeof win.seek === 'function') {
       disarm();
-      await readyPromise;
+      await raceTimeout(readyPromise);
       return;
     }
     let settled = false;
     Promise.resolve(readyPromise).then(() => { settled = true; }, () => { settled = true; });
     await Promise.resolve();
     if (settled) {
-      await readyPromise;
+      await raceTimeout(readyPromise);
       return;
     }
     pausedForReady = true;
-    flushQueuedToNative();
+    flushTimersAndIdleToNative();
     try {
-      await readyPromise;
+      await raceTimeout(readyPromise);
     } finally {
       pausedForReady = false;
     }
@@ -1159,6 +1871,9 @@ function install(win) {
   function disarm() {
     active = false;
     pausedForReady = false;
+    trackedAudios.clear();
+    suppressedNativeCssEnds.clear();
+    deferredNativeCssEnds = null;
     flushAllDeferredC2dStyles();
     for (const [obj, key, orig] of patchedMethods) {
       try { obj[key] = orig; } catch {}
@@ -1170,6 +1885,8 @@ function install(win) {
     patchedDescriptors.length = 0;
     win.removeEventListener('animationstart', onCssAnimStart, true);
     win.removeEventListener('transitionstart', onCssAnimStart, true);
+    win.removeEventListener('transitionend', onNativeCssEnd, true);
+    win.removeEventListener('animationend', onNativeCssEnd, true);
     flushQueuedToNative();
   }
 
@@ -1191,12 +1908,13 @@ function install(win) {
     seekTo,
     disarm,
     awaitReady,
+    awaitNetIdle,
     beginCompositorReset,
     endCompositorReset,
     markBootstrapDone,
     getWaapiState,
     isActive: () => active,
-    getMetrics: () => ({ ...metrics, noOpUnsafe, messageChannelUsed, virtualNow, lastSteppedFrame })
+    getMetrics: () => ({ ...metrics, noOpUnsafe, messageChannelUsed, waapiUsed, virtualNow, lastSteppedFrame })
   };
   win.__seek2mp4VT = api;
   return api;

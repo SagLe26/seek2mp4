@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+  #track {
+    position: absolute; left: 20px; top: 40px; width: 160px; height: 120px;
+    background: #1d4ed8; transform: translateX(0px);
+  }
+  #animBox {
+    position: absolute; left: 20px; top: 200px; width: 160px; height: 120px;
+    background: #334155;
+  }
+  @keyframes pulseMove {
+    from { transform: translateX(0px); }
+    to { transform: translateX(300px); }
+  }
+  .run-anim {
+    animation: pulseMove 200ms linear 100ms 2 forwards;
+  }
+</style>
+</head>
+<body>
+  <div id="track"></div>
+  <div id="animBox"></div>
+<script>
+  const track = document.getElementById('track');
+  const animBox = document.getElementById('animBox');
+  let slide = 1;
+  let animating = false;
+  let iterCount = 0;
+
+  function goNext() {
+    if (animating) return;
+    animating = true;
+    slide++;
+    track.style.transition = 'transform 300ms linear';
+    track.style.transform = 'translateX(' + ((slide - 1) * 180) + 'px)';
+  }
+
+  track.addEventListener('transitionend', (e) => {
+    if (e.propertyName !== 'transform') return;
+    animating = false;
+    track.style.transition = 'none';
+    if (slide === 2) {
+      track.style.background = '#22c55e';
+      setTimeout(goNext, 500);
+    } else if (slide === 3) {
+      track.style.background = '#ef4444';
+    }
+  });
+
+  animBox.addEventListener('animationiteration', () => { iterCount++; });
+  animBox.addEventListener('animationend', () => {
+    animBox.style.background = iterCount >= 1 ? '#f59e0b' : '#a855f7';
+  });
+
+  // Start transition 1 at t = 400 ms -> ends at 700 ms (during w=2 seg 1 fast-forward)
+  // Transition 2 starts at 700 + 500 = 1200 ms -> ends at 1500 ms (visible in seg 1)
+  setTimeout(goNext, 400);
+  animBox.classList.add('run-anim');
+</script>
+</body>
+</html>

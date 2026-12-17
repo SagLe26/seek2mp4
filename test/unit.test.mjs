@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -2054,6 +2054,235 @@ describe('video source redirect (round 42)', () => {
     } finally {
       if (prev === undefined) delete process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
       else process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT = prev;
+    }
+  });
+});
+
+describe('round 44: net-idle, awaitReady clock pin, virtual <audio>, AudioContext metrics, and audio transcode/warnings', () => {
+  function makeMockVtWindow() {
+    const listeners = new Map();
+    const dispatched = [];
+    class FakeEvent { constructor(type) { this.type = type; } }
+    class FakeMediaElement {
+      constructor(tag) {
+        this.tagName = tag;
+        this._ct = 0;
+        this._paused = true;
+        this._ended = false;
+        this._rate = 1;
+        this._dur = 2.0;
+        this.loop = false;
+      }
+      play() { this._paused = false; return Promise.resolve(); }
+      pause() { this._paused = true; }
+      load() {}
+      get currentTime() { return this._ct; }
+      set currentTime(v) { this._ct = v; }
+      get paused() { return this._paused; }
+      get ended() { return this._ended; }
+      get duration() { return this._dur; }
+      get playbackRate() { return this._rate; }
+      set playbackRate(v) { this._rate = v; }
+      dispatchEvent(ev) { dispatched.push([this.tagName, ev.type]); return true; }
+    }
+    class FakeAudioElement extends FakeMediaElement { constructor() { super('AUDIO'); } }
+    class FakeBaseAudioContext {
+      constructor() { this._ct = 42.5; }
+      get currentTime() { return this._ct; }
+      createAnalyser() { return {}; }
+    }
+    class FakeAudioContext extends FakeBaseAudioContext {}
+    class FakeOfflineAudioContext extends FakeBaseAudioContext {}
+    class FakeXHR {
+      constructor() { this._ls = {}; this.readyState = 0; }
+      open() {}
+      send() { this._sent = true; }
+      addEventListener(k, fn) { (this._ls[k] || (this._ls[k] = [])).push(fn); }
+      getResponseHeader() { return 'application/json'; }
+      _finish() { for (const fn of (this._ls.loadend || [])) fn(); }
+    }
+    const rafNativeCalls = [];
+    const win = {
+      requestAnimationFrame: (cb) => { rafNativeCalls.push(cb); return rafNativeCalls.length; },
+      cancelAnimationFrame: () => {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MessageChannel: class { constructor() { this.port1 = { onmessage: null }; this.port2 = { postMessage: () => setImmediate(() => this.port1.onmessage && this.port1.onmessage()) }; } },
+      performance: { now: () => performance.now() },
+      Date,
+      Math: Object.create(Math),
+      Document: { prototype: {} },
+      document: { documentElement: { offsetHeight: 0 }, getAnimations: () => [], querySelectorAll: () => [] },
+      Element: { prototype: { animate: () => ({ playState: 'running', pause() {}, finish() {}, currentTime: 0, timeline: null }) } },
+      Event: FakeEvent,
+      HTMLMediaElement: FakeMediaElement,
+      HTMLAudioElement: FakeAudioElement,
+      BaseAudioContext: FakeBaseAudioContext,
+      AudioContext: FakeAudioContext,
+      OfflineAudioContext: FakeOfflineAudioContext,
+      XMLHttpRequest: FakeXHR,
+      fetch: () => Promise.resolve({ headers: { get: () => 'application/json' } }),
+      addEventListener: (k, fn) => listeners.set(k, fn),
+      removeEventListener: (k) => listeners.delete(k)
+    };
+    return { win, rafNativeCalls, dispatched, FakeAudioElement, FakeAudioContext, FakeOfflineAudioContext, FakeXHR };
+  }
+
+  it('awaitNetIdle returns immediately when 0 requests, waits for in-flight fetch/XHR, ignores SSE, and honors SEEK2MP4_NET_IDLE=0', async () => {
+    const m = makeMockVtWindow();
+    let resolveFetch;
+    m.win.fetch = () => new Promise((r) => { resolveFetch = r; });
+    const vt = installVirtualTime(m.win);
+
+    // 0 initial requests -> 0 ms immediate return
+    const r0 = await vt.awaitNetIdle({ quietMs: 40, capMs: 500 });
+    assert.equal(r0.requests, 0);
+    assert.equal(r0.waitedMs, 0);
+
+    // Start a fetch + XHR -> awaitNetIdle waits until both settle + quiet window
+    const pFetch = m.win.fetch('/api/data');
+    const xhr = new m.win.XMLHttpRequest();
+    xhr.open('GET', '/api/xhr', true);
+    xhr.send();
+
+    let settled = false;
+    const waitP = vt.awaitNetIdle({ quietMs: 30, capMs: 1000 }).then((r) => { settled = true; return r; });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(settled, false, 'must still be waiting while fetch and XHR are in-flight');
+    resolveFetch({ headers: { get: () => 'application/json' } });
+    await pFetch;
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(settled, false, 'must still wait for XHR');
+    xhr._finish();
+    const r1 = await waitP;
+    assert.equal(r1.timedOut, false);
+    assert.equal(r1.requests, 2);
+
+    // Opt-out SEEK2MP4_NET_IDLE=0
+    const prev = process.env.SEEK2MP4_NET_IDLE;
+    try {
+      process.env.SEEK2MP4_NET_IDLE = '0';
+      const m2 = makeMockVtWindow();
+      m2.win.fetch = () => new Promise(() => {});
+      const vt2 = installVirtualTime(m2.win);
+      m2.win.fetch('/hang');
+      const rOff = await vt2.awaitNetIdle({ quietMs: 50, capMs: 500 });
+      assert.equal(rOff.requests, 0);
+      assert.equal(rOff.waitedMs, 0);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_NET_IDLE;
+      else process.env.SEEK2MP4_NET_IDLE = prev;
+    }
+  });
+
+  it('awaitReady pins performance.now/Date at 0 without flushing rAF to native, and enforces timeoutMs', async () => {
+    const m = makeMockVtWindow();
+    const vt = installVirtualTime(m.win);
+    let rafTicks = 0;
+    m.win.requestAnimationFrame(() => { rafTicks++; });
+    let nowDuringReady = -1;
+    const readyP = new Promise((r) => m.win.setTimeout(() => {
+      nowDuringReady = m.win.performance.now();
+      r();
+    }, 30));
+    await vt.awaitReady(readyP, 1000);
+    assert.equal(nowDuringReady, 0, 'performance.now() must stay pinned at 0 during awaitReady');
+    assert.equal(m.rafNativeCalls.length, 0, 'rafQueue must NOT flush to native rAF during awaitReady');
+    assert.equal(rafTicks, 0);
+
+    // Timeout enforcement
+    await assert.rejects(() => vt.awaitReady(new Promise(() => {}), 50), /window\.ready timed out after 50 ms/);
+  });
+
+  it('virtualizes HTMLAudioElement & AudioContext.currentTime (not OfflineAudioContext), tracks metrics, and honors SEEK2MP4_VIRTUAL_AUDIO=0', async () => {
+    const m = makeMockVtWindow();
+    const vt = installVirtualTime(m.win);
+    const aud = new m.FakeAudioElement();
+    assert.equal(aud.paused, true);
+    assert.equal(aud.currentTime, 0);
+    await aud.play();
+    assert.equal(aud.paused, false);
+
+    const ac = new m.win.AudioContext();
+    ac.createAnalyser();
+    const oac = new m.win.OfflineAudioContext();
+    assert.equal(ac.currentTime, 0);
+    assert.equal(oac.currentTime, 42.5, 'OfflineAudioContext.currentTime must remain native');
+
+    await vt.seekTo(1.0, 60, 1);
+    assert.ok(Math.abs(aud.currentTime - 1.0) < 1e-3);
+    assert.ok(Math.abs(ac.currentTime - 1.0) < 1e-3);
+    assert.ok(m.dispatched.some((d) => d[0] === 'AUDIO' && d[1] === 'timeupdate'));
+
+    aud.pause();
+    assert.equal(aud.paused, true);
+    await vt.seekTo(1.5, 60, 1);
+    assert.ok(Math.abs(aud.currentTime - 1.0) < 1e-3, 'paused audio must not advance');
+
+    await aud.play();
+    await vt.seekTo(2.6, 60, 1);
+    assert.equal(aud.ended, true);
+    assert.equal(aud.currentTime, 2.0);
+    assert.ok(m.dispatched.some((d) => d[0] === 'AUDIO' && d[1] === 'ended'));
+
+    const met = vt.getMetrics();
+    assert.equal(met.audioContextCalls, 1);
+    assert.equal(met.analyserNodeCalls, 1);
+
+    // Opt-out SEEK2MP4_VIRTUAL_AUDIO=0
+    const prev = process.env.SEEK2MP4_VIRTUAL_AUDIO;
+    try {
+      process.env.SEEK2MP4_VIRTUAL_AUDIO = '0';
+      const m2 = makeMockVtWindow();
+      installVirtualTime(m2.win);
+      const ac2 = new m2.win.AudioContext();
+      assert.equal(ac2.currentTime, 42.5, 'SEEK2MP4_VIRTUAL_AUDIO=0 must leave AudioContext.currentTime native');
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_VIRTUAL_AUDIO;
+      else process.env.SEEK2MP4_VIRTUAL_AUDIO = prev;
+    }
+  });
+
+  it('resolveAudioTrackForEntry transcodes .mp3/.wav/.ogg via ffmpeg, errors clearly without ffmpeg, and warns on --audio auto unsupported/JS audio', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-r44-aud-'));
+    try {
+      const wav = path.join(dir, 'tone.wav');
+      const mp3 = path.join(dir, 'tone.mp3');
+      const ogg = path.join(dir, 'tone.ogg');
+      execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', wav], { windowsHide: true });
+      execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-c:a', 'libmp3lame', mp3], { windowsHide: true });
+      execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-c:a', 'libvorbis', ogg], { windowsHide: true });
+
+      for (const f of [mp3, wav, ogg]) {
+        const track = resolveAudioTrackForEntry(f, f, 1);
+        assert.ok(track && track.codec === 'mp4a' && track.sampleSizes.length > 0, `expected AAC track for ${path.basename(f)}`);
+      }
+
+      // Without ffmpeg -> clear error
+      assert.throws(
+        () => resolveAudioTrackForEntry(mp3, mp3, 1, undefined, { ffmpegPath: path.join(dir, 'missing-ffmpeg.exe') }),
+        /ffmpeg was not found/i
+      );
+
+      // --audio auto on Howler-only HTML -> warns instead of silently returning null
+      const howlHtml = path.join(dir, 'howl.html');
+      fs.writeFileSync(howlHtml, '<!doctype html><html><body><script>new Howl({ src: ["tone.mp3"] });</script></body></html>');
+      const warns = [];
+      const resHowl = resolveAudioTrackForEntry('auto', howlHtml, 1, undefined, { warnings: warns });
+      assert.equal(resHowl, null);
+      assert.ok(warns.some((w) => /Howler|JavaScript/i.test(w)), `expected Howler warning, got: ${JSON.stringify(warns)}`);
+
+      // --audio auto on <audio src="tone.mp3"> without ffmpeg -> warns instead of silently returning null
+      const mp3Html = path.join(dir, 'mp3.html');
+      fs.writeFileSync(mp3Html, '<!doctype html><html><body><audio src="tone.mp3"></audio></body></html>');
+      const warns2 = [];
+      const resMp3NoFf = resolveAudioTrackForEntry('auto', mp3Html, 1, undefined, { ffmpegPath: path.join(dir, 'missing-ffmpeg.exe'), warnings: warns2 });
+      assert.equal(resMp3NoFf, null);
+      assert.ok(warns2.some((w) => /tone\.mp3/.test(w) && /ffmpeg/i.test(w)), `expected mp3 ffmpeg warning, got: ${JSON.stringify(warns2)}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

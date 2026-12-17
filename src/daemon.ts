@@ -191,7 +191,8 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
         preset: reqOpts.preset,
         qp: reqOpts.qp,
         crf: reqOpts.crf,
-        ffmpegPath: reqOpts.ffmpegPath
+        ffmpegPath: reqOpts.ffmpegPath,
+        loadTimeout: reqOpts.loadTimeout
       });
       activeKey = key;
     }
@@ -204,7 +205,8 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
       format: reqOpts.format,
       duration: reqOpts.duration,
       segmentSeconds: reqOpts.segmentSeconds,
-      audio: reqOpts.audio
+      audio: reqOpts.audio,
+      loadTimeout: reqOpts.loadTimeout
     });
     jobsServed++;
     resetIdleTimer();

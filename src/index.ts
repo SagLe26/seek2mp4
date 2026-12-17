@@ -193,8 +193,10 @@ export interface RenderOptions {
   format?: OutputFormat;
   /** Hardware speed/quality preset: "balanced" (default), "fast" (peak FPS), or "quality". */
   preset?: NvencPreset;
-  /** Audio pass-through muxing: "none" (default), "auto" (detect local <video>/<audio> MP4), or explicit .mp4/.m4a path. */
+  /** Audio muxing: "none" (default), "auto" (detect local <video>/<audio>), or explicit audio/video file path (.mp4/.m4a natively, .mp3/.wav/.ogg via FFmpeg). */
   audio?: AudioOption;
+  /** Timeout in ms for page load and window.ready (default: 30000; document.fonts.ready capped at 10000). */
+  loadTimeout?: number;
   /**
    * Constant QP. Default: 11 for NVENC, 14 for QSV/AMF. On NVENC (measured on an RTX 3060
    * Laptop) QP <= 12 encodes 9-25% faster than QP 14 at higher quality; see
@@ -259,6 +261,7 @@ export interface RendererOptions {
   qp?: number;
   crf?: number;
   ffmpegPath?: string;
+  loadTimeout?: number;
 }
 
 export interface RendererJobOptions {
@@ -272,6 +275,7 @@ export interface RendererJobOptions {
   allowStatic?: boolean;
   remotion?: RemotionOptions;
   audio?: AudioOption;
+  loadTimeout?: number;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
 }
@@ -354,7 +358,10 @@ function validateOptions(opts: RenderOptions): void {
     throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", or "x264".`);
   }
   if (opts.audio !== undefined && (typeof opts.audio !== 'string' || !opts.audio.trim())) {
-    throw new Error('Invalid audio option: expected "none", "auto", or a path to an MP4/M4A file.');
+    throw new Error('Invalid audio option: expected "none", "auto", or a path to an audio/MP4 file.');
+  }
+  if (opts.loadTimeout !== undefined && (!Number.isFinite(opts.loadTimeout) || opts.loadTimeout <= 0)) {
+    throw new Error(`Invalid loadTimeout (${opts.loadTimeout}): must be a positive number of milliseconds.`);
   }
 }
 
@@ -732,25 +739,108 @@ function summarizeAudioTrack(track: ExtractedAudioTrack | null): AudioTrackSumma
   };
 }
 
+export interface ResolveAudioOptions {
+  ffmpegPath?: string;
+  tmpDir?: string;
+  warnings?: string[];
+  tempFiles?: string[];
+}
+
+const TRANSCODABLE_AUDIO_EXT = /\.(?:mp3|wav|wave|ogg|oga|opus|flac|aac|mka|webm|aif|aiff)$/i;
+
+function tryFindFfmpegForAudio(explicitPath?: string): string | null {
+  try {
+    return resolveFfmpeg(explicitPath);
+  } catch {
+    return null;
+  }
+}
+
+function transcodeAudioFileToTrack(
+  absPath: string,
+  durationSec: number,
+  ffmpegBin: string,
+  opts?: ResolveAudioOptions
+): ExtractedAudioTrack {
+  const dir = opts?.tmpDir || os.tmpdir();
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpM4a = path.join(dir, `seek2mp4-audio-${process.pid}-${crypto.randomBytes(6).toString('hex')}.m4a`);
+  const args = [
+    '-nostdin', '-v', 'error', '-y',
+    '-i', absPath,
+    '-vn',
+    '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '160k',
+    ...(Number.isFinite(durationSec) && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : []),
+    '-movflags', '+faststart',
+    tmpM4a
+  ];
+  try {
+    execFileSync(ffmpegBin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 60000 });
+  } catch (err) {
+    try { fs.unlinkSync(tmpM4a); } catch {}
+    const stderr = (err as { stderr?: Buffer | string })?.stderr;
+    const detail = stderr ? String(stderr).trim() : (err instanceof Error ? err.message : String(err));
+    throw new Error(`Failed to transcode audio file "${absPath}" to AAC via ffmpeg: ${detail || 'unknown error'}`);
+  }
+  const track = extractMp4AudioTrack(tmpM4a, durationSec);
+  if (!track) {
+    try { fs.unlinkSync(tmpM4a); } catch {}
+    throw new Error(`Transcoded audio file "${absPath}" did not produce a supported AAC audio track.`);
+  }
+  if (opts?.tmpDir || opts?.tempFiles) {
+    opts.tempFiles?.push(tmpM4a);
+  } else {
+    try { fs.unlinkSync(tmpM4a); } catch {}
+  }
+  return track;
+}
+
 export function resolveAudioTrackForEntry(
   audio: AudioOption | undefined,
   entry: string,
   durationSec: number,
-  cache?: Map<string, ExtractedAudioTrack>
+  cache?: Map<string, ExtractedAudioTrack>,
+  opts?: ResolveAudioOptions
 ): ExtractedAudioTrack | null {
   if (!audio || audio === 'none') return null;
   // Round 18 (A5): reuse extracted audio track in warm renderer when file mtime/size/duration are unchanged.
-  const extractCached = (absPath: string): ExtractedAudioTrack | null => {
-    if (!cache) return extractMp4AudioTrack(absPath, durationSec);
-    let key: string | null = null;
+  const cacheKeyFor = (absPath: string): string | null => {
+    if (!cache) return null;
     try {
       const st = fs.statSync(absPath);
-      if (st.isFile()) key = `${absPath}|${st.mtimeMs}|${st.size}|${durationSec}`;
-    } catch { return null; }
-    if (key && cache.has(key)) return cache.get(key)!;
+      if (st.isFile()) return `${absPath}|${st.mtimeMs}|${st.size}|${durationSec}`;
+    } catch {}
+    return null;
+  };
+  const extractCached = (absPath: string): ExtractedAudioTrack | null => {
+    const key = cacheKeyFor(absPath);
+    if (key && cache && cache.has(key)) return cache.get(key)!;
     const track = extractMp4AudioTrack(absPath, durationSec);
-    if (track && key) cache.set(key, track);
+    if (track && key && cache) cache.set(key, track);
     return track;
+  };
+  const extractOrTranscode = (absPath: string): { track: ExtractedAudioTrack | null; reason?: string } => {
+    const native = extractCached(absPath);
+    if (native) return { track: native };
+    if (!fs.existsSync(absPath)) return { track: null, reason: 'file not found' };
+    const key = cacheKeyFor(absPath);
+    if (key && cache && cache.has(key)) return { track: cache.get(key)! };
+    const ff = tryFindFfmpegForAudio(opts?.ffmpegPath);
+    if (!ff) {
+      return {
+        track: null,
+        reason: TRANSCODABLE_AUDIO_EXT.test(absPath)
+          ? 'requires ffmpeg to transcode non-MP4 audio to AAC (ffmpeg not found)'
+          : 'no ISO-BMFF AAC track found and ffmpeg not found for transcoding'
+      };
+    }
+    try {
+      const transcoded = transcodeAudioFileToTrack(absPath, durationSec, ff, opts);
+      if (key && cache) cache.set(key, transcoded);
+      return { track: transcoded };
+    } catch (err) {
+      return { track: null, reason: err instanceof Error ? err.message : String(err) };
+    }
   };
   if (audio === 'auto') {
     let htmlPath: string | null = null;
@@ -758,34 +848,75 @@ export function resolveAudioTrackForEntry(
       try { htmlPath = fileURLToPath(entry); } catch { htmlPath = null; }
     } else if (!/^https?:\/\//i.test(entry)) {
       htmlPath = path.resolve(entry);
+    } else {
+      opts?.warnings?.push(
+        `seek2mp4: warning — --audio auto cannot scan remote URL "${entry}" for local audio files; output will have no audio. Pass --audio <path> explicitly.`
+      );
+      return null;
     }
     if (!htmlPath || !fs.existsSync(htmlPath)) return null;
     const st = fs.statSync(htmlPath);
     if (!st.isFile() || st.size > 2 * 1024 * 1024) return null;
     const html = fs.readFileSync(htmlPath, 'utf8');
     const dir = path.dirname(htmlPath);
-    const re = /<(?:video|audio|source)\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+    const re = /<(video|audio|source)\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
     const seen = new Set<string>();
+    const skippedReasons: string[] = [];
+    let sawAudioTag = /<audio\b/i.test(html);
     let m: RegExpExecArray | null;
     while ((m = re.exec(html)) !== null) {
-      const rawSrc = (m[1] || m[2] || m[3] || '').trim();
-      if (!rawSrc || /^(?:https?:|data:|blob:|#)/i.test(rawSrc)) continue;
+      const tag = String(m[1] || '').toLowerCase();
+      const rawSrc = (m[2] || m[3] || m[4] || '').trim();
+      if (!rawSrc) continue;
+      if (/^(?:https?:|data:|blob:)/i.test(rawSrc)) {
+        if (tag === 'audio' || tag === 'source' || TRANSCODABLE_AUDIO_EXT.test(rawSrc)) {
+          skippedReasons.push(`"${rawSrc}" (remote/non-file source)`);
+        }
+        continue;
+      }
+      if (rawSrc.startsWith('#')) continue;
       const clean = rawSrc.split(/[?#]/)[0];
       let decoded = clean;
       try { decoded = decodeURIComponent(clean); } catch {}
       const candidate = path.resolve(dir, decoded);
       if (seen.has(candidate)) continue;
       seen.add(candidate);
-      const track = extractCached(candidate);
-      if (track) return track;
+      const native = extractCached(candidate);
+      if (native) return native;
+      if (tag === 'audio' || TRANSCODABLE_AUDIO_EXT.test(candidate)) {
+        const res = extractOrTranscode(candidate);
+        if (res.track) return res.track;
+        skippedReasons.push(`"${rawSrc}" (${res.reason || 'unsupported format'})`);
+      }
+    }
+    const sawJsAudio = /\bnew\s+(?:window\.)?Howl\s*\(|\bnew\s+(?:window\.)?Audio\s*\(/.test(html);
+    if (skippedReasons.length > 0) {
+      opts?.warnings?.push(
+        `seek2mp4: warning — --audio auto could not mux detected audio (${skippedReasons.join(', ')}); output will have no audio. Pass --audio <path> (with ffmpeg for .mp3/.wav/.ogg).`
+      );
+    } else if (sawJsAudio || sawAudioTag) {
+      opts?.warnings?.push(
+        'seek2mp4: warning — --audio auto detected JavaScript or dynamic <audio> (e.g. Howler / new Audio()) without a muxable local HTML src; output will have no audio. Pass --audio <path> explicitly.'
+      );
     }
     return null;
   }
   const abs = path.resolve(audio);
   if (!fs.existsSync(abs)) throw new Error(`Audio file not found: "${abs}".`);
-  const track = extractCached(abs);
-  if (!track) throw new Error(`No supported ISO-BMFF audio track (MP4/M4A/MOV) found in "${abs}".`);
-  return track;
+  const native = extractCached(abs);
+  if (native) return native;
+  const ff = tryFindFfmpegForAudio(opts?.ffmpegPath);
+  if (!ff) {
+    throw new Error(
+      `No supported ISO-BMFF audio track (MP4/M4A/MOV) found in "${abs}", and ffmpeg was not found to transcode it to AAC. `
+      + 'Install ffmpeg or pass --ffmpeg <path>.'
+    );
+  }
+  const key = cacheKeyFor(abs);
+  if (key && cache && cache.has(key)) return cache.get(key)!;
+  const transcoded = transcodeAudioFileToTrack(abs, durationSec, ff, opts);
+  if (key && cache) cache.set(key, transcoded);
+  return transcoded;
 }
 
 async function concatRawH264ToMp4(
@@ -1337,10 +1468,23 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration);
+  const audioWarnings: string[] = [];
+  const audioTempFiles: string[] = [];
+  const cleanupAudioTemps = () => {
+    for (const f of audioTempFiles) {
+      try { fs.unlinkSync(f); } catch {}
+    }
+    audioTempFiles.length = 0;
+  };
+  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
+    ffmpegPath: options.ffmpegPath,
+    warnings: audioWarnings,
+    tempFiles: audioTempFiles
+  });
   const outPath = path.resolve(options.output);
   const wantDetach = Boolean(options.detachShutdown) && process.env.SEEK2MP4_DETACH_EXIT !== '0';
 
+  try {
   for (let attempt = 0; attempt < 2; attempt++) {
     const rc = resolveRuntimeConfig({
       ...options,
@@ -1389,7 +1533,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       try {
         poolResult = await runWorkerPool({
           electronBin, url, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
@@ -1445,7 +1589,13 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       }
       if (muxErr) throw muxErr;
 
-      const warnings = buildVtObserverWarnings(poolResult.vtObservers, effectiveWorkers);
+      const warnings = buildRenderWarnings({
+        vtObservers: poolResult.vtObservers,
+        vtAudio: poolResult.vtAudio,
+        loadWarnings: poolResult.loadWarnings,
+        audioWarnings,
+        workers: effectiveWorkers
+      });
       for (const w of warnings) process.stderr.write(w + '\n');
 
       return {
@@ -1473,6 +1623,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     }
   }
   throw new Error('Render failed after GPU capability fallback retry.');
+  } finally {
+    cleanupAudioTemps();
+  }
 }
 
 export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
@@ -1505,7 +1658,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
@@ -1525,7 +1678,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), segments,
+          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -1538,7 +1691,12 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       pool.releaseShm();
       await pool.close();
       pool = null;
-      const warnings = buildVtObserverWarnings(res.vtObservers, effectiveWorkers);
+      const warnings = buildRenderWarnings({
+        vtObservers: res.vtObservers,
+        vtAudio: res.vtAudio,
+        loadWarnings: res.loadWarnings,
+        workers: effectiveWorkers
+      });
       for (const w of warnings) process.stderr.write(w + '\n');
       return {
         frames: totalFrames,
@@ -1592,7 +1750,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     const verifyCachedGpu = rc.usedCachedGpuCaps && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
@@ -1609,7 +1767,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       try {
         pool = await createPersistentPool({
           electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
@@ -1659,9 +1817,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
-      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
+      const audioWarnings: string[] = [];
+      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
+        ffmpegPath: options.ffmpegPath,
+        tmpDir: jobTmpDir,
+        warnings: audioWarnings
+      });
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
@@ -1703,7 +1866,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           };
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), segments, directStream,
+          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
@@ -1731,7 +1894,13 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (directStream) pool.releaseShm();
         }
         const usedWorkers = Math.min(pool.workerCount, segments.length);
-        const warnings = buildVtObserverWarnings(res.vtObservers, usedWorkers);
+        const warnings = buildRenderWarnings({
+          vtObservers: res.vtObservers,
+          vtAudio: res.vtAudio,
+          loadWarnings: res.loadWarnings,
+          audioWarnings,
+          workers: usedWorkers
+        });
         for (const w of warnings) process.stderr.write(w + '\n');
         return {
           frames: totalFrames,
@@ -1797,7 +1966,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), segments,
+              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -1809,7 +1978,12 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           stream.end();
           pool.releaseShm();
           const usedWorkers = Math.min(pool.workerCount, segments.length);
-          const warnings = buildVtObserverWarnings(res.vtObservers, usedWorkers);
+          const warnings = buildRenderWarnings({
+            vtObservers: res.vtObservers,
+            vtAudio: res.vtAudio,
+            loadWarnings: res.loadWarnings,
+            workers: usedWorkers
+          });
           for (const w of warnings) process.stderr.write(w + '\n');
           return {
             frames: totalFrames,
@@ -1864,16 +2038,52 @@ export {
   type Fmp4MediaSegmentOptions
 } from './mp4-muxer.js';
 export type { SegmentStats } from './pool.js';
-function buildVtObserverWarnings(vtObservers: { io: number; ro: number } | undefined, workers: number): string[] {
-  if (!vtObservers || workers <= 1) return [];
-  const names: string[] = [];
-  if (vtObservers.io > 0) names.push('IntersectionObserver');
-  if (vtObservers.ro > 0) names.push('ResizeObserver');
-  if (names.length === 0) return [];
-  return [
-    `seek2mp4: warning — virtual-time page registered ${names.join('/')} with workers=${workers}; `
-    + 'transient observer callbacks during multi-worker fast-forward may be skipped. Use --workers 1 if output diverges.'
-  ];
+function buildRenderWarnings(params: {
+  vtObservers?: { io: number; ro: number };
+  vtAudio?: { ac: number; analyser: number };
+  loadWarnings?: string[];
+  audioWarnings?: string[];
+  workers: number;
+}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (w: string) => {
+    if (w && !seen.has(w)) {
+      seen.add(w);
+      out.push(w);
+    }
+  };
+  if (params.audioWarnings) {
+    for (const w of params.audioWarnings) add(w);
+  }
+  if (params.loadWarnings) {
+    for (const w of params.loadWarnings) add(w);
+  }
+  if (params.vtObservers && params.workers > 1) {
+    const names: string[] = [];
+    if (params.vtObservers.io > 0) names.push('IntersectionObserver');
+    if (params.vtObservers.ro > 0) names.push('ResizeObserver');
+    if (names.length > 0) {
+      add(
+        `seek2mp4: warning — virtual-time page registered ${names.join('/')} with workers=${params.workers}; `
+        + 'transient observer callbacks during multi-worker fast-forward may be skipped. Use --workers 1 if output diverges.'
+      );
+    }
+  }
+  if (params.vtAudio) {
+    if (params.vtAudio.analyser > 0) {
+      add(
+        'seek2mp4: warning — virtual-time page used Web Audio API (AudioContext/AnalyserNode); '
+        + 'real-time audio hardware clock is not synchronized with virtual-time capture and analyser output will be non-deterministic.'
+      );
+    } else if (params.vtAudio.ac > 0) {
+      add(
+        'seek2mp4: warning — virtual-time page created an AudioContext; '
+        + 'Web Audio synthesis/DSP runs on the real-time hardware clock (only AudioContext.currentTime is virtualized for playback sync).'
+      );
+    }
+  }
+  return out;
 }
 
 export {

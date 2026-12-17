@@ -72,6 +72,7 @@ export interface PersistentPoolOptions {
   fps: number;
   subframes: number;
   seekMode?: string;
+  loadTimeout?: number;
   atlas?: boolean;
   compositeTransforms?: boolean;
   blurMode?: 'subframe' | 'optical-flow';
@@ -136,6 +137,7 @@ export type DirectStreamConfig =
 export interface PoolJobOptions {
   url: string;
   seekMode?: string;
+  loadTimeout?: number;
   segments: SegmentJob[];
   directStream?: DirectStreamConfig;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
@@ -152,6 +154,8 @@ export interface PoolJobResult {
   headLastSegIndex: number;
   headEndOffset: number;
   vtObservers?: { io: number; ro: number };
+  vtAudio?: { ac: number; analyser: number };
+  loadWarnings?: string[];
 }
 
 export interface PersistentPool {
@@ -552,6 +556,8 @@ interface ActiveJobState {
   avccSegments: Array<AvccSegment | undefined>;
   directSegments: Array<DirectSegmentRecord | undefined>;
   vtObservers: { io: number; ro: number };
+  vtAudio: { ac: number; analyser: number };
+  loadWarnings: Set<string>;
   completedSegs: number;
   shutdownWhenIdle: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
@@ -1268,6 +1274,19 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               if (io > activeJob.vtObservers.io) activeJob.vtObservers.io = io;
               if (ro > activeJob.vtObservers.ro) activeJob.vtObservers.ro = ro;
             }
+            if (ev.vtAudio && typeof ev.vtAudio === 'object') {
+              const ac = Number(ev.vtAudio.ac) || 0;
+              const analyser = Number(ev.vtAudio.analyser) || 0;
+              if (ac > activeJob.vtAudio.ac) activeJob.vtAudio.ac = ac;
+              if (analyser > activeJob.vtAudio.analyser) activeJob.vtAudio.analyser = analyser;
+            }
+            if (Array.isArray(ev.loadWarnings)) {
+              for (const w of ev.loadWarnings) {
+                if (typeof w === 'string' && w && activeJob.loadWarnings.size < 20) {
+                  activeJob.loadWarnings.add(w);
+                }
+              }
+            }
           }
           if (typeof ev.vtLastFrame === 'number' && ev.vtLastFrame >= 0) {
             slot.vtLastFrame = ev.vtLastFrame;
@@ -1387,6 +1406,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
                 headEndOffset: finished.headEndOffset,
                 ...((finished.vtObservers.io > 0 || finished.vtObservers.ro > 0)
                   ? { vtObservers: { ...finished.vtObservers } }
+                  : {}),
+                ...((finished.vtAudio.ac > 0 || finished.vtAudio.analyser > 0)
+                  ? { vtAudio: { ...finished.vtAudio } }
+                  : {}),
+                ...(finished.loadWarnings.size > 0
+                  ? { loadWarnings: Array.from(finished.loadWarnings) }
                   : {})
               });
             };
@@ -1451,6 +1476,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     fps: opts.fps,
     sub: opts.subframes,
     seekMode: currentSeekMode,
+    ...(typeof opts.loadTimeout === 'number' && Number.isFinite(opts.loadTimeout) && opts.loadTimeout > 0
+      ? { loadTimeout: opts.loadTimeout }
+      : {}),
     atlas: Boolean(opts.atlas),
     compositeTransforms: opts.compositeTransforms !== false,
     blurMode: opts.blurMode || 'subframe',
@@ -1549,7 +1577,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   // Same URL and seek mode still sends `navigate`: each worker then reloads only if its page holds
   // state that cannot rewind (virtual time already stepped), so warm/daemon re-renders of
   // rAF/timer pages start from t=0 like a cold render. Other pages skip the reload.
-  const navigateAll = async (url: string, seekMode: string): Promise<void> => {
+  const navigateAll = async (url: string, seekMode: string, loadTimeout?: number): Promise<void> => {
     await waitAllReady();
     currentUrl = url;
     currentSeekMode = seekMode;
@@ -1561,7 +1589,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       s.loadedUrl = url;
       s.loadedSeekMode = seekMode;
       promises.push(new Promise<void>((res) => navWaiters!.set(s.id, { navGen, resolve: res })));
-      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode, navGen }) + '\n');
+      s.sock!.write(JSON.stringify({
+        type: 'navigate', url, seekMode, navGen,
+        ...(typeof loadTimeout === 'number' && Number.isFinite(loadTimeout) && loadTimeout > 0 ? { loadTimeout } : {})
+      }) + '\n');
     }
     await Promise.all(promises);
     navWaiters = null;
@@ -1571,7 +1602,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const startSelectiveNavigate = async (
     url: string,
     seekMode: string,
-    reloadSlotIds: ReadonlySet<number>
+    reloadSlotIds: ReadonlySet<number>,
+    loadTimeout?: number
   ): Promise<{ wait: Promise<void> | null }> => {
     await waitAllReady();
     currentUrl = url;
@@ -1586,7 +1618,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       s.loadedUrl = url;
       s.loadedSeekMode = seekMode;
       promises.push(new Promise<void>((res) => navWaiters!.set(s.id, { navGen, resolve: res })));
-      s.sock!.write(JSON.stringify({ type: 'navigate', url, seekMode, navGen, forceReload: isSlotVt }) + '\n');
+      s.sock!.write(JSON.stringify({
+        type: 'navigate', url, seekMode, navGen, forceReload: isSlotVt,
+        ...(typeof loadTimeout === 'number' && Number.isFinite(loadTimeout) && loadTimeout > 0 ? { loadTimeout } : {})
+      }) + '\n');
     }
     if (promises.length === 0) return { wait: null };
     return { wait: Promise.all(promises).then(() => undefined) };
@@ -1642,9 +1677,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           .filter((seg): seg is SegmentJob => Boolean(seg));
         initialIsVt = true;
         initialQueueOrdered = true;
-        pendingNavPromise = (await startSelectiveNavigate(jobOpts.url, nextSeek, plan.reloadSlotIds)).wait;
+        pendingNavPromise = (await startSelectiveNavigate(jobOpts.url, nextSeek, plan.reloadSlotIds, jobOpts.loadTimeout)).wait;
       } else {
-        await navigateAll(jobOpts.url, nextSeek);
+        await navigateAll(jobOpts.url, nextSeek, jobOpts.loadTimeout);
       }
     }
 
@@ -1693,6 +1728,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
         directSegments: new Array<DirectSegmentRecord | undefined>(jobOpts.segments.length).fill(undefined),
         vtObservers: { io: 0, ro: 0 },
+        vtAudio: { ac: 0, analyser: 0 },
+        loadWarnings: new Set(),
         completedSegs: 0,
         shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
         onSegmentDone: jobOpts.onSegmentDone,
@@ -1819,6 +1856,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
     const res = await pool.runJob({
       url: opts.url,
       seekMode: opts.seekMode,
+      loadTimeout: opts.loadTimeout,
       segments: opts.segments,
       directStream: opts.directStream,
       onSegmentDone: opts.onSegmentDone,

@@ -413,6 +413,53 @@ async function runWorkerSlot(slotId) {
   let activeWorkers = 1;
   let inSegment = false;
   let preparingPage = false;
+  let currentLoadTimeoutMs = (typeof cfg.loadTimeout === 'number' && Number.isFinite(cfg.loadTimeout) && cfg.loadTimeout > 0)
+    ? Math.max(100, Math.round(cfg.loadTimeout))
+    : 30000;
+  let pageLoadWarnings = [];
+  let pageLoadWarningSet = new Set();
+  const addPageLoadWarning = (msg) => {
+    if (!msg || pageLoadWarningSet.has(msg) || pageLoadWarnings.length >= 20) return;
+    pageLoadWarningSet.add(msg);
+    pageLoadWarnings.push(msg);
+  };
+  const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || /\/favicon\.ico(?:[?#]|$)/i.test(u);
+  if (wc.session && wc.session.webRequest) {
+    wc.session.webRequest.onCompleted((details) => {
+      if (!preparingPage || details.webContentsId !== wc.id) return;
+      if (details.statusCode >= 400 && !isIgnoredSubresourceUrl(details.url)) {
+        addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (HTTP ${details.statusCode})`);
+      }
+    });
+    wc.session.webRequest.onErrorOccurred((details) => {
+      if (!preparingPage || details.webContentsId !== wc.id) return;
+      if (!details.error || details.error === 'net::ERR_ABORTED' || isIgnoredSubresourceUrl(details.url)) return;
+      addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
+    });
+  }
+  const loadUrlWithTimeout = async (target, timeoutMs) => {
+    const ms = Math.max(100, Number(timeoutMs) || 30000);
+    let tid = null;
+    let timedOut = false;
+    const loadP = wc.loadURL(target);
+    try {
+      await Promise.race([
+        loadP,
+        new Promise((_, reject) => {
+          tid = setTimeout(() => {
+            timedOut = true;
+            try { if (!wc.isDestroyed()) wc.stop(); } catch {}
+            reject(new Error(`Page load timed out after ${ms} ms while loading ${target} (use --load-timeout <ms> to increase).`));
+          }, ms);
+        })
+      ]);
+    } catch (err) {
+      if (timedOut) loadP.catch(() => {});
+      throw err;
+    } finally {
+      if (tid !== null) clearTimeout(tid);
+    }
+  };
   let idlePumpUsedInPrepare = false;
   let onDroppedPaintProbe = null;
   const idlePumpEnabled = process.env.SEEK2MP4_IDLE_PUMP !== '0';
@@ -682,17 +729,23 @@ async function runWorkerSlot(slotId) {
       cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: targetUrl
     }).toString();
     pageSeekModes.set(wc.id, targetSeekMode || 'auto');
-    await wc.loadURL(hostUrl);
+    await loadUrlWithTimeout(hostUrl, currentLoadTimeoutMs);
+    const atlasReadyMs = currentLoadTimeoutMs;
+    const atlasNetCapMs = Math.min(5000, currentLoadTimeoutMs);
     await wc.executeJavaScript(`(async () => {
       await window.__atlasLoaded;
       for (const f of window.__atlasCells) {
         const w = f.contentWindow;
-        if (w.ready && typeof w.ready.then === 'function') {
+        const hadReady = Boolean(w.ready && typeof w.ready.then === 'function');
+        if (hadReady) {
           if (w.__seek2mp4VT && typeof w.__seek2mp4VT.awaitReady === 'function') {
-            await w.__seek2mp4VT.awaitReady(w.ready);
+            await w.__seek2mp4VT.awaitReady(w.ready, ${atlasReadyMs});
           } else {
             await w.ready;
           }
+        }
+        if (w.__seek2mp4VT && typeof w.__seek2mp4VT.awaitNetIdle === 'function') {
+          await w.__seek2mp4VT.awaitNetIdle({ quietMs: 50, capMs: ${atlasNetCapMs}, onlyIfInflight: hadReady });
         }
       }
       return 1;
@@ -782,6 +835,8 @@ async function runWorkerSlot(slotId) {
     activeSegUnsplittable = false;
     activeWorkers = 1;
     preparingPage = true;
+    pageLoadWarnings = [];
+    pageLoadWarningSet = new Set();
     idlePumpUsedInPrepare = false;
     idlePumpFrames.clear();
     setPaintRateFast(computePaintRate());
@@ -827,19 +882,53 @@ async function runWorkerSlot(slotId) {
       width: W,
       height: H
     });
-    await wc.loadURL(targetUrl);
+    const readyTimeoutMs = currentLoadTimeoutMs;
+    const fontsTimeoutMs = Math.min(10000, currentLoadTimeoutMs);
+    const netIdleCapMs = Math.min(5000, currentLoadTimeoutMs);
+    const awaitFontsReadyJs = `if (document.fonts && document.fonts.ready) {
+      const __fst = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.setTimeout) || setTimeout;
+      const __fct = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.clearTimeout) || clearTimeout;
+      let __ftid = null;
+      try {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise((_, __frej) => {
+            __ftid = __fst(() => __frej(new Error('document.fonts.ready timed out after ${fontsTimeoutMs} ms (use --load-timeout <ms> to increase).')), ${fontsTimeoutMs});
+          })
+        ]);
+      } finally {
+        if (__ftid !== null) __fct(__ftid);
+      }
+    }`;
+    await loadUrlWithTimeout(targetUrl, currentLoadTimeoutMs);
     const cssPromise = wc.insertCSS(css);
     let adapter = await wc.executeJavaScript(`(async () => {
-      if (window.ready && typeof window.ready.then === 'function') {
+      const __hadReady = Boolean(window.ready && typeof window.ready.then === 'function');
+      if (__hadReady) {
         if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitReady === 'function') {
-          await window.__seek2mp4VT.awaitReady(window.ready);
+          await window.__seek2mp4VT.awaitReady(window.ready, ${readyTimeoutMs});
         } else {
-          await window.ready;
+          let __rtid = null;
+          try {
+            await Promise.race([
+              window.ready,
+              new Promise((_, __rrej) => {
+                __rtid = setTimeout(() => __rrej(new Error('window.ready timed out after ${readyTimeoutMs} ms (use --load-timeout <ms> to increase).')), ${readyTimeoutMs});
+              })
+            ]);
+          } finally {
+            if (__rtid !== null) clearTimeout(__rtid);
+          }
         }
       }
+      let __netIdleRes = null;
+      if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitNetIdle === 'function') {
+        __netIdleRes = await window.__seek2mp4VT.awaitNetIdle({ quietMs: 50, capMs: ${netIdleCapMs}, onlyIfInflight: __hadReady });
+      }
       const res = await window.__seek2mp4InstallAdapter(${adapterOpts});
+      if (res) res._netIdle = __netIdleRes;
       if (res && res.installed) {
-        if (document.fonts && document.fonts.ready) await document.fonts.ready;
+        ${awaitFontsReadyJs}
         ${eagerImagesJs}
         const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
         const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
@@ -848,6 +937,9 @@ async function runWorkerSlot(slotId) {
       }
       return res;
     })()`);
+    if (adapter && adapter._netIdle && adapter._netIdle.timedOut) {
+      addPageLoadWarning(`seek2mp4: warning — initial network requests did not settle within ${netIdleCapMs} ms on ${targetUrl} (proceeding with capture).`);
+    }
     if (!adapter || !adapter.installed) {
       const tryInstallAdapter = () => wc.executeJavaScript(
         'window.__seek2mp4InstallAdapter(' + adapterOpts + ')'
@@ -890,7 +982,7 @@ async function runWorkerSlot(slotId) {
       await Promise.all([
         cssPromise,
         wc.executeJavaScript(`(async () => {
-          if (document.fonts && document.fonts.ready) await document.fonts.ready;
+          ${awaitFontsReadyJs}
           ${eagerImagesJs}
           const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
           const p = document.createElement('div'); p.id = '__mk2'; document.documentElement.appendChild(p); window.__mk2 = p;
@@ -1395,6 +1487,9 @@ async function runWorkerSlot(slotId) {
     if (cmd.type === 'navigate') {
       const nextUrl = String(cmd.url || '');
       const nextSeekMode = String(cmd.seekMode || 'auto');
+      if (typeof cmd.loadTimeout === 'number' && Number.isFinite(cmd.loadTimeout) && cmd.loadTimeout > 0) {
+        currentLoadTimeoutMs = Math.max(100, Math.round(cmd.loadTimeout));
+      }
       let needVtReload = Boolean(cmd.forceReload);
       if (!needVtReload && nextUrl && nextUrl === currentUrl && nextSeekMode === currentSeekMode && !atlas) {
         try {
@@ -1750,7 +1845,9 @@ async function runWorkerSlot(slotId) {
       segIndex: cmd.segIndex,
       memMB: workerMemMB(),
       ...(typeof streamStats?.vtLastFrame === 'number' ? { vtLastFrame: streamStats.vtLastFrame } : {}),
-      ...(streamStats?.vtObservers ? { vtObservers: streamStats.vtObservers } : {})
+      ...(streamStats?.vtObservers ? { vtObservers: streamStats.vtObservers } : {}),
+      ...(streamStats?.vtAudio ? { vtAudio: streamStats.vtAudio } : {}),
+      ...(pageLoadWarnings.length > 0 ? { loadWarnings: pageLoadWarnings.slice() } : {})
     });
     if (earlyDrainResults.has(drainEpoch)) {
       const early = earlyDrainResults.get(drainEpoch);

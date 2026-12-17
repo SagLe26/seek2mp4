@@ -32,8 +32,9 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `preset` | `--preset` | `'balanced'` | `'fast'` (NVENC P1, OFA fast / QSV `veryfast` / AMF `speed`), `'balanced'` (P2 + AQ / `medium` / `balanced`), `'quality'` (P6 + AQ / `veryslow` / `quality`) |
 | `qp` | `--qp` | `11` (NVENC), `14` (QSV, AMF) | Constant QP. Lower values mean larger files and higher quality. On NVENC, QP ≤ 12 also encodes faster than QP 13–14 ([research, round 15](PERFORMANCE-RESEARCH.md#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11)) |
 | `crf` | `--crf` | `16` | `libx264` CRF (fixed `-threads 2`) |
-| `audio` | `--audio` | `'none'` | `'auto'` (AAC track of the page's local `<video>`/`<audio>` MP4), an explicit `.mp4`/`.m4a` path, or `'none'`. A bare `--audio` means `auto` |
-| `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` |
+| `audio` | `--audio` | `'none'` | `'auto'` (detect local `<video>`/`<audio>`), an explicit audio/video file path (`.mp4`/`.m4a`/`.mov` pass-through natively; `.mp3`/`.wav`/`.ogg`/etc. transcoded to AAC via FFmpeg when available, or clear error otherwise), or `'none'`. A bare `--audio` means `auto` and warns when it finds unsupported or JS-only audio (e.g. Howler) instead of silently writing silent video |
+| `loadTimeout` | `--load-timeout` | `30000` | Timeout in milliseconds for initial page load (`loadURL`) and `window.ready` (`document.fonts.ready` is capped at `min(10000, loadTimeout)` ms). Failed subresources (HTTP `>= 400` or network errors) emit warnings to stderr, `RenderResult.warnings`, and `--stats` |
+| `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` (needed for `--encoder x264`, `SEEK2MP4_MUX=ffmpeg`, or transcoding non-MP4 `--audio` files) |
 | — | `--stats` | off | Print per-segment timings plus pool scheduling Gantt, `idle(unstarted)` / `idle(tail)` ratios, per-frame `p50`/`p95`/`p99`/`max`, `segStart p50`, `firstAfterIdle`, and the slowest 5 frames with `(seg:localFrame, worker)` |
 | `onProgress` | — | — | `(completedFrames, totalFrames) => void` |
 | `signal` | — | — | `AbortSignal` to cancel a render |
@@ -79,6 +80,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_RIC_CAPTURE=0` | Disable deterministic macrotask delivery of `requestIdleCallback` during active capture / `window.seek(t)` (delegates directly to Chromium's native `requestIdleCallback`, which may starve at high OSR paint rates) |
 | `SEEK2MP4_EAGER_IMAGES=0` | Disable flipping `<img loading="lazy">` elements to `loading="eager"` and awaiting `img.decode()` (with a 5 s timeout) before capture begins |
 | `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Disable redirecting `<video>` pixel reads in Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`/`texSubImage2D`/`texImage3D`/`texSubImage3D`), and WebGPU (`copyExternalImageToTexture`/`importExternalTexture`) to the active decoded WebCodecs `VideoFrame` (also restores original `window.seek` / virtual-time video seek ordering) |
+| `SEEK2MP4_NET_IDLE=0` | Disable waiting for initial in-flight `fetch()` / `XMLHttpRequest` / `WebAssembly.instantiateStreaming` requests (~50 ms quiet window, 5 s cap, 0 ms when no initial requests) before frame 0 |
+| `SEEK2MP4_VIRTUAL_AUDIO=0` | Disable the virtual `<audio>` element clock (`play`/`pause`/`currentTime`/`paused`/`ended`/`timeupdate`) and `AudioContext.currentTime` virtualization in virtual-time mode |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |

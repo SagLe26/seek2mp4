@@ -1206,6 +1206,56 @@ Khảo sát chỉ đọc trên `f7c60b2` (1080p60 ấm, `segmentSeconds=2`, lưu
   - **Kiểm tra tự động:** `npm run build` sạch; **130/130 PASS × 2 lần liên tiếp** (`184,2 s` và `186,6 s`, nền 124 + 6 test mới trong `unit.test.mjs` & `render.test.mjs`); `setup` + `scripts/ai-corpus.mjs` **9/9 PASS**; `npm pack --dry-run` sạch (49 file, 1,0 MB, đã gồm `electron/video-source-redirect.cjs`); 0 tiến trình `electron.exe` tồn dư.
 - **Kiểm lại của orchestrator sau vòng 42:** `22b-video-drawimage-vt` 1080p60 3 s: 1 worker 1.285 ms, 2 worker 1.260 ms, cùng hash `84db2193…`; frame 2,5 s cho thấy video chạy đúng mốc (timecode 00:00:02:30) chứ không còn đứng ở frame 0. Bộ test pass 130/130, không còn Electron sót lại.
 
+### Vòng 43 — Khảo sát diện rộng 24 mẫu trang CDN/AI thực tế phát hiện 7 nhóm lỗi (mạng, fast-forward VT, treo tải, audio & emoji) (`acc1164`)
+
+- **Mục tiêu & phương pháp:** Quét 24 trang thực tế + ma trận mạng chậm/lỗi/treo (`.tmp/r43/`, 1920×1080 @ 60 fps, 5 s = 300 frame, `w=1` vs mặc định `w=2`, trung vị 3 lượt CLI lạnh trên RTX 3060 Laptop GPU; đối chứng `00-ctrl-seek` `1.042/1.002 ms`, `p50=1,5 ms`; `00-ctrl-vt` `1.042/1.023 ms`, `p50=1,4 ms`).
+- **14 mẫu sạch ngay từ đầu (`w1 == w2` `EXACT`, `PASS`):** Tailwind Play CDN v3 & v4 (0 FOUC), Google Fonts (`<link>` + `@import`), Chart.js v4, D3 v7 (`d3-transition` + `d3-timer`), p5.js (`frameCount`/seeded `random`/`noise`), Matter.js (`Runner`), Typed.js + `setInterval`, Anime.js v4, GSAP ScrollTrigger (`p1-scrolltrigger`), CSS `animation-delay` âm & `steps()`, marquee `rAF`+`performance.now`, Font Awesome 6 (`fa-spin`), DOM emoji, ảnh remote `<img srcset>` (~50 dB sai số mipmap scale Skia).
+- **Bảng tóm tắt 7 nhóm lỗi/nghẽn phát hiện trên HEAD `acc1164`:**
+
+| # | Mẫu / Nhóm lỗi | `w=1 / w=2` (ms) | Hiện tượng trên HEAD `acc1164` | Nguyên nhân gốc |
+| --- | --- | ---: | --- | --- |
+| 1 | `16-threejs-gltf-remote`, `13-lottie-svg-remote`, `12-rive-wasm`, `/s-fetch-no-ready-1.5s` | `1.100/1.091`, `1.232/1.145` | `16` trắng 100% (`duckCov=[0,0,0]%`, `19,4 dB`); `13` frame 0 trắng (`f0Cov=0%`, `12,0 dB`); `s-fetch` mất tài nguyên cả 180 frame | `worker.cjs` không chờ `fetch`/`XHR`/WASM ban đầu; `awaitReady()` xả `rafQueue` ra đồng hồ thật |
+| 2 | `09-motion-one` (`motion@11`) | `1.008 / 1.021` | `w1v2=DIFF(24,0/21,8 dB)`; thẻ lò xo `#c3` nhảy ngược về `x=0` ở `w=2` seg 1+ | `seekToAsync()` chạy `stepSingleFrameSync()` không xả microtask (`queueMicrotask`/WAAPI `.finished`) |
+| 3 | `08-swiper` (Swiper 11 autoplay) | `1.061 / 1.049` | `w1` qua Slide 1→2→3, `w2` treo vĩnh viễn ở Slide 2 (`t2 PSNR=6,48 dB`) | Fast-forward VT không chạy `BeginMainFrame` nên Blink không phát `transitionend`/`animationend` |
+| 4 | Ma trận mạng (`/f-script-hang`, `/f-img-hang`, `/f-script-404`, `/f-img-404`) | `> 9.270` / `839` | Treo vô hạn trên script/img kẹt; 404/500 thoát `0` không có cảnh báo | `wc.loadURL`, `window.ready`, `document.fonts.ready` chưa giới hạn timeout; chưa gắn `webRequest` |
+| 5 | `21-emoji-text` (`21b-canvas-emoji-frac` vs `21c-int`) | **`8.773 / 5.936`** (`p50=33,6`) | `ctx.fillText(emoji)` toạ độ lẻ chậm **8,4×** (`32,8 ms` vs `1,5 ms` ở toạ độ nguyên) | Trượt bộ đệm glyph DirectWrite COLR theo subpixel trong Skia Ganesh |
+| 6 | `14-audio-sync`, `--audio auto` / `.mp3` | `1.234 / 1.327` | `<audio>.currentTime` & `Howl.seek()` trôi theo đồng hồ thật (`ledA` tắt, `36,5 dB`); `--audio auto` bỏ qua im lặng `.mp3`/Howler | Chưa ảo hoá `<audio>` / `AudioContext.currentTime`; `resolveAudioTrackForEntry` chỉ đọc ISO-BMFF |
+| 7 | `15-webaudio-analyser` | `1.051 / 1.055` | `AudioContext`/`AnalyserNode` chạy chậm ~5× theo đồng hồ âm thanh phần cứng (`23,3/17,2 dB`) | Web Audio DSP chạy trên đồng hồ phần cứng thực, chưa có cảnh báo trong chế độ VT |
+
+### Vòng 44 — Sửa 5 đề xuất từ vòng 43 (chờ mạng ban đầu, sự kiện fast-forward VT, giới hạn timeout + cảnh báo 4xx, đồng hồ `<audio>` & chuyển mã FFmpeg, cảnh báo WebAudio)
+
+- **Thay đổi triển khai trên đường mặc định:**
+  1. **Chờ mạng ban đầu có giới hạn & khoá đồng hồ `awaitReady` (`electron/virtual-time.cjs`, `electron/worker.cjs`, cờ thoát `SEEK2MP4_NET_IDLE=0`):** Theo dõi `fetch()`, `Response.{arrayBuffer,json,text,blob,bytes}`, `XMLHttpRequest`, `WebAssembly.{instantiateStreaming,compileStreaming}` (cùng `createImageBitmap`/`decodeAudioData` phát sinh sau request mạng) trước `bootstrapDone`; bỏ qua `EventSource`/`WebSocket`/`text/event-stream`. Trước frame 0 chờ cửa sổ yên tĩnh `50 ms` (trần `5 s`, tốn **0 ms** nếu không có request ban đầu). Sửa `awaitReady()` chỉ xả timer/idle (`flushTimersAndIdleToNative`), giữ `performance.now`/`Date`/`DocumentTimeline` ghim ở `0` và `rafQueue` đóng băng (không rò rỉ nhịp rAF thật).
+  2. **Đúng đắn fast-forward VT (`electron/virtual-time.cjs`):**
+     - Theo dõi `Element.prototype.animate` (`waapiUsed`) và `queueMicrotask` (`queueMicrotaskUsed`): chỉ xả microtask giữa các frame bỏ qua khi trang dùng WAAPI/`queueMicrotask`, giữ nguyên đường đồng bộ nhanh trên trang không dùng; tự gọi `a.finish()` và nhường 1 macrotask ở đúng frame WAAPI thuần chạm `endTime` để phát `.finished`/`onfinish`.
+     - Trong `trackAndPinAnim()`, khi fast-forward vượt qua ranh giới `CSSTransition`/`CSSAnimation`, tổng hợp `transitionrun`/`transitionstart`/`transitionend` và `animationstart`/`animationiteration`/`animationend` đúng mốc `virtualNow`, đồng thời triệt sự kiện gốc trễ của Blink (`onNativeCssEnd`) và chuẩn hoá `deferredNativeCssEnds` cho frame thường để loại trừ race 1-frame với `runAhead`.
+  3. **Giới hạn tải & cảnh báo subresource (`electron/worker.cjs`, `src/pool.ts`, `src/index.ts`, `src/cli.ts`, `src/daemon.ts`):** Bổ sung `--load-timeout <ms>` / `loadTimeout` (mặc định `30000 ms`, `document.fonts.ready` giới hạn `min(10000, loadTimeout) ms`) bọc `wc.loadURL`, `window.ready`, và `document.fonts.ready` với thông báo lỗi rõ ràng; gắn `wc.session.webRequest.{onCompleted,onErrorOccurred}` trong pha `prepareSourcePage` để xuất cảnh báo HTTP `>= 400` / lỗi mạng ra `stderr`, `RenderResult.warnings`, và `--stats`.
+  4. **Đồng hồ `<audio>` ảo & chuyển mã `--audio` (`electron/virtual-time.cjs`, `src/index.ts`, cờ thoát `SEEK2MP4_VIRTUAL_AUDIO=0`):** Ảo hoá `HTMLAudioElement` (`play`/`pause`/`load`/`currentTime`/`paused`/`ended`/`playbackRate`, phát `play`/`playing`/`pause`/`seeked`/`timeupdate`/`ended` đúng mốc VT) và `BaseAudioContext.prototype.currentTime` (trừ `OfflineAudioContext`) giúp cả `<audio>` lẫn Howler (HTML5 và WebAudio) khoá chặt theo VT. `resolveAudioTrackForEntry` tự động chuyển mã `.mp3`/`.wav`/`.ogg` sang AAC qua FFmpeg (`-aac_coder fast -b:a 160k`, tránh treo bộ mã hoá `twoloop` FFmpeg 9.1 trên mono im lặng) khi có FFmpeg và báo lỗi rõ nếu thiếu; `--audio auto` xuất cảnh báo khi gặp nguồn audio không hỗ trợ hoặc JS-only (Howler/`new Audio()`) thay vì âm thầm xuất video câm.
+  5. **Cảnh báo `AudioContext`/`AnalyserNode` & tài liệu emoji (`electron/virtual-time.cjs`, `electron/preload.cjs`, `src/index.ts`, `docs/pages.md`, `docs/options.md`):** Đếm `AudioContext`/`webkitAudioContext`/`AnalyserNode`/`createAnalyser` trong chế độ VT và xuất cảnh báo qua `stderr`, `RenderResult.warnings`, `--stats`; ghi chú nguyên nhân & cách làm tròn `Math.round(x)` (nhanh 7,7×) cho emoji Canvas 2D trong `docs/pages.md` (không sửa toạ độ vẽ của trang).
+- **Kết quả đo kiểm trên các trang lỗi vòng 43 (1920×1080 @ 60 fps, 5 s, đối chứng `00-ctrl-vt` `1.067 / 1.087 ms` `db5cae868fa3bdb3`):**
+
+| Mẫu | Trước (HEAD `acc1164`) | Sau (Vòng 44, `w=1 / w=2`) | Khớp lặp / `w1 vs w2` |
+| --- | --- | --- | --- |
+| `08-swiper` | `w2` treo Slide 2 (`17,4/6,5 dB`) | **`1.076 / 1.101 ms`** (`+9/+14 ms` vs ctrl) | **`EXACT` / `EXACT`** (`00c772702f4f6431`) |
+| `09-motion-one` | `#c3` nhảy về `x=0` (`24,0/21,8 dB`) | **`1.097 / 1.143 ms`** (`+30/+56 ms` vs ctrl) | `rep1=EXACT`, `#c3` `0 diffPx`; `w1v2=EXACT` (`d2c7c9d960396f46`, hoặc `72,4/64,0 dB` sai số tile Skia trên `c1/c2` khi `w0` nhận seg 2; `--no-composite-transforms` luôn `EXACT`) |
+| `12-rive-wasm` | Rủi ro race tải lạnh `.riv`/WASM | **`1.334 / 1.330 ms`** (gồm chờ mạng/WASM) | **`EXACT` / `EXACT`** (`56671be0e60c07c5`) |
+| `13-lottie-svg-remote` | `f0Cov=0%` trắng (`24,3/12,0 dB`) | **`1.344 / 1.355 ms`** (`f0Cov=33,62%`, gồm chờ JSON) | `rep1=EXACT`, `rep2=EXACT`, `w1v2=76,20/63,69 dB` (nhiễu 1-LSB SVG Skia tương tự `d-lottie`) |
+| `16-threejs-gltf-remote` | Trắng 100% (`duckCov=[0,0,0]%`, `19,4 dB`) | **`1.135 / 1.203 ms`** (`duckCov=[5,79,4,41,5,80,4,92]%`) | **`EXACT` / `EXACT`** (`89921fd9e97559b5`) |
+| `14-audio-sync` (`--audio auto`) | `ledA`/`ledH` tắt & trôi (`36,5 dB`) | **`1.421 / 1.485 ms`** (gồm tải Howler+decode; 3 LED đồng pha) | **`EXACT` / `EXACT`** (`a753ecd6bb76ca15`) |
+| `15-webaudio-analyser` | 0 cảnh báo | **`1.095 / 1.168 ms`**, cảnh báo `AnalyserNode` ở `stderr` + `warnings` + `--stats` | Cảnh báo đúng yêu cầu |
+| `/s-fetch-no-ready-1.5s` (cục bộ) | `840 ms`, mất tài nguyên 180 frame | **`2.010 / 2.006 ms`** (chờ 1,5 s fetch + 50 ms yên tĩnh) | **`EXACT` / `EXACT`** |
+
+- **Độ khớp byte với HEAD `acc1164`:**
+  - 14 trang sạch vòng 43: **13/13 trang tất định `BYTE_EQ` 100%** (trang thứ 14 `19-remote-images-srcset` đạt `54,45/53,01 dB`, khớp sai số mipmap scale Skia vốn có ở HEAD).
+  - Tập vòng 40: **30/30 trang tất định `BYTE_EQ` 100%** (vượt mốc 25 trang đậu; trang duy nhất khác là `25-worker-vt` vốn không tất định ngay giữa 2 lượt HEAD).
+  - Fixture video vòng 42 (`w=1` và `w=2`): **10/10 `BYTE_EQ` 100%**.
+  - `dom-motion`, `webgl`, `canvas-reel` + 9 trang AI (`w=1` và `w=4`): **24/24 `BYTE_EQ` 100%**.
+- **Không thoái lui (> 2%) xen kẽ lạnh & ấm (HEAD `acc1164` vs Vòng 44, trung vị 5 lượt 1080p60):**
+  - Lạnh CLI: `dom-motion` 3 s `w=1` `895 → 882 ms` (**−1,45%**), `c-threejs` 6 s `w=4` `1.517 → 1.535 ms` (**+1,19%**), `a-gsap` 6 s `w=4` `1.344 → 1.359 ms` (**+1,12%**), `canvas-reel` 6 s `w=2` `2.168 → 2.172 ms` (**+0,18%**), `motion-dom` 6 s `w=4` `3.215 → 3.164 ms` (**−1,59%**).
+  - Ấm (`createRenderer`, 1 warmup + 5 lượt xen kẽ): `dom-motion` `293 → 287 ms` (**−2,05%**), `c-threejs` `494 → 489 ms` (**−1,01%**), `a-gsap` `440 → 436 ms` (**−0,91%**), `canvas-reel` `1.119 → 1.111 ms` (**−0,71%**), `motion-dom` `1.476 → 1.464 ms` (**−0,81%**).
+- **Kiểm tra tự động:** Thêm 4 fixture bền vững `test/fixtures/r44-*.html` + 9 test mới (không truy cập mạng ngoài, dùng HTTP cục bộ `127.0.0.1:0`), xác minh **9/9 FAIL trên HEAD `acc1164` và PASS trên bản mới**; `npm run build` sạch; **139/139 PASS × 2 lần liên tiếp** (`222,5 s` và `224,5 s`, nền 130 + 9 test mới); `setup` + `scripts/ai-corpus.mjs` **9/9 PASS**; `npm pack --dry-run` sạch (49 file, 1,0 MB); 0 tiến trình `electron.exe` tồn dư.
+- **Kiểm lại của orchestrator sau vòng 44:** 1080p60 5 s, 1 và 2 worker: `08-swiper` 1.108/1.159 ms, `16-threejs-gltf-remote` 1.190/1.234 ms, `12-rive-wasm` 1.402/1.389 ms; cả 3 trang w1 == w2 trùng hash, đúng hash agy báo; frame 2,5 s của trang GLTF có con vịt (trước đây trống), Swiper ở 4,5 s đã sang slide 3. Bộ test lần 1: 138/139, hỏng `toBlob fast path matches native` do harness chạm giới hạn 45 s (Chromium gốc gọi `toBlob` trong cửa sổ ẩn bị đói idle, chậm khi máy bận; test có từ vòng 39, vòng 44 không đụng `idle-fast-path.cjs`); chạy riêng pass, lần 2 pass 139/139. Đã nâng giới hạn harness lên 100 s.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1431,6 +1481,9 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | `SEEK2MP4_IDLE_PUMP=0` | Tắt bơm chu kỳ rảnh OSR 20 Hz theo nhu cầu trong lúc tải trang / `window.ready` cho `requestIdleCallback`, `OffscreenCanvas.convertToBlob` uỷ quyền và `toBlob` uỷ quyền |
 | `SEEK2MP4_RIC_CAPTURE=0` | Tắt phân phát macrotask tất định cho `requestIdleCallback` trong lúc chụp / `window.seek(t)` (uỷ quyền thẳng về `requestIdleCallback` nguyên bản) |
 | `SEEK2MP4_EAGER_IMAGES=0` | Tắt tự động chuyển `<img loading="lazy">` sang `loading="eager"` và chờ `img.decode()` (tối đa 5 s) trước khi chụp |
+| `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Tắt chuyển hướng đọc pixel `<video>` sang `VideoFrame` WebCodecs cho Canvas 2D / WebGL / WebGPU / `createImageBitmap` |
+| `SEEK2MP4_NET_IDLE=0` | Tắt chờ mạng ban đầu (`fetch`/`XHR`/`WebAssembly.instantiateStreaming`, cửa sổ yên tĩnh 50 ms, trần 5 s, 0 ms khi không có request) trước frame 0 |
+| `SEEK2MP4_VIRTUAL_AUDIO=0` | Tắt đồng hồ `<audio>` ảo (`play`/`pause`/`currentTime`/`paused`/`ended`/`timeupdate`) và `AudioContext.currentTime` trong chế độ virtual-time |
 
 ### 10.2. Đường đi của một frame hiện nay
 

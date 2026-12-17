@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -1876,7 +1877,7 @@ app.whenReady().then(async () => {
   }
 });
 `);
-    const r = spawnSync(electronPath, [harnessPath], { encoding: 'utf8', timeout: 45000, windowsHide: true });
+    const r = spawnSync(electronPath, [harnessPath], { encoding: 'utf8', timeout: 100000, windowsHide: true });
     assert.equal(r.status, 0, `toBlob matrix harness failed: ${r.stderr}\n${r.stdout}`);
     const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     assert.ok(data.checked >= 200, `expected >= 200 checked combinations, got ${data.checked}`);
@@ -2379,5 +2380,252 @@ describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS vid
       const p = computePsnr(left, right);
       assert.ok(p >= 40, `visible video left vs canvas right at f=${idx}: expected PSNR >= 40 dB, got ${p.toFixed(2)} dB`);
     }
+  });
+});
+
+describe('round 44 regression suite (net-idle, awaitReady pin, WAAPI/CSS FF events, load-timeout, 4xx warnings, virtual <audio>, AudioContext warning)', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const fix = (name) => path.join(rootDir, 'test', 'fixtures', name);
+  const cliPath = path.join(rootDir, 'dist', 'cli.js');
+  const probeRgbAtTime = (mp4, tSec, w, h, x, y) => {
+    const buf = execFileSync(ffmpegBin, [
+      '-v', 'error', '-ss', String(tSec), '-i', mp4,
+      '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const o = (y * w + x) * 3;
+    return [buf[o], buf[o + 1], buf[o + 2]];
+  };
+  const probeRgbAtFrame = (mp4, frameIdx, w, h, x, y) => {
+    const buf = execFileSync(ffmpegBin, [
+      '-v', 'error', '-i', mp4, '-vf', `select=eq(n\\,${frameIdx})`,
+      '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const o = (y * w + x) * 3;
+    return [buf[o], buf[o + 1], buf[o + 2]];
+  };
+
+  it('Proposal 1: waits for initial fetch/XHR before frame 0 (w1 == w2, SEEK2MP4_NET_IDLE=0 opt-out) and pins VT rAF/clock during window.ready', async () => {
+    const timers = [];
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/slow-fetch') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<!doctype html><html><body style="margin:0;width:640px;height:360px;background:#0f172a">
+          <div id="box" style="position:absolute;left:20px;top:40px;width:140px;height:140px;background:#ef4444"></div>
+          <script>
+            let gotFetch = false, gotXhr = false;
+            const paint = () => { if (gotFetch && gotXhr) document.getElementById('box').style.background = '#22c55e'; };
+            fetch('/api/a').then(r => r.json()).then(() => { gotFetch = true; paint(); });
+            const x = new XMLHttpRequest();
+            x.open('GET', '/api/b', true);
+            x.onload = () => { gotXhr = true; paint(); };
+            x.send();
+            let t0 = null;
+            function tick(now) {
+              if (t0 === null) t0 = now;
+              document.getElementById('box').style.transform = 'translateX(' + Math.round(((now - t0) / 1000) * 160) + 'px)';
+              requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+          </script></body></html>`);
+      } else if (req.url === '/api/a' || req.url === '/api/b') {
+        timers.push(setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        }, 350));
+      } else if (req.url === '/ready-pin') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<!doctype html><html><body style="margin:0;width:640px;height:360px;background:#0f172a">
+          <div id="ind" style="position:absolute;left:40px;top:40px;width:200px;height:200px;background:#ef4444"></div>
+          <script>
+            let ticks = 0;
+            let firstNow = -1;
+            function tick(now) {
+              ticks++;
+              if (firstNow < 0) firstNow = now;
+              const ok = (ticks === 1 && firstNow === 0);
+              if (ticks === 1) document.getElementById('ind').style.background = ok ? '#22c55e' : '#ef4444';
+              requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+            window.ready = new Promise((r) => setTimeout(r, 350));
+          </script></body></html>`);
+      } else {
+        res.writeHead(404); res.end('404');
+      }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const f1 = path.join(tmpDir, 'r44-net-w1.mp4');
+      const f2 = path.join(tmpDir, 'r44-net-w2.mp4');
+      await render({ entry: `${base}/slow-fetch`, output: f1, width: 640, height: 360, fps: 30, duration: 2, segmentSeconds: 1, workers: 1 });
+      await render({ entry: `${base}/slow-fetch`, output: f2, width: 640, height: 360, fps: 30, duration: 2, segmentSeconds: 1, workers: 2 });
+      assert.equal(sha256File(f1), sha256File(f2), 'initial fetch/XHR page must be byte-identical w1 == w2');
+      const f0Rgb = probeRgbAtFrame(f1, 0, 640, 360, 80, 100);
+      assert.ok(f0Rgb[1] > 170 && f0Rgb[0] < 80, `frame 0 must show green after fetch+XHR idle wait, got ${JSON.stringify(f0Rgb)}`);
+
+      // Opt-out SEEK2MP4_NET_IDLE=0 skips waiting (frame 0 stays red)
+      const fOff = path.join(tmpDir, 'r44-net-off.mp4');
+      const rOff = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [
+          cliPath, 'render', `${base}/slow-fetch`, '-o', fOff,
+          '--width', '640', '--height', '360', '--fps', '30', '--duration', '1', '--workers', '1'
+        ], { env: { ...process.env, SEEK2MP4_NET_IDLE: '0' } });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (d) => { stdout += d; });
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('exit', (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(rOff.status, 0, rOff.stderr);
+      const offRgb = probeRgbAtFrame(fOff, 0, 640, 360, 80, 100);
+      assert.ok(offRgb[0] > 180 && offRgb[1] < 100, `SEEK2MP4_NET_IDLE=0 should not wait for delayed fetch (expected red), got ${JSON.stringify(offRgb)}`);
+
+      // window.ready must keep VT rAF frozen and clock pinned at 0
+      const pPin = path.join(tmpDir, 'r44-ready-pin.mp4');
+      await render({ entry: `${base}/ready-pin`, output: pPin, width: 640, height: 360, fps: 30, duration: 1, workers: 1 });
+      const pinRgb = probeRgbAtFrame(pPin, 0, 640, 360, 120, 120);
+      assert.ok(pinRgb[1] > 170 && pinRgb[0] < 80, `frame 0 must be green (ticks===1, firstNow===0 during window.ready), got ${JSON.stringify(pinRgb)}`);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      srv.closeAllConnections();
+      srv.close();
+    }
+  });
+
+  it('Proposal 2a: WAAPI finish/onfinish and microtask-resolved rAF animations match w1 == w2 EXACT', async () => {
+    const o1 = path.join(tmpDir, 'r44-waapi-w1.mp4');
+    const o2 = path.join(tmpDir, 'r44-waapi-w2.mp4');
+    await render({ entry: fix('r44-waapi-ff.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r44-waapi-ff.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'WAAPI + microtask FF must be byte-identical w1 == w2');
+    const b1Rgb = probeRgbAtTime(o2, 1.5, 640, 360, 480, 100);
+    const b2Rgb = probeRgbAtTime(o2, 1.5, 640, 360, 480, 260);
+    assert.ok(b1Rgb[1] > 170 && b1Rgb[0] < 80, `WAAPI box #b1 must be green at x=420 on w=2, got ${JSON.stringify(b1Rgb)}`);
+    assert.ok(b2Rgb[2] > 180 && b2Rgb[0] < 90, `microtask box #b2 must be blue at x=420 on w=2, got ${JSON.stringify(b2Rgb)}`);
+  });
+
+  it('Proposal 2b: CSS transitionend and animationiteration/animationend crossed during fast-forward match w1 == w2 EXACT', async () => {
+    const o1 = path.join(tmpDir, 'r44-cssend-w1.mp4');
+    const o2 = path.join(tmpDir, 'r44-cssend-w2.mp4');
+    await render({ entry: fix('r44-css-transitionend-ff.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r44-css-transitionend-ff.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(o1), sha256File(o2), 'CSS transitionend/animationend FF must be byte-identical w1 == w2');
+    const slide3Rgb = probeRgbAtTime(o2, 1.7, 640, 360, 440, 100);
+    const animEndRgb = probeRgbAtTime(o2, 1.7, 640, 360, 380, 260);
+    assert.ok(slide3Rgb[0] > 180 && slide3Rgb[1] < 100, `slide 3 (#ef4444) must be reached at t=1.7s on w=2, got ${JSON.stringify(slide3Rgb)}`);
+    assert.ok(animEndRgb[0] > 190 && animEndRgb[1] > 120 && animEndRgb[2] < 80, `animationend+iteration indicator (#f59e0b) must trigger on w=2, got ${JSON.stringify(animEndRgb)}`);
+  });
+
+  it('Proposal 3: --load-timeout bounds hung loadURL / window.ready / document.fonts.ready and warns on HTTP 4xx/5xx subresources', async () => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/hang-script') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html><html><head><script src="/never.js"></script></head><body></body></html>');
+      } else if (req.url === '/never.js' || req.url === '/never.woff2') {
+        // intentionally stall
+      } else if (req.url === '/hang-ready') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html><html><body><script>window.ready = new Promise(() => {}); window.seek = () => {};</script></body></html>');
+      } else if (req.url === '/hang-font') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<!doctype html><html><body><script>window.seek=()=>{}; window.addEventListener('load', () => { const ff = new FontFace('Stall', "url('/never.woff2')"); document.fonts.add(ff); ff.load().catch(() => {}); });</script></body></html>`);
+      } else if (req.url === '/sub-404') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<!doctype html><html><head><script src="/missing.js"></script></head><body style="margin:0;background:#111"><img src="/err500.png"><script>window.seek=()=>{};</script></body></html>`);
+      } else if (req.url === '/missing.js') {
+        res.writeHead(404); res.end('Not Found');
+      } else if (req.url === '/err500.png') {
+        res.writeHead(500); res.end('Server Error');
+      } else {
+        res.writeHead(404); res.end('404');
+      }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      await assert.rejects(
+        () => render({ entry: `${base}/hang-script`, output: path.join(tmpDir, 'r44-hang-s.mp4'), width: 320, height: 180, fps: 30, duration: 1, workers: 1, loadTimeout: 900 }),
+        /Page load timed out after 900 ms/i
+      );
+      await assert.rejects(
+        () => render({ entry: `${base}/hang-ready`, output: path.join(tmpDir, 'r44-hang-r.mp4'), width: 320, height: 180, fps: 30, duration: 1, workers: 1, loadTimeout: 800 }),
+        /window\.ready timed out after 800 ms/i
+      );
+      await assert.rejects(
+        () => render({ entry: `${base}/hang-font`, output: path.join(tmpDir, 'r44-hang-f.mp4'), width: 320, height: 180, fps: 30, duration: 1, workers: 1, loadTimeout: 800 }),
+        /document\.fonts\.ready timed out after 800 ms/i
+      );
+
+      // Failed subresources surface in RenderResult.warnings, stderr, and --stats
+      const out404 = path.join(tmpDir, 'r44-404.mp4');
+      const r404 = await render({ entry: `${base}/sub-404`, output: out404, width: 320, height: 180, fps: 30, duration: 1, workers: 1 });
+      assert.ok(Array.isArray(r404.warnings) && r404.warnings.some((w) => /missing\.js/.test(w) && /HTTP 404/.test(w)), `expected 404 warning, got ${JSON.stringify(r404.warnings)}`);
+      assert.ok(r404.warnings.some((w) => /err500\.png/.test(w) && /HTTP 500/.test(w)), `expected 500 warning, got ${JSON.stringify(r404.warnings)}`);
+
+      const cli404 = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [
+          cliPath, 'render', `${base}/sub-404`, '-o', path.join(tmpDir, 'r44-404-cli.mp4'),
+          '--width', '320', '--height', '180', '--fps', '30', '--duration', '1', '--workers', '1', '--stats'
+        ]);
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (d) => { stdout += d; });
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('exit', (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(cli404.status, 0, cli404.stderr);
+      assert.match(cli404.stderr, /HTTP 404/);
+      assert.match(cli404.stdout, /HTTP 404/);
+    } finally {
+      srv.closeAllConnections();
+      srv.close();
+    }
+  });
+
+  it('Proposal 4 & 5: virtual <audio>/AudioContext syncs w1 == w2, transcodes .mp3/.wav via --audio, warns on --audio auto & AudioContext/AnalyserNode', async () => {
+    // Virtual <audio> + AudioContext.currentTime sync w1 == w2
+    const a1 = path.join(tmpDir, 'r44-vaud-w1.mp4');
+    const a2 = path.join(tmpDir, 'r44-vaud-w2.mp4');
+    const r1 = await render({ entry: fix('r44-virtual-audio.html'), output: a1, width: 640, height: 360, fps: 30, duration: 2, segmentSeconds: 1, workers: 1 });
+    await render({ entry: fix('r44-virtual-audio.html'), output: a2, width: 640, height: 360, fps: 30, duration: 2, segmentSeconds: 1, workers: 2 });
+    assert.equal(sha256File(a1), sha256File(a2), 'virtual <audio> + AudioContext.currentTime must be byte-identical w1 == w2');
+    assert.ok(r1.warnings && r1.warnings.some((w) => /AudioContext/i.test(w)), 'must warn on AudioContext in VT mode');
+    const audLed = probeRgbAtTime(a2, 1.3, 640, 360, 160, 180);
+    const tuLed = probeRgbAtTime(a2, 1.3, 640, 360, 340, 180);
+    const acLed = probeRgbAtTime(a2, 1.3, 640, 360, 520, 180);
+    assert.ok(audLed[1] > 170 && audLed[0] < 80, `virtual <audio> LED must be green at t=1.3s, got ${JSON.stringify(audLed)}`);
+    assert.ok(tuLed[2] > 180 && tuLed[1] > 140, `timeupdate LED must be sky-blue at t=1.3s, got ${JSON.stringify(tuLed)}`);
+    assert.ok(acLed[0] > 190 && acLed[1] > 120 && acLed[2] < 80, `AudioContext.currentTime LED must be amber at t=1.3s, got ${JSON.stringify(acLed)}`);
+
+    // Opt-out SEEK2MP4_VIRTUAL_AUDIO=0 disables virtual <audio> advancement (LED stays slate)
+    const aOff = path.join(tmpDir, 'r44-vaud-off.mp4');
+    const rVaOff = spawnSync(process.execPath, [
+      cliPath, 'render', fix('r44-virtual-audio.html'), '-o', aOff,
+      '--width', '640', '--height', '360', '--fps', '30', '--duration', '2', '--workers', '1'
+    ], { encoding: 'utf8', env: { ...process.env, SEEK2MP4_VIRTUAL_AUDIO: '0' }, timeout: 30000 });
+    assert.equal(rVaOff.status, 0, rVaOff.stderr);
+    const offLed = probeRgbAtTime(aOff, 1.3, 640, 360, 160, 180);
+    assert.ok(offLed[1] < 100, `SEEK2MP4_VIRTUAL_AUDIO=0 should leave <audio> un-virtualized (slate), got ${JSON.stringify(offLed)}`);
+
+    // Proposal 5: AnalyserNode warning in RenderResult.warnings, stderr, and --stats
+    const outWa = path.join(tmpDir, 'r44-wa-warn.mp4');
+    const rWa = await render({ entry: fix('r44-webaudio-warn.html'), output: outWa, width: 640, height: 360, fps: 30, duration: 1, workers: 1 });
+    assert.ok(rWa.warnings && rWa.warnings.some((w) => /AnalyserNode/i.test(w)), `expected AnalyserNode warning, got ${JSON.stringify(rWa.warnings)}`);
+    const cliWa = spawnSync(process.execPath, [
+      cliPath, 'render', fix('r44-webaudio-warn.html'), '-o', path.join(tmpDir, 'r44-wa-warn-cli.mp4'),
+      '--width', '640', '--height', '360', '--fps', '30', '--duration', '1', '--workers', '1', '--stats'
+    ], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(cliWa.status, 0, cliWa.stderr);
+    assert.match(cliWa.stderr, /AnalyserNode/);
+    assert.match(cliWa.stdout, /AnalyserNode/);
+
+    // Proposal 4 muxing: explicit --audio .mp3 transcodes to AAC; --audio auto on Howler-only warns
+    const mp3Path = path.join(tmpDir, 'r44-tone.mp3');
+    execFileSync(ffmpegBin, ['-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:a', 'libmp3lame', mp3Path], { windowsHide: true });
+    const outMp3 = path.join(tmpDir, 'r44-mux-mp3.mp4');
+    const rMp3 = await render({ entry: indexHtml, output: outMp3, width: 320, height: 180, fps: 30, duration: 1, workers: 1, audio: mp3Path });
+    assert.equal(rMp3.audio, true);
+    assert.equal(rMp3.audioTrack?.codec, 'mp4a');
+    const decMp3 = spawnSync(ffmpegBin, ['-v', 'error', '-i', outMp3, '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(decMp3.status, 0, `transcoded MP3+MP4 decode failed: ${decMp3.stderr}`);
   });
 });

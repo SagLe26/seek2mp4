@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+  .led { position: absolute; top: 100px; width: 160px; height: 160px; background: #334155; }
+  #aud-led { left: 80px; }
+  #tu-led { left: 260px; }
+  #ac-led { left: 440px; }
+</style>
+</head>
+<body>
+  <audio id="aud" preload="none"></audio>
+  <div id="aud-led" class="led"></div>
+  <div id="tu-led" class="led"></div>
+  <div id="ac-led" class="led"></div>
+<script>
+  const aud = document.getElementById('aud');
+  const audLed = document.getElementById('aud-led');
+  const tuLed = document.getElementById('tu-led');
+  const acLed = document.getElementById('ac-led');
+
+  let timeupdates = 0;
+  aud.addEventListener('timeupdate', () => { timeupdates++; });
+  aud.play().catch(() => {});
+
+  const ac = new AudioContext();
+  function tick() {
+    const at = aud.currentTime || 0;
+    const act = ac.currentTime || 0;
+    audLed.style.background = (at >= 1.1 && at <= 1.6 && !aud.paused) ? '#22c55e' : '#334155';
+    tuLed.style.background = (timeupdates >= 3) ? '#38bdf8' : '#334155';
+    acLed.style.background = (act >= 1.1 && act <= 1.6) ? '#f59e0b' : '#334155';
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>

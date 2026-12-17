@@ -79,7 +79,8 @@ Render options:
   --composite-transforms      Explicitly enable automatic transform compositing (default)
   --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
-  --audio [auto|none|<path>]  Pass-through mux AAC/MP4 audio without FFmpeg (default: none; bare --audio = auto)
+  --audio [auto|none|<path>]  Mux audio: AAC/MP4 natively or .mp3/.wav/.ogg via FFmpeg (default: none; bare --audio = auto)
+  --load-timeout <ms>         Timeout in ms for page load and window.ready (default: 30000; fonts capped at 10000)
   --qp <n>                    Constant QP (default: 11 for NVENC, 14 for QSV/AMF)
   --crf <n>                   x264 CRF value (default: 16)
   --ffmpeg <path>             Path to ffmpeg binary (or set SEEK2MP4_FFMPEG)
@@ -165,6 +166,7 @@ function parseArgs(argv: string[]) {
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
   let audio: AudioOption | undefined;
+  let loadTimeout: number | undefined;
   let qp: number | undefined;
   let crf: number | undefined;
   let ffmpegPath: string | undefined;
@@ -211,6 +213,7 @@ function parseArgs(argv: string[]) {
       }
     }
     else if (a.startsWith('--audio=')) { audio = a.slice('--audio='.length); }
+    else if (a === '--load-timeout') { loadTimeout = Number(take(i++, a)); }
     else if (a === '--qp') { qp = Number(take(i++, a)); }
     else if (a === '--crf') { crf = Number(take(i++, a)); }
     else if (a === '--ffmpeg') { ffmpegPath = take(i++, a); }
@@ -232,7 +235,7 @@ function parseArgs(argv: string[]) {
 
   return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
-    encoder, preset, audio, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
+    encoder, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
 
 function printStats(res: RenderResult): void {
