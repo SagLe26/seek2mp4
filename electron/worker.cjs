@@ -1900,7 +1900,25 @@ app.whenReady().then(async () => {
     const workerIds = Array.isArray(cfg.workerIds) && cfg.workerIds.length > 0
       ? cfg.workerIds
       : [typeof cfg.workerId === 'number' ? cfg.workerId : 0];
+    // Developer profiling: SEEK2MP4_TRACE_DIR=<dir> records a Chromium trace of every process of this
+    // worker (browser, renderers, GPU) to <dir>/trace-<pid>.pftrace (Perfetto protobuf). Read it with
+    // scripts/trace-top.py. The pool waits for the file before killing the worker. Not used normally.
+    const traceDir = process.env.SEEK2MP4_TRACE_DIR || '';
+    let tracing = null;
+    if (traceDir) {
+      try {
+        tracing = require('electron').contentTracing;
+        await tracing.startRecording({
+          included_categories: (process.env.SEEK2MP4_TRACE_CATEGORIES
+            || 'toplevel,gpu,viz,cc,skia,blink,v8.execute,ipc,disabled-by-default-skia.gpu').split(','),
+          recording_mode: 'record-as-much-as-possible'
+        });
+      } catch { tracing = null; }
+    }
     await Promise.all(workerIds.map((id) => runWorkerSlot(id)));
+    if (tracing) {
+      try { await tracing.stopRecording(path.join(traceDir, `trace-${process.pid}.pftrace`)); } catch {}
+    }
     globalClosing = true;
     if (detachCleanupRequest) {
       try { fs.rmSync(cfgPath, { force: true }); } catch {}

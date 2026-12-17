@@ -1858,7 +1858,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       await Promise.race([
         Promise.all([...procs].map((p) => p.exitCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once('close', () => r())))),
         new Promise<void>((r) => {
-          closeTimer = setTimeout(r, 400);
+          // Developer tracing (SEEK2MP4_TRACE_DIR) needs time to write the trace before exit.
+          closeTimer = setTimeout(r, process.env.SEEK2MP4_TRACE_DIR ? 60000 : 400);
           closeTimer.unref();
         })
       ]);
@@ -1869,6 +1870,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   };
 
   const detachClose = async (cleanupTmpDir?: string): Promise<void> => {
+    if (process.env.SEEK2MP4_TRACE_DIR) return close();
     if (closed) return;
     closed = true;
     detachedCleanupActive = true;

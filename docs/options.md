@@ -87,6 +87,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_FF_SCOPED_CLIP=0` | Treat every Canvas 2D `clip()` as unsafe for no-op fast-forward again (round 47 lets a `clip()` inside `save()`/`restore()` keep no-op fast-forward on, e.g. Chart.js) |
 | `SEEK2MP4_FF_PUTIMAGE=0` | Always run `putImageData` during virtual-time fast-forward (round 47 skips it on canvases that are cleared every frame) |
 | `SEEK2MP4_FF_STRICT_2D=0` | Skip Canvas 2D draws during fast-forward even on canvases never seen cleared (pre-round 47 behaviour; loses first-frame-only drawings in later segments) |
+| `SEEK2MP4_TRACE_DIR=<dir>` | Developer profiling: write a Chromium trace of each worker (browser, renderer and GPU processes) to `<dir>/trace-<pid>.pftrace`; summarise with `scripts/trace-top.py`. `SEEK2MP4_TRACE_CATEGORIES` overrides the trace categories |
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
