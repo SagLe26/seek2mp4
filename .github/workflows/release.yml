@@ -30,8 +30,8 @@ jobs:
       target: ${{ steps.plan.outputs.target }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - id: plan
@@ -51,8 +51,8 @@ jobs:
       contents: read
       id-token: write # npm trusted publishing and provenance
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -68,7 +68,14 @@ jobs:
       - name: Publish
         env:
           DIST_TAG: ${{ needs.plan.outputs.prerelease == 'true' && 'next' || 'latest' }}
-        run: npm publish --provenance --access public --tag "$DIST_TAG"
+        run: |
+          set -o pipefail
+          if ! npm publish --provenance --access public --tag "$DIST_TAG" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+            # Surface npm's own error lines as an annotation (ENEEDAUTH: trusted publishing is not set up).
+            msg=$(grep -E 'npm (error|ERR!)' "$RUNNER_TEMP/publish.log" | head -15 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=npm publish failed::${msg:-see the log}See docs/releasing.md, One-time setup."
+            exit 1
+          fi
 
   github-release:
     needs: [plan, test, publish]
@@ -81,8 +88,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - run: node scripts/release-check.mjs notes "$RUNNER_TEMP/notes.md"

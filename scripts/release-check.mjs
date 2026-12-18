@@ -41,6 +41,10 @@ const MAX_PACKED_BYTES = 5 * 1024 * 1024;
 const log = (ok, msg) => console.log(`${ok ? 'ok  ' : 'FAIL'}  ${msg}`);
 function fail(msg) {
   log(false, msg);
+  // In GitHub Actions, also as an error annotation: readable on the run page and through the checks API.
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    console.log(`::error title=release-check::${msg.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')}`);
+  }
   process.exit(1);
 }
 
