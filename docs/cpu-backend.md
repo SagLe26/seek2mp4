@@ -31,7 +31,7 @@ npx -y seek2mp4 setup
 npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3
 ```
 
-Linux, macOS and Colab need seek2mp4 0.2.0 or newer (0.1.3 and older install on Windows only). If `npx -y seek2mp4` fails there with `EBADPLATFORM`, npm does not have 0.2.0 yet: use `npx -y github:TongDucThanhNam/seek2mp4` instead.
+Linux, macOS and Colab need seek2mp4 0.2.0 or newer; 0.1.x installs on Windows only (`EBADPLATFORM`).
 
 - No display server is needed: Electron runs with Ozone's headless platform.
 - Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. The pages you render are your own content; do not point it at untrusted URLs as root.

@@ -26,9 +26,7 @@ Paste this into Claude Code, Codex, Cursor or any coding agent on the machine th
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
 and before running any fix it lists, tell me what it changes and what I give up. Then run
 `npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
-ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled. On Linux
-or macOS, if npx fails with EBADPLATFORM (npm still serves 0.1.3), use
-`npx -y github:TongDucThanhNam/seek2mp4` instead of `npx -y seek2mp4`.
+ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
 
 `setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. On Linux and macOS, `setup` reports the CPU backend as a warning, which is expected, and if Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
@@ -57,7 +55,7 @@ Google Colab (a notebook cell; the runtime already has Node.js 22, ffmpeg and Ch
 !npx -y seek2mp4 setup
 ```
 
-Linux, macOS and Colab need seek2mp4 0.2.0 or newer (0.1.3 and older install on Windows only). If `npx -y seek2mp4` fails there with `EBADPLATFORM`, npm does not have 0.2.0 yet: use `npx -y github:TongDucThanhNam/seek2mp4` instead.
+Linux, macOS and Colab need seek2mp4 0.2.0 or newer; 0.1.x installs on Windows only (`EBADPLATFORM`).
 
 Save this as `page.html`:
 
