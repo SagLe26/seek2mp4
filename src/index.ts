@@ -548,7 +548,11 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     // (x264 needs the spare core), sub=8 best at 4. No NVENC or GPU start-up cost to amortize, so
     // there is no short-clip cap; render() splits short clips evenly ('auto' segments) instead.
     const logical = Math.max(1, Number(input.logicalCores) || 1);
-    let w = (input.subframes ?? 1) > 1 ? logical : logical - 1;
+    // Leave a core for libx264 only when it runs on the CPU. A hardware encoder through ffmpeg
+    // (h264_nvenc on a Colab/cloud NVIDIA GPU, QSV, AMF) frees it: simulated on 2 cores with a
+    // near-free encoder, 2 workers beat 1 by ~1.3x (5.7-6.5 s vs 7.8-8.2 s, 6 s 1080x1920@60).
+    const reserveForX264 = input.encoder === 'x264' && (input.subframes ?? 1) <= 1;
+    let w = reserveForX264 ? logical - 1 : logical;
     w = Math.max(1, Math.min(8, w));
     if (typeof input.segments === 'number' && input.segments > 0) w = Math.min(w, input.segments);
     return w;

@@ -1314,6 +1314,38 @@ Từ vòng này agy chỉ khảo sát; orchestrator tự sửa, tự test và t�
   - Đã bác: thời gian chờ purge atlas 5 → 60 ms (vẫn 2/16); lịch chia segment (lần lệch có lịch giống hệt lần đúng); tải CPU giả 3 luồng (0/8). Chưa sửa: cần một vòng riêng.
 - **Kết luận:** với Ganesh trên D3D11, khoảng một nửa việc của luồng GPU trên reel là Skia tô path bằng CPU, và engine không có công tắc nào đổi được mà vẫn giữ trùng byte. Trần này chỉ vượt được bằng Graphite (khi Chromium sửa lỗi vẽ) hoặc trang vẽ hạt bằng WebGL.
 
+### Vòng 50 — Backend CPU cho Linux/macOS/Colab: đi theo từng byte trên đường không GPU (`8b27ba7`, `23fb6dd`)
+
+- **Bối cảnh:** máy đo là VM Linux x86_64 4 nhân, không GPU, Ubuntu 24.04, ffmpeg 6.1 chỉ có libx264. Đường D3D11/NVENC không chạy được ở đây nên có thêm backend CPU, được chọn tự động khi không phải Windows hoặc khi đặt `SEEK2MP4_BACKEND=cpu`. Chromium chạy OSR phần mềm (`offscreen: true`, SwiftShader cho WebGL), ảnh lấy qua `paint` rồi `toBitmap()`. Phần cộng subframe và pack YUV viết bằng WASM SIMD (`electron/cpu-acc.cjs`, cùng interface với addon native), sau đó pipe sang ffmpeg. Chi tiết dành cho người dùng nằm ở [cpu-backend.md](cpu-backend.md).
+- **Câu hỏi của user:** cùng ba câu hỏi gốc ("có byte nào bị chuyển qua nhiều nơi", "có gì bị kẹt", "có gì thừa"), nhưng áp cho đường CPU.
+- **Cách đo:** dùng delta `/proc/stat` cho wall và user/sys. Không dùng `RUSAGE_CHILDREN` vì nó bỏ sót các tiến trình Electron (chúng bị kill chứ không được `wait`). Ngoài ra dùng micro-benchmark Electron riêng (`toBitmap`, `getBitmap`, `crop`) và đếm page fault mỗi lần gọi.
+- **Máy bão hoà CPU:** lúc capture, 3,5/4 nhân bận (3 worker). Mỗi frame 1080×1921 BGRA tốn khoảng 48 ms CPU, trong đó sys chiếm 29%:
+
+| Chặng | CPU/frame | Gỡ được không |
+| --- | --- | --- |
+| x264 `veryfast` | ~14 ms | Chỉ khi đánh đổi: `superfast` còn 10,4 ms nhưng file to gấp 2,9 (1.183 KB so với 407 KB); `medium` tốn 34 ms |
+| Electron copy hai lần vào buffer 8 MB mới (backing store OSR, rồi `toBitmap`) | ~9–10 ms, phần lớn là page fault (~2.026 fault mỗi copy) | Không, nếu không vá Electron (xem việc bỏ ngỏ) |
+| Compositor và raster phần mềm của Chromium | ~10 ms | Không |
+| `u8.set` vào WASM (0,78 ms) và `pack_bgra` (2,3–2,7 ms) | ~3,5 ms | Đã bị giới hạn bởi tính toán; viết lại tiết kiệm dưới 1 ms |
+| Pipe sang ffmpeg, GC V8 (~54 lần Mark-Compact mỗi 300 `toBitmap`) | ~1,5 ms | Không đáng |
+
+- **Đường đi của byte:** viz shared memory → (copy 1) `backing_` của Electron → (copy 2) Buffer của `toBitmap` → (copy 3) bộ nhớ WASM → pack YUV → ring → pipe. Copy 1 và 2 cấp phát mới mỗi frame. Buffer 8 MB vượt ngưỡng direct-map của PartitionAlloc, nên mỗi lần cấp phát đều `mprotect` commit lại và kernel phải zero-fill từng trang khi chạm lần đầu. Đó là nguồn của phần sys time.
+- **Đã sửa (`23fb6dd`):** mỗi lần `render` từng chạy lại probe nvenc/qsv/amf (spawn ffmpeg) dù `setup` đã probe rồi. Giờ `setup` lưu kết quả, với khoá gồm đường dẫn, kích thước và mtime của ffmpeg, cộng driver: fingerprint GPU trên Windows, `/dev/nvidiactl` trên Linux. Đặt `SEEK2MP4_ENCODER_PROBE_CACHE=0` để tắt. Kết quả: 4,93 → 4,85 s, md5 không đổi.
+- **Đã sửa (vòng này):** số worker mặc định của backend CPU luôn chừa một nhân cho x264, kể cả khi encoder là phần cứng qua ffmpeg (`h264_nvenc` trên Colab GPU, QSV, AMF). Mô phỏng trên 2 nhân (`taskset -c 0,1`, dùng ffmpeg giả encode ở 64×112 để encoder gần như miễn phí, clip 6 s 1080×1920@60):
+
+| Cấu hình | Wall |
+| --- | --- |
+| x264, w=1 | 9,20 / 9,74 s |
+| encoder gần miễn phí, w=1 (công thức cũ) | 7,80 / 8,16 s |
+| encoder gần miễn phí, w=2 (công thức mới) | 5,66 / 6,50 s |
+
+Giờ chỉ chừa nhân khi `encoder === 'x264'` và không blur. Trên VM 4 nhân với encoder mô phỏng: 4 worker, 3,86 s. Với x264 vẫn là 3 worker, 4,91 s, không đổi.
+
+- **Tuỳ chọn ngoài code:** đặt Transparent Huge Pages `always` làm số fault giảm một nửa (1.013 mỗi lần gọi), sys 5,07 → 3,9 s, render nhanh hơn ~5%, output không đổi. Đây là cấu hình cho cả máy nên chỉ ghi vào docs, tool không tự bật.
+- **Benchmark cuối** (VM 4 nhân, `dom-motion`, mỗi cấu hình trung bình 3 lần, so với Playwright 6 trình duyệt cùng libx264): 6 s 7,61 → 4,85 s (1,57×); 12 s 14,08 → 8,67 s (1,62×); 2 s `sub=8` 17,00 → 7,23 s (2,35×); 2 nhân 12,81 → 8,48 s (1,5×).
+- **Một lần chẩn đoán sai đáng nhớ:** có lúc Electron treo mà không chạy JS, trông như lỗi watchdog hoặc tiến trình mồ côi. Thực ra nguyên nhân là lệnh `sed` theo số dòng khi instrument đã nhân đôi dòng `wc.on('paint'` trong `worker.cjs` và gây lỗi cú pháp. Bản sửa deadline 5 s đã bị bỏ vì lỗi đó không có thật. Từ đó instrument chỉ làm bằng thay chuỗi duy nhất, hoặc bằng code được gate qua biến môi trường.
+- **Kết luận:** trên máy CPU, engine đã gần chạm trần. Muốn nhanh thêm đáng kể chỉ còn hai cách. Một là bỏ hai copy trong Electron, việc này cần vá Electron (mục 8). Hai là đánh đổi chất lượng encode.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1378,6 +1410,12 @@ Từ vòng này agy chỉ khảo sát; orchestrator tự sửa, tự test và t�
 | Rò rỉ cache-set (`set-0..set-15`) hoặc chuyển khoá vòng 38 gây nhảy +5,7 s hai đỉnh trên `effects` | 10/10 lượt mặc định đều dùng `set-0`; tràn sang `set-1` lạnh khi chạy 0 ms nối đuôi chỉ tốn `+100 ms`, và cache GPU/shader rỗng hoàn toàn chỉ tốn `+400 ms` (`2.540` vs `2.140 ms`), không liên quan tới bước nhảy `+5.700 ms` | 39 |
 | Dò virtual-time / `window.ready`, giải mã blob URL hoặc khởi tạo NVENC gây nhảy +5,7 s trên `effects` | `--seek custom` vẫn hai đỉnh `3.026–8.822 ms`; giải mã blob URL tốn `26–54 ms` và khởi tạo NVENC tốn `288–298 ms` đều như nhau ở cả hai nhánh; 100% thời gian thừa nằm trong `toBlob()` bị đói idle-task | 39 |
 | Gỡ cờ `--run-all-compositor-stages-before-draw` để sửa đói idle ở mức nền (đã đo, **không ship**) | Đo được `effects` 3 s `2.112 ms`, 15 s `4.583 ms`, 5/5 trang tất định `EXACT`, nhưng chỉ nhanh hơn phương án `toBlob` fast-path + bơm idle 20 Hz vài chục ms trong khi mang rủi ro thiếu tile / không tất định đa worker dưới tải nặng | 39 |
+| Cắt frame thành dải nhỏ hơn ngưỡng 1 MB của allocator để tránh page fault (backend CPU) | `crop()` cũng copy: 4,0–4,8 ms so với 3,2 ms khi lấy nguyên frame | 50 |
+| Tinh chỉnh glibc malloc (`MALLOC_MMAP_THRESHOLD_` = 16 MB) giảm fault | Không đổi: Chromium/Electron cấp phát qua PartitionAlloc, không qua glibc | 50 |
+| Chỉ lấy vùng dirty của Chromium | `toBitmap()` vẫn copy cả frame; dirty rect chiếm 74% số hàng (`dom-motion`), 66% (`motion-reel`), 100% (canvas); tiết kiệm tối đa 0,7 ms | 50 |
+| `getBitmap()` không copy | Cũng copy như `toBitmap()` | 50 |
+| Kernel pack YUV bị giới hạn bởi băng thông bộ nhớ (thu nhỏ bảng dither) | Bảng dither aliased không nhanh hơn (2,63 so với 2,27 ms); kernel bị giới hạn bởi tính toán, không phải bộ nhớ | 50 |
+| Tắt lookahead/mbtree của x264 để nhanh hơn | Tổng thể tệ hơn | 50 |
 
 ---
 
@@ -1455,6 +1493,9 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Chia segment theo vị trí keyframe của video nguồn | `auto` chia đều (vòng 18) làm `motion-reel` chậm 32 ms vì cắt giữa GOP; cần cắt gần điểm chia đều nhưng ngay sau keyframe | ~2–5% trên trang có video |
 | Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
 | Mở rộng adapter sang build Remotion/Hyperframes thật | Mới có hook cơ bản | Tương thích |
+| Vá Electron cho paint phần mềm không copy (backend CPU, vòng 50) | Electron copy mỗi frame hai lần vào buffer 8 MB mới (~4.400 fault/frame, ~9–10 ms trên ~48 ms CPU). Phương án A: dùng lại bitmap `backing_` (vài dòng). Phương án B: chế độ paint phần mềm cùng hợp đồng với `useSharedTexture` (Buffer view vào pool shared memory + `release()`, ~100–200 dòng). Chưa làm vì phải tự build, phân phối và rebase Electron; nên gửi PR upstream khi có người dùng render số lượng lớn trên CPU | ~20% CPU/frame; không blur từ 1,57× lên ~1,9–2× so với Playwright |
+| Đo backend CPU trên Colab thật (runtime CPU, T4/L4, A100) | Mới có ước lượng và mô phỏng ([cpu-backend.md](cpu-backend.md#colab-what-to-expect)) | Kiểm chứng NVENC qua ffmpeg và số worker mặc định |
+| Capture GPU trên Linux (dmabuf / shared texture + Vulkan/EGL) | Hiện Linux luôn capture bằng CPU kể cả khi có GPU NVIDIA | Mang đường zero-copy sang server Linux có GPU; cần kiểm tra Electron có hỗ trợ OSR shared texture trên Linux không |
 
 Ngoài phạm vi "1 máy": phân tán segment qua nhiều GPU/máy (segment đã độc lập và cho kết quả trùng từng byte), replay display list trên GPU, ghép ở tầng bitstream.
 

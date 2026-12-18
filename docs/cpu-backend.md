@@ -34,7 +34,7 @@ npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 
 - No display server is needed: Electron runs with Ozone's headless platform.
 - Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. The pages you render are your own content; do not point it at untrusted URLs as root.
 - Ubuntu 24.04 renamed some packages: use `libgtk-3-0t64 libasound2t64` there. If Electron cannot start because a `.so` is missing, `setup` prints the exact `apt-get` command.
-- On Colab, drop `sudo` and prefix shell commands with `!`. A Colab GPU runtime still uses the CPU backend for capture (there is no Direct3D), but ffmpeg's `h264_nvenc` is used for encoding when ffmpeg was built with it and the driver allows it `[Unverified: not tested on Colab]`.
+- On Colab, drop `sudo` and prefix shell commands with `!`. See [Colab: what to expect](#colab-what-to-expect) for the CPU and GPU runtimes.
 
 ## Speed
 
@@ -69,6 +69,28 @@ Tried and rejected, with the measurement: cropping the frame into strips under t
 
 **Optional, machine-wide: transparent huge pages.** The page faults above shrink by half when the kernel backs large allocations with 2 MB pages. On a machine dedicated to rendering, `echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` made renders ~5% faster here (sys time 5.1 s -> 3.9 s, output unchanged). It affects every process on the machine (more memory use, occasional latency spikes), so seek2mp4 never changes it; `echo madvise | sudo tee ...` restores the usual default.
 
+## Colab: what to expect
+
+`[Unverified]` Nothing in this section has run on Colab yet. The numbers are estimates from the 4-core VM above and from a 2-core simulation (`taskset -c 0,1`) with an ffmpeg wrapper that stands in for a hardware encoder.
+
+| | CPU runtime | GPU runtime, T4 or L4 | GPU runtime, A100 |
+| --- | --- | --- | --- |
+| Capture (Chromium compositing) | CPU | CPU (no Direct3D on Linux) | CPU |
+| WebGL | SwiftShader | SwiftShader: the GPU is not used for the page | SwiftShader |
+| Encoder `setup` should pick | libx264 | `h264_nvenc` through ffmpeg, if ffmpeg was built with NVENC and the runtime exposes `libnvidia-encode` | libx264: the A100 has no NVENC |
+| Default workers, 2 vCPU | 1 | 2 | 1 |
+| 6 s 1080x1920@60, no blur (estimate) | ~11-17 s | ~1.5x faster than the CPU runtime | same as the CPU runtime |
+| Speed-up over Playwright on the same runtime | ~1.5x | ~2x or more (Playwright would still pay libx264) | ~1.5x |
+
+Why these guesses:
+
+- **Cores, not the GPU, decide speed.** A free Colab runtime has 2 vCPU, usually two hyperthreads of one physical core. On the 4-core VM the CPU path spends ~48 ms of CPU per frame, of which ~14 ms is libx264. A 6 s clip on 2 dedicated cores took 8.5 s; two hyperthreads of a slower server core should take longer.
+- **What NVENC changes.** NVENC removes the ~14 ms of x264 per frame and frees the core that seek2mp4 otherwise leaves for it, so capture gets every core. In the 2-core simulation, 2 workers with a near-free encoder took 5.7-6.5 s against 9.2-9.7 s for x264 with 1 worker. Moving YUV to the GPU costs ~3 MB per frame over PCIe, which is negligible.
+- **What NVENC does not change.** Capture stays on the CPU because the zero-copy path is built on D3D11 shared textures. A page that is heavy on WebGL or Three.js stays slow on a GPU runtime.
+- **When the encoder probe fails.** `setup` test-encodes with each hardware encoder and uses libx264 when that fails, so a missing driver library costs speed but does not break rendering. The result is cached per ffmpeg binary and per `/dev/nvidiactl`, so switching between a CPU and a GPU runtime probes again.
+
+Checks once you are on Colab: `node -v` must print 22.12 or newer (Colab's preinstalled Node is usually older), and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
+
 ## What is different on the CPU backend
 
 | | GPU backend | CPU backend | Why |
@@ -78,7 +100,7 @@ Tried and rejected, with the measurement: cropping the frame into strips under t
 | Live fMP4 streaming (`-o -`, `renderStream()`) | NVIDIA only | no: render to a file | Streaming is built on Direct NVENC (same limit as Windows with an Intel or AMD GPU) |
 | x264 preset for `--preset fast / balanced / quality` | medium for all | superfast / veryfast / medium | x264 is the bottleneck on CPU; `veryfast` is 2.85x faster at ~3 dB lower PSNR (52.4 vs 55.5 dB on `dom-motion` at default quality). Pass `--preset quality` for the GPU-path quality |
 | Default segment length | per worker count | `duration / 6` (no blur) or `duration / 12` (blur), 0.25–2 s | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
-| Default workers | cores, VRAM and NVENC engines | `cores - 1` (no blur) or `cores` (blur), at most 8 | No blur: one core is left for x264 |
+| Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 and no blur; `cores` with blur or with a hardware encoder through ffmpeg (`h264_nvenc`, QSV, AMF); at most 8 | Only libx264 needs a core of its own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
 | WebGL | hardware | SwiftShader (software) | Heavy WebGL/Three.js pages are much slower |
 | `<video>` colour | exact BT.709 | blue-difference chroma ~4.6% weaker | Chromium's software YUV→RGB conversion; Playwright on the same machine shows the same shift. Frame timing is unaffected |
 
@@ -107,3 +129,25 @@ window.seek(t) / virtual time
 ```
 
 The CPU accumulator (`electron/cpu-acc.cjs`) implements the native addon's interface, so the rest of the pipeline (segments, workers, streaming, audio, the daemon) is shared. The WASM module is built from `native/cpu-pack/pack.c` with `npm run build:cpu-wasm` (needs clang with the wasm32 target); at load time it is checked byte-for-byte against the JavaScript kernels and is not used if they differ.
+
+## Future work: zero-copy software paint in Electron
+
+On the GPU path no frame is ever copied: Electron hands JavaScript a handle to a texture from a pool, and the texture goes back to the pool when the code calls `release()`. On the CPU path, Chromium's software compositor already shares its pixels with the browser process through shared memory. Electron then makes two fresh copies of every frame:
+
+```text
+viz shared memory (pixels already there, no copy needed)
+  → OffScreenRenderWidgetHostView copies into a newly allocated SkBitmap (backing store)   copy 1, ~2,000 page faults
+  → 'paint' event → NativeImage → toBitmap() copies into a newly allocated Buffer       copy 2, ~2,000 page faults
+  → seek2mp4 copies into WASM memory (0.8 ms) and packs YUV
+```
+
+Both buffers are 8 MB, above PartitionAlloc's direct-map threshold, so every frame maps fresh pages and the kernel zero-fills them on first touch. That costs ~9-10 ms of CPU per frame, about 20% of the total. The limit is Electron's API, not the CPU: nothing on the CPU prevents two processes from sharing memory without copying.
+
+| Patch to Electron | Size | Expected gain |
+| --- | --- | --- |
+| A: reuse the backing-store bitmap between frames | a few lines | removes the faults of copy 1 (~4 ms/frame) |
+| B: a software-paint mode with the same contract as `useSharedTexture`: a Buffer view into a pooled shared-memory region plus `release()` | ~100-200 lines | removes both copies and their faults: ~20% less CPU per frame, ~1.9-2x over Playwright without blur instead of 1.57x |
+
+Not done for now. Shipping a patched Electron means building Chromium for every platform, hosting the binaries, and rebasing the patch on each Electron release (about every 8 weeks). The way to get it is a pull request to Electron upstream, worth doing once real users render at volume on CPU machines. Patch B also has to handle a frame that JavaScript keeps without calling `release()`: the pool must then allocate a new buffer or drop frames, and must never write into a buffer that JavaScript still holds.
+
+Rejected shortcut: a native addon that reads the SkBitmap pointer inside a NativeImage. It depends on Electron's internal object layout, which has no stable ABI, so it would break silently on updates.

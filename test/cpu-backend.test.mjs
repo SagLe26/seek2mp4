@@ -52,6 +52,12 @@ describe('CPU backend defaults', () => {
     assert.equal(computeDefaultWorkers({ ...base, logicalCores: 8, subframes: 1, segments: 2 }), 2);
   });
 
+  it('uses every core when a hardware encoder (ffmpeg h264_nvenc, e.g. on Colab) takes x264 off the CPU', () => {
+    assert.equal(computeDefaultWorkers({ ...base, encoder: 'nvenc', nvencEngines: 1, logicalCores: 2, subframes: 1 }), 2);
+    assert.equal(computeDefaultWorkers({ ...base, encoder: 'nvenc', nvencEngines: 1, logicalCores: 4, subframes: 1 }), 4);
+    assert.equal(computeDefaultWorkers({ ...base, encoder: 'x264', logicalCores: 2, subframes: 1 }), 1);
+  });
+
   it('segment length depends only on duration and subframes, never on the worker count', () => {
     assert.equal(cpuCanonicalSegmentSeconds(6, 1), 1);
     assert.equal(cpuCanonicalSegmentSeconds(60, 1), 2);
