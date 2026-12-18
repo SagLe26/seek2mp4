@@ -1289,7 +1289,45 @@ async function runWorkerSlot(slotId) {
   // compositor layers (display:none -> display:prev). Otherwise Chromium re-creates GPU layers
   // using stale transforms from the end of the previous segment, snapping subpixel tile/text
   // rasterization differently between warm run 1 (segSeq===0) and warm run 2+ (segSeq>=1).
+  // Recovery for a page compositor that stops producing frames during a segment reset: the reset
+  // hides <body> and waits for two native requestAnimationFrame callbacks, and rarely (about 1 in
+  // 30 renders of a <video> page with 2 workers on a busy 4-core machine) neither callback ever
+  // runs. invalidate(), setFrameRate() and stopPainting()/startPainting() do not bring frames back;
+  // resizing the offscreen window by 1 px and back does, within ~150 ms (it allocates a new
+  // compositor surface). Output stays byte-identical: the reset rebuilds the layers anyway and
+  // capture starts only after the size is restored. Only a reset waiting for frames (not one
+  // still in window.seek or a virtual-time fast-forward) for COMPOSITOR_KICK_AFTER_MS is kicked.
+  const COMPOSITOR_KICK_AFTER_MS = 2000;
+  const COMPOSITOR_KICK_MAX = 3;
+  const kickCompositor = async () => {
+    const [w, h] = src.getSize();
+    src.setSize(w, h + 1);
+    await new Promise((r) => setTimeout(r, 150));
+    if (!src.isDestroyed()) src.setSize(w, h);
+  };
   const resetCompositorForNextSegment = async (t0) => {
+    const work = resetCompositorInner(t0);
+    if (atlas) return work;
+    let settled = false;
+    work.then(() => { settled = true; }, () => { settled = true; });
+    let kicks = 0;
+    let waitingSince = 0;
+    while (!settled && kicks < COMPOSITOR_KICK_MAX) {
+      await Promise.race([work.catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+      if (settled || slotClosing || globalClosing || wc.isDestroyed()) break;
+      let stage = '';
+      try { stage = await wc.executeJavaScript('window.__seek2mp4ResetStage || ""'); } catch { break; }
+      if (settled) break;
+      if (stage !== 'frames') { waitingSince = 0; continue; }
+      if (!waitingSince) { waitingSince = Date.now(); continue; }
+      if (Date.now() - waitingSince < COMPOSITOR_KICK_AFTER_MS) continue;
+      kicks++;
+      await kickCompositor();
+      waitingSince = Date.now();
+    }
+    return work;
+  };
+  const resetCompositorInner = async (t0) => {
     const hasT0 = t0 !== undefined;
     const seekArg = !hasT0 ? '' : (Array.isArray(t0) ? JSON.stringify(t0) : String(Number(t0)));
     const preSeek = hasT0 ? `if (typeof window.__seek2mp4StopIdlePump === 'function') window.__seek2mp4StopIdlePump(); if (typeof window.seek === 'function') await Promise.resolve(window.seek(${seekArg}));` : '';
@@ -1318,6 +1356,7 @@ async function runWorkerSlot(slotId) {
       if (window.__seek2mp4VT && typeof window.__seek2mp4VT.beginCompositorReset === 'function') {
         window.__seek2mp4VT.beginCompositorReset();
       }
+      window.__seek2mp4ResetStage = 'frames';
       await new Promise((res) => {
         const body = document.body;
         const prev = body ? body.style.display : '';
@@ -1328,6 +1367,7 @@ async function runWorkerSlot(slotId) {
           if (window.__seek2mp4VT && typeof window.__seek2mp4VT.endCompositorReset === 'function') {
             window.__seek2mp4VT.endCompositorReset();
           }
+          window.__seek2mp4ResetStage = 'done';
           res(1);
         }));
       });

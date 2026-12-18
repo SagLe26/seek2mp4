@@ -50,6 +50,7 @@ Changes since 0.1.3, the previous npm release. Versions 0.1.4 to 0.1.22 were dev
 - Idle-task starvation during page load caused `toBlob` stalls of 1 to 6.7 s.
 - Virtual-time fast-forward lost drawings on a canvas's first frame.
 - A warning is printed when a virtual-time page uses IntersectionObserver or ResizeObserver with more than one worker.
+- A page's compositor could stop producing frames during a segment reset, so the render failed after 30 s with "segment reset stalled". This happened about 1 in 30 renders of a `<video>` page with 2 workers on a busy machine. A reset that waits for frames for 2 s now resizes the offscreen window by 1 px and back, which brings frames back within ~150 ms, and the output stays byte-identical.
 
 ### Other
 

@@ -169,6 +169,9 @@ function smoke(tarball) {
   // Install the tarball like a user would, in an empty project, then setup + render through the
   // installed bin (shebang, executable bit and the files list all have to be right for this to work).
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-release-'));
+  // Keep the throwaway install's setup state (one file per install folder) out of the user's state folder.
+  const stateDir = path.join(dir, 'state');
+  const env = { ...process.env, XDG_STATE_HOME: stateDir, ...(process.platform === 'win32' ? { LOCALAPPDATA: stateDir } : {}) };
   try {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'release-smoke', private: true }));
     const inst = run(NPM, ['install', '--no-audit', '--no-fund', tarball], { cwd: dir });
@@ -176,11 +179,11 @@ function smoke(tarball) {
     log(true, 'tarball installs into an empty project');
 
     const bin = path.join(dir, 'node_modules', '.bin', process.platform === 'win32' ? 'seek2mp4.cmd' : 'seek2mp4');
-    const v = run(bin, ['--version'], { cwd: dir });
+    const v = run(bin, ['--version'], { cwd: dir, env });
     if (v.status !== 0 || v.stdout.trim() !== version) fail(`installed bin --version printed "${v.stdout.trim()}" (exit ${v.status}), expected ${version}`);
     log(true, `installed bin reports ${version}`);
 
-    const setup = run(bin, ['setup', '--json'], { cwd: dir });
+    const setup = run(bin, ['setup', '--json'], { cwd: dir, env });
     let report;
     try { report = JSON.parse(setup.stdout); } catch { fail(`setup --json printed no JSON (exit ${setup.status}): ${(setup.stderr || '').slice(-1500)}`); }
     const bad = report.checks.filter((c) => c.status === 'fail');
@@ -189,7 +192,7 @@ function smoke(tarball) {
 
     const entry = path.join(dir, 'node_modules', 'seek2mp4', 'examples', 'dom-motion.html');
     const out = path.join(dir, 'smoke.mp4');
-    const r = run(bin, ['render', entry, '-o', out, '--width', '540', '--height', '960', '--fps', '30', '--duration', '1'], { cwd: dir });
+    const r = run(bin, ['render', entry, '-o', out, '--width', '540', '--height', '960', '--fps', '30', '--duration', '1'], { cwd: dir, env });
     if (r.status !== 0) fail(`render failed (exit ${r.status}): ${(r.stderr || '').slice(-1500)}`);
     const ffmpeg = report.checks.find((c) => c.id === 'ffmpeg')?.detail?.split('\n')[0];
     const ffprobe = ffmpeg && fs.existsSync(ffmpeg) ? path.join(path.dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe') : 'ffprobe';
