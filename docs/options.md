@@ -12,8 +12,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `output` | `-o, --output` | *(required)* | Output `.mp4` path, or `-` (CLI) to stream live fMP4 to stdout |
 | `width` | `--width` | *(required)* | Frame width in pixels (even integer) |
 | `height` | `--height` | *(required)* | Frame height in pixels (even integer) |
-| `fps` | `--fps` | *(required)* | Frames per second (`> 0`) |
-| `duration` | `--duration` | *(required)* | Duration in seconds (`> 0`) |
+| `fps` | `--fps` | *(required)* | Frames per second (`> 0`). The CLI reads it from `window.__fx` when left out |
+| `duration` | `--duration` | *(required)* | Duration in seconds (`> 0`). The CLI reads it from the page's `window.__fx` when the flag is left out; the library API needs it, or call `probePage()` |
 | `format` | `--format` | `'mp4'` | `'mp4'` (`+faststart`) or `'fmp4'` (fragmented MP4) |
 | `chunkFrames` | `--chunk-frames` | `15` (streams) | CMAF chunk size in frames for live fMP4 (`0` = one chunk per segment) |
 | — | `--daemon` | off | Render through the warm background daemon ([features](features.md#warm-renderer-and-daemon)) |
@@ -25,8 +25,9 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `compositeTransforms` | `--no-composite-transforms` / `--composite-transforms` | **on** (`true`) | Automatically add `will-change: transform` to JS-animated elements (inline `style.transform !== 'none'`) so Chromium composites cached GPU tiles instead of re-rasterizing every frame (~3.2× faster on `motion-dom`, ~1.5× on `effects`, lower peak VRAM). Guards skip/demote elements scaled `>1.25×`, `<0.5×`, zoomed `>1.25×` above promoted scale (keeping promotion for smooth-only empty gradient/shadow/blur layers while still demoting text, images, borders, and child subtrees; opt-out via `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0`), 3D `perspective`/`preserve-3d`/`rotateX`/`rotateY`/`rotate3d`, and cap total promoted layer area (32 Mpx/worker) to protect VRAM. Pass `--no-composite-transforms` (`compositeTransforms: false`) to disable and force per-frame DOM re-rasterization |
 | `workers` | `--workers` | auto | Parallel workers. Hardware default uses `min(physicalCores - 1, floor((vramMiB * 0.8 - 1024) / 700), max(4, nvencEngines * 4))`, floored to `max(2, nvencEngines)` where hardware allows and clamped to `<= segments` (e.g. 6C/6 GB/1 NVENC → 4; 16C/24 GB/2 NVENC → 8; 4C/4 GB/1 NVENC → 3), falling back to `floor(logicalCores / 2)`. For one-shot `render()` when `--workers` is omitted (not `createRenderer()` / `--daemon`), short clips cap workers to avoid multi-process driver-init serialization: `<= 4 s → 1`, `<= 8 s → 2`, else the hardware default (opt-out: `SEEK2MP4_DURATION_WORKER_CAP=0`) |
 | `segmentSeconds` | `--segment-seconds` | `2` (CPU backend: by duration and subframes, see [CPU backend](cpu-backend.md)) | Segment length in seconds, or `'auto'`: split MP4 file renders evenly across workers (frame counts differ by at most 1); live streams keep 2 s |
-| `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, `'hyperframes'` or `'virtual-time'` ([pages](pages.md#pages-without-windowseek)) |
-| `allowStatic` | `--allow-static` | `false` | Render a static page even when no `window.seek`, rAF, timer, WAAPI, or `<video>` driver is detected |
+| `query` | `--query` | none | Query string added to the entry URL (`render=1`), local files included; repeat `--query` to add more |
+| `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, `'hyperframes'`, `'fx-bridge'` or `'virtual-time'` ([pages](pages.md#pages-without-windowseek)) |
+| `allowStatic` | `--allow-static` | `false` | Render a static page even when no `window.seek`, rAF, timer, WAAPI, or `<video>` driver is detected, or when virtual time produces identical frames throughout |
 | `remotion` | `--composition`, `--props` | — | Remotion bundles: `{ composition, props }`. `--props` takes JSON or a `.json` file ([pages](pages.md#remotion)) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'`, `'amf'` or `'x264'` |
 | `preset` | `--preset` | `'balanced'` | `'fast'` (NVENC P1, OFA fast / QSV `veryfast` / AMF `speed`), `'balanced'` (P2 + AQ / `medium` / `balanced`), `'quality'` (P6 + AQ / `veryslow` / `quality`) |

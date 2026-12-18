@@ -21,6 +21,7 @@
 
 With the default `--seek auto`, seek2mp4 adapts, in this order:
 
+- a `window.__fx` bridge ([player pages](#player-pages-windowfx));
 - a Remotion bundle, or a page exposing `window.remotion_setFrame(frame)` ([Remotion](#remotion));
 - HyperFrames: `window.__hf.seek` / `window.seekTo`, or a composition's `window.__timelines` ([HyperFrames](#hyperframes));
 - virtual time, if the page calls `requestAnimationFrame`, `setTimeout`, or `setInterval` ([virtual time](#pages-without-windowseek-virtual-time));
@@ -28,7 +29,19 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 - CSS / Web Animations (WAAPI), honoring `playbackRate` (including negative rates / `reverse()`), `startTime`, and `delay`, while leaving scroll-driven (`ScrollTimeline` / `ViewTimeline`) animations driven by scroll position;
 - SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`), including standalone SMIL pages, nested `<svg>` roots, and dynamically inserted `<svg>` elements.
 
-A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|virtual-time`.
+A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|fx-bridge|virtual-time`.
+
+### Player pages (`window.__fx`)
+
+Some pages are players: a `requestAnimationFrame` loop that only moves time while playing, with play/pause controls. Virtual time cannot drive them, since nothing plays during a render. A player can publish a bridge:
+
+```js
+window.__fx = { bridge: 1, ready: false, duration: 24, fps: 60 };        // while loading
+// after async init (fonts, assets):
+window.__fx = { bridge: 1, ready: true, duration: 24, fps: 60, seek: setT, play, pause };
+```
+
+With `--seek auto` (or `--seek fx-bridge`), seek2mp4 waits until `__fx.ready === true`, like it waits for `window.ready` (timers run, the page clock stays at 0, bounded by `--load-timeout`), then renders each frame through `__fx.seek(t)`. `seek` must be a pure function of `t`, as for `window.seek`. The CLI takes `--duration` and `--fps` from `__fx` when they are left out (one extra page load). `--query render=1` adds a query string to the entry URL, local files included, for pages that hide their dev UI in render mode.
 
 ### Pages without `window.seek` (virtual time)
 
@@ -65,6 +78,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 **Fail-loud and `--allow-static`:**
 - Uncaught JS errors and unhandled promise rejections are captured from line 1. If a page throws before starting any animation, render fails immediately (< 2 s) with the error message and source location.
 - If a page has no `window.seek`, no rAF/timers, no WAAPI, and no `<video>`, render fails loudly with the detected signals. Pass `--allow-static` (or `allowStatic: true`) to render a static page intentionally.
+- If virtual time drives the page but every frame comes out identical (for example a player that waits for play), the render fails with `STATIC_OUTPUT` and writes no file: expose `window.seek(t)` or a `window.__fx` bridge, or pass `--allow-static` if a still video is intended. The check hashes every source frame before encoding, so a page that starts moving late is not affected. It runs on the ffmpeg encode path (CPU backend, QSV, AMF, libx264), not yet on Windows Direct NVENC.
 
 ### Remotion
 
