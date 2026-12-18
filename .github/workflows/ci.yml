@@ -1,0 +1,47 @@
+name: CI
+
+# Linux runners have no GPU, so this covers the portable CPU backend and everything that does
+# not need Direct3D 11. Tests of the Windows GPU path skip here with a reason; run them on a
+# Windows machine with an NVIDIA GPU (npm test).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.12.0 is the minimum in package.json "engines"; 22 is the current 22.x.
+        node: ['22.12.0', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: System packages (ffmpeg, Chromium libraries)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2
+      - run: npm ci
+      - run: npm run build
+      - name: seek2mp4 setup
+        run: node dist/cli.js setup
+      - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
+        run: node bench/ai-pages/setup.mjs
+      - name: Tests
+        run: node --test "test/*.test.mjs"

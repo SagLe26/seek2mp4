@@ -1,0 +1,60 @@
+# Releasing
+
+Releases are automatic. A push to `main` whose `package.json` version is not on npm yet is tested, checked, published to npm and tagged, with a GitHub release. Nobody runs `npm publish` by hand.
+
+## Steps
+
+1. Bump the version in `package.json` and `package-lock.json`, without a git tag:
+
+   ```bash
+   npm version 0.2.1 --no-git-tag-version
+   ```
+
+2. Add a `## 0.2.1 - YYYY-MM-DD` section at the top of [`CHANGELOG.md`](../CHANGELOG.md). The release fails without it, and the section becomes the GitHub release notes.
+3. Check locally (optional; CI runs the same):
+
+   ```bash
+   node bench/ai-pages/setup.mjs   # once: pinned libraries one test renders
+   npm test
+   node scripts/release-check.mjs verify
+   ```
+
+4. Merge to `main`. The [Release workflow](../.github/workflows/release.yml) does the rest.
+
+A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm dist-tag `next` and marked as a pre-release on GitHub, so `npx seek2mp4` keeps installing the latest stable version.
+
+## What the workflow checks
+
+| Job | What it does | Stops the release when |
+| --- | --- | --- |
+| `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); or tag `v<version>` exists on another commit |
+| `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite | Any test fails. Windows GPU tests skip on Linux with a reason |
+| `publish` | `release-check.mjs verify`, then `npm publish --provenance` | Version, lockfile or CHANGELOG disagree; `package.json` has an `os`/`cpu` restriction; the tarball misses a runtime file or ships `src/`, `test/`, `docs/` or secret-shaped files; the tarball, installed into an empty project, fails `--version`, `setup --json` or a 1 s render (checked with ffprobe: h264, 540x960, 30 frames) |
+| `github-release` | Creates tag `v<version>` on the published commit and the GitHub release from the CHANGELOG section | — |
+
+Each run decides publishing and tagging separately. If a run publishes but fails before tagging, the next run (push or **Run workflow**) sees the version on npm without a tag and tags the commit npm recorded as `gitHead`.
+
+## One-time setup: npm trusted publishing
+
+The workflow signs in to npm with GitHub's OIDC token (trusted publishing), so no npm token is stored in the repository. npm has to trust the workflow once:
+
+1. Sign in to npmjs.com as a maintainer of `seek2mp4`.
+2. Open **Packages**, `seek2mp4`, **Settings**, **Trusted publishing**, **Add trusted publisher**, and choose **GitHub Actions**.
+3. Fill in, exactly (the fields are case-sensitive):
+   - Organization or user: `TongDucThanhNam`
+   - Repository: `seek2mp4`
+   - Workflow filename: `release.yml` (the file name only, not the path)
+   - Environment name: leave empty
+   - Allowed actions: allow `npm publish`
+4. Save, then within 2 days open **Actions**, **Release**, **Run workflow** on `main`. npm expires a trusted publisher whose first publish does not happen within 2 days.
+5. Optional: under **Settings**, **Publishing access**, choose **Require two-factor authentication and disallow tokens**. Trusted publishing keeps working; leaked tokens can no longer publish.
+
+npm only checks this configuration at publish time. If it is missing or wrong, the `Publish` step fails with `ENEEDAUTH` and nothing is published. Trusted publishing needs npm 11.5.1+ and Node.js 22.14+; the workflow installs both. Provenance (the "Built and signed on GitHub Actions" badge on npm) comes with it, since the repository is public; it needs `repository.url` in `package.json` to match the GitHub repository exactly.
+
+## Not covered by CI
+
+GitHub's runners have no GPU. These are checked by hand before a release that touches them:
+
+- The Windows GPU path (D3D11 capture, NVENC, NVOF): `npm test` on Windows with an NVIDIA GPU.
+- Colab: `scripts/colab-bench.py` on a CPU and a T4 runtime ([cpu-backend.md](cpu-backend.md#colab-what-to-expect)).
+- macOS: not tested yet.

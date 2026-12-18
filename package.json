@@ -1,6 +1,6 @@
 {
   "name": "seek2mp4",
-  "version": "0.1.22",
+  "version": "0.2.0",
   "description": "Deterministic HTML-to-MP4 renderer: Electron offscreen GPU capture, native D3D11 motion blur and direct NVENC encoding on Windows, with a portable CPU backend for Linux, macOS and cloud notebooks.",
   "type": "module",
   "license": "Apache-2.0",

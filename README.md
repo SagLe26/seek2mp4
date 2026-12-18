@@ -27,8 +27,8 @@ Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check 
 and before running any fix it lists, tell me what it changes and what I give up. Then run
 `npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
 ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled. On Linux
-or macOS, if npm refuses seek2mp4 0.1.3 for the platform, use `npx -y github:TongDucThanhNam/seek2mp4`
-instead of `npx -y seek2mp4`.
+or macOS, if npx fails with EBADPLATFORM (npm still serves 0.1.3), use
+`npx -y github:TongDucThanhNam/seek2mp4` instead of `npx -y seek2mp4`.
 ```
 
 `setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. On Linux and macOS, `setup` reports the CPU backend as a warning, which is expected, and if Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
@@ -48,16 +48,16 @@ Linux (Debian/Ubuntu; on Ubuntu 24.04 use `libgtk-3-0t64 libasound2t64`):
 
 ```bash
 sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
-npx -y github:TongDucThanhNam/seek2mp4 setup
+npx -y seek2mp4 setup
 ```
 
 Google Colab (a notebook cell; the runtime already has Node.js 22, ffmpeg and Chromium's libraries, so this is all, about 30 s):
 
 ```bash
-!npx -y github:TongDucThanhNam/seek2mp4 setup
+!npx -y seek2mp4 setup
 ```
 
-Linux, macOS and Colab need a version newer than 0.1.3, the one on npm today (it installs on Windows only). Until the next npm release, install from GitHub: write `npx -y github:TongDucThanhNam/seek2mp4` wherever these docs write `npx -y seek2mp4`.
+Linux, macOS and Colab need seek2mp4 0.2.0 or newer (0.1.3 and older install on Windows only). If `npx -y seek2mp4` fails there with `EBADPLATFORM`, npm does not have 0.2.0 yet: use `npx -y github:TongDucThanhNam/seek2mp4` instead.
 
 Save this as `page.html`:
 
@@ -125,6 +125,7 @@ Default worker count scales automatically from physical CPU cores, dedicated GPU
 | [API](docs/api.md) | `render()`, `createRenderer()`, `renderStream()` |
 | [Features](docs/features.md) | Motion blur, atlas, `--nvof`, audio, streaming, daemon, limitations |
 | [CPU backend](docs/cpu-backend.md) | Linux, macOS, cloud and Colab: install, speed, differences from the GPU path |
+| [Releasing](docs/releasing.md) | How versions reach npm: the release workflow and its checks |
 | [Benchmarks](docs/benchmarks.md) | Current numbers, history, comparison with Playwright |
 | [Architecture](docs/architecture.md) and [internals](docs/internals.md) | How the pipeline works |
 | [Performance research](docs/PERFORMANCE-RESEARCH.md) | How every bottleneck was found and fixed (Vietnamese) |

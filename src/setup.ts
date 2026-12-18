@@ -451,7 +451,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       checks.push(backend === 'cpu'
         ? {
             id: 'gpu', status: 'warn',
-            summary: `Portable CPU backend: CPU compositing, WebGL on ${renderer}`,
+            summary: `Portable CPU backend: CPU compositing, WebGL on ${cpuWebglKey ? renderer : 'SwiftShader (software)'}`,
             detail: process.platform === 'win32'
               ? 'SEEK2MP4_BACKEND=cpu is set. Unset it to use the Direct3D 11 GPU path, which is several times faster.'
               : (cpuWebglKey

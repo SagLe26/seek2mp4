@@ -16,7 +16,7 @@ You do not choose anything: `setup` and `render` work the same everywhere. `setu
 ```text
   ok    Node.js 22.23.5
   ok    Electron runtime downloaded
-  warn  Portable CPU backend: CPU (Chromium software compositor, SwiftShader WebGL)
+  warn  Portable CPU backend: CPU compositing, WebGL on SwiftShader (software)
   ok    ffmpeg 6.1.1-3ubuntu5
         encoders: h264_nvenc no, h264_qsv no, h264_amf no, libx264 yes
   ok    Rendered a 1 s self-test in 1.85 s (x264)
@@ -27,16 +27,16 @@ You do not choose anything: `setup` and `render` work the same everywhere. `setu
 ```bash
 # Debian/Ubuntu: Node.js 22.12+, ffmpeg, and the libraries Chromium links against
 sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
-npx -y github:TongDucThanhNam/seek2mp4 setup
-npx -y github:TongDucThanhNam/seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3
+npx -y seek2mp4 setup
+npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3
 ```
 
-Linux, macOS and Colab need a version newer than 0.1.3, the one on npm today (it installs on Windows only). Until the next npm release, install from GitHub: write `npx -y github:TongDucThanhNam/seek2mp4` wherever these docs write `npx -y seek2mp4`.
+Linux, macOS and Colab need seek2mp4 0.2.0 or newer (0.1.3 and older install on Windows only). If `npx -y seek2mp4` fails there with `EBADPLATFORM`, npm does not have 0.2.0 yet: use `npx -y github:TongDucThanhNam/seek2mp4` instead.
 
 - No display server is needed: Electron runs with Ozone's headless platform.
 - Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. The pages you render are your own content; do not point it at untrusted URLs as root.
 - Ubuntu 24.04 renamed some packages: use `libgtk-3-0t64 libasound2t64` there. If Electron cannot start because a `.so` is missing, `setup` prints the exact `apt-get` command.
-- On Colab nothing needs installing: one cell `!npx -y github:TongDucThanhNam/seek2mp4 setup` passes on the CPU and T4 runtimes (checked in December 2026). See [Colab: what to expect](#colab-what-to-expect).
+- On Colab nothing needs installing: one cell `!npx -y seek2mp4 setup` passes on the CPU and T4 runtimes (checked in December 2026). See [Colab: what to expect](#colab-what-to-expect).
 
 ## Speed
 

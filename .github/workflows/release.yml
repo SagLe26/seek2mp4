@@ -1,0 +1,98 @@
+name: Release
+
+# Publishes to npm and creates the GitHub release when main has a package.json version that is
+# not on npm yet. To release: bump "version" in package.json and package-lock.json, add a
+# "## <version>" section to CHANGELOG.md, merge to main. Nothing else is manual.
+#
+# npm authentication uses trusted publishing (OIDC), so no npm token is stored in GitHub. It has
+# to be enabled once on npmjs.com (Settings > Trusted publishing > GitHub Actions: TongDucThanhNam,
+# seek2mp4, release.yml, no environment, allow npm publish). See docs/releasing.md.
+on:
+  push:
+    branches: [main]
+    paths: [package.json, package-lock.json, CHANGELOG.md, .github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+      target: ${{ steps.plan.outputs.target }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: plan
+        run: node scripts/release-check.mjs plan
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: System packages (ffmpeg, Chromium libraries)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2
+      - name: npm with trusted publishing (npm 11.5.1+; setup-node gives Node 22.14+)
+        run: npm install -g npm@^11.5.1
+      - run: npm ci
+      - name: Release checks (metadata, tarball contents, install + setup + render from the tarball)
+        run: node scripts/release-check.mjs verify
+      - name: Publish
+        env:
+          DIST_TAG: ${{ needs.plan.outputs.prerelease == 'true' && 'next' || 'latest' }}
+        run: npm publish --provenance --access public --tag "$DIST_TAG"
+
+  github-release:
+    needs: [plan, test, publish]
+    # Also runs when publish was skipped because the version is already on npm but has no tag yet
+    # (a run that failed after publishing): it then tags the commit npm recorded (gitHead).
+    if: >-
+      always() && needs.plan.outputs.tag == 'true' && needs.plan.outputs.target != '' &&
+      (needs.publish.result == 'success' || (needs.plan.outputs.publish == 'false' && needs.publish.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node scripts/release-check.mjs notes "$RUNNER_TEMP/notes.md"
+      - name: Tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "v$VERSION" --target "$TARGET" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
