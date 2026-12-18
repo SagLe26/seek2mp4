@@ -20,7 +20,9 @@ Paste this into Claude Code, Codex, Cursor or any coding agent running on the ma
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
 and before running any fix it lists, tell me what it changes and what I give up. Then run
 `npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
-ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
+ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled. On Linux
+or macOS, if npm refuses seek2mp4 0.1.3 for the platform, use `npx -y github:TongDucThanhNam/seek2mp4`
+instead of `npx -y seek2mp4`.
 ```
 
 ## Install by hand

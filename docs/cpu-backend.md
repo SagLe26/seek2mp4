@@ -27,14 +27,16 @@ You do not choose anything: `setup` and `render` work the same everywhere. `setu
 ```bash
 # Debian/Ubuntu: Node.js 22.12+, ffmpeg, and the libraries Chromium links against
 sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
-npx -y seek2mp4 setup
-npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3
+npx -y github:TongDucThanhNam/seek2mp4 setup
+npx -y github:TongDucThanhNam/seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3
 ```
+
+Linux, macOS and Colab need a version newer than 0.1.3, the one on npm today (it installs on Windows only). Until the next npm release, install from GitHub: write `npx -y github:TongDucThanhNam/seek2mp4` wherever these docs write `npx -y seek2mp4`.
 
 - No display server is needed: Electron runs with Ozone's headless platform.
 - Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. The pages you render are your own content; do not point it at untrusted URLs as root.
 - Ubuntu 24.04 renamed some packages: use `libgtk-3-0t64 libasound2t64` there. If Electron cannot start because a `.so` is missing, `setup` prints the exact `apt-get` command.
-- On Colab, drop `sudo` and prefix shell commands with `!`. See [Colab: what to expect](#colab-what-to-expect) for the CPU and GPU runtimes.
+- On Colab nothing needs installing: one cell `!npx -y github:TongDucThanhNam/seek2mp4 setup` passes on the CPU and T4 runtimes (checked in December 2026). See [Colab: what to expect](#colab-what-to-expect).
 
 ## Speed
 
@@ -71,25 +73,42 @@ Tried and rejected, with the measurement: cropping the frame into strips under t
 
 ## Colab: what to expect
 
-`[Unverified]` Nothing in this section has run on Colab yet. The numbers are estimates from the 4-core VM above and from a 2-core simulation (`taskset -c 0,1`) with an ffmpeg wrapper that stands in for a hardware encoder.
+Measured on Google Colab in December 2026 (runtime image `20261216`, Ubuntu 24.04, Node.js 22.23 and ffmpeg 6.1 preinstalled), 1080x1920 at 60 fps, default options, through [colab-cli](https://github.com/googlecolab/google-colab-cli) over `colab ssh`:
 
-| | CPU runtime | GPU runtime, T4 or L4 | GPU runtime, A100 |
-| --- | --- | --- | --- |
-| Capture (Chromium compositing) | CPU | CPU (no Direct3D on Linux) | CPU |
-| WebGL | SwiftShader | SwiftShader: the GPU is not used for the page | SwiftShader |
-| Encoder `setup` should pick | libx264 | `h264_nvenc` through ffmpeg, if ffmpeg was built with NVENC and the runtime exposes `libnvidia-encode` | libx264: the A100 has no NVENC |
-| Default workers, 2 vCPU | 1 | 2 | 1 |
-| 6 s 1080x1920@60, no blur (estimate) | ~11-17 s | ~1.5x faster than the CPU runtime | same as the CPU runtime |
-| Speed-up over Playwright on the same runtime | ~1.5x | ~2x or more (Playwright would still pay libx264) | ~1.5x |
+| | CPU runtime | T4 runtime |
+| --- | --- | --- |
+| Machine | 2 vCPU = 1 Xeon core at 2.2 GHz with 2 hyperthreads (AVX2), 12 GB | 2 vCPU = 1 Xeon core at 2.0 GHz with 2 hyperthreads (AVX-512), 12 GB, Tesla T4, driver 580 |
+| `setup` | passes as is: no package to install | passes as is; detects NVENC and NVIDIA WebGL |
+| Encoder | libx264, 1 worker | `h264_nvenc` through ffmpeg, 2 workers |
+| WebGL | SwiftShader | the T4, for pages that use WebGL ([below](#nvidia-webgl-on-linux)) |
+| `dom-motion` 6 s | 24-31 s (Playwright with 4 browsers: 45-49 s, 1.7x) | 15-17 s (Playwright: 34-36 s, 2.2x) |
+| `dom-motion` 2 s, `--subframes 8` | 35-38 s (Playwright: 100 s, 2.7x) | |
+| `bench/pages/webgl.html` 4 s | | 18-19 s (SwiftShader: 298 s; Playwright: 269 s) |
+| three.js page 4 s | | 18 s (SwiftShader: 63 s) |
+| PixiJS page 4 s | | 18 s (SwiftShader: 69 s) |
 
-Why these guesses:
+What decides the speed there:
 
-- **Cores, not the GPU, decide speed.** A free Colab runtime has 2 vCPU, usually two hyperthreads of one physical core. On the 4-core VM the CPU path spends ~48 ms of CPU per frame, of which ~14 ms is libx264. A 6 s clip on 2 dedicated cores took 8.5 s; two hyperthreads of a slower server core should take longer.
-- **What NVENC changes.** NVENC removes the ~14 ms of x264 per frame and frees the core that seek2mp4 otherwise leaves for it, so capture gets every core. In the 2-core simulation, 2 workers with a near-free encoder took 5.7-6.5 s against 9.2-9.7 s for x264 with 1 worker. Moving YUV to the GPU costs ~3 MB per frame over PCIe, which is negligible.
-- **What NVENC does not change.** Capture stays on the CPU because the zero-copy path is built on D3D11 shared textures. A page that is heavy on WebGL or Three.js stays slow on a GPU runtime.
-- **When the encoder probe fails.** `setup` test-encodes with each hardware encoder and uses libx264 when that fails, so a missing driver library costs speed but does not break rendering. The result is cached per ffmpeg binary and per `/dev/nvidiactl`, so switching between a CPU and a GPU runtime probes again.
+- **One physical core.** Both runtimes are CPU-bound with a single worker (96-98% busy); a second worker or other segment lengths change nothing, and runs vary by about ±15% from one to the next. Per frame, libx264 costs ~50 ms of CPU, Electron's two frame copies ~40 ms (half of it kernel time: a page fault costs ~3 µs on these VMs) and the compositor ~15 ms.
+- **What the T4 adds.** NVENC takes libx264 off the CPU (CPU runtime 24-31 s, T4 15-17 s for the same clip). Capture stays on the CPU, because the zero-copy path is built on Direct3D 11, which Linux does not have.
+- **WebGL pages.** On the T4 runtime WebGL runs on the GPU, 3.5x to 16x faster than SwiftShader. On the CPU runtime it stays on SwiftShader: keep WebGL pages short there, or use a T4 runtime.
+- **A100.** It has no NVENC, so a render encodes with libx264 like the CPU runtime `[Unverified: not run]`.
+- **Not available on Colab:** transparent huge pages are read-only (`/sys` is mounted read-only), so the tip in [Where the time goes](#where-the-time-goes) does not apply.
 
-To measure instead of guess, [`scripts/colab-bench.py`](../scripts/colab-bench.py) installs everything on a fresh runtime, runs `setup --json`, and times seek2mp4 against Playwright screenshots into ffmpeg on the same runtime. With [colab-cli](https://github.com/googlecolab/google-colab-cli) (Linux or macOS; on Windows use WSL):
+## NVIDIA WebGL on Linux
+
+On Linux with an NVIDIA driver (Colab T4 or L4, a cloud VM, the NVIDIA container runtime), `setup` tries WebGL on the GPU through ANGLE's EGL backend and keeps it only when a test page really gets a hardware renderer:
+
+```text
+  warn  Portable CPU backend: CPU compositing, WebGL on ANGLE (NVIDIA Corporation, Tesla T4/PCIe/SSE2, OpenGL ES 3.2)
+```
+
+- seek2mp4 finds `libEGL_nvidia.so.0` in the usual driver folders (`/usr/lib64-nvidia` on Colab, `/usr/local/nvidia/lib64`, the multiarch folder), adds that folder to the library path of its own Electron processes, and writes a glvnd vendor file to the temp folder when the image does not register the driver (Colab registers only Mesa). Nothing on the machine changes.
+- A render uses it when the page uses WebGL: its HTML or a local script it loads (through `<script src>` and imports) mentions WebGL, three.js, PixiJS, Babylon.js, regl or twgl. Other pages keep SwiftShader, which was faster for them (`dom-motion` 15 s against 23-25 s), so their output does not change at all.
+- Chromium still composites in software. With GPU compositing as well, `dom-motion` was faster still (2 s clip: 4.9 s against 7.3 s), but a WebGL canvas was missing from about 4% of frames on the T4, at every paint rate, with `preserveDrawingBuffer` and with one frame in flight. With software compositing every run gave the same bytes, across runs and worker counts.
+- `SEEK2MP4_CPU_WEBGL=nvidia` forces it for every page (also for a warm renderer created without an `entry`), `SEEK2MP4_CPU_WEBGL=swiftshader` turns it off. A driver update is detected by the driver library's path, size and date, and `setup` checks again.
+
+To measure your own runtime, [`scripts/colab-bench.py`](../scripts/colab-bench.py) installs everything on a fresh runtime, runs `setup --json`, and times seek2mp4 against Playwright screenshots into ffmpeg on the same runtime. With [colab-cli](https://github.com/googlecolab/google-colab-cli) (Linux or macOS; on Windows use WSL):
 
 ```bash
 uv tool install google-colab-cli          # or: pip install google-colab-cli
@@ -100,7 +119,7 @@ colab run --timeout 0 --gpu T4 colab-bench.py > colab-t4.txt
 
 Each run takes about 5-10 minutes and ends with a JSON result between `BEGIN-RESULT` and `END-RESULT`. On a GPU runtime it also times `--encoder x264`, which shows what NVENC adds. `colab run` releases the runtime when the script ends.
 
-Checks once you are on Colab: `node -v` must print 22.12 or newer (Colab's preinstalled Node is usually older), and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
+Checks on another Linux machine: `node -v` must print 22.12 or newer, and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
 
 ## What is different on the CPU backend
 
@@ -112,7 +131,7 @@ Checks once you are on Colab: `node -v` must print 22.12 or newer (Colab's prein
 | x264 preset for `--preset fast / balanced / quality` | medium for all | superfast / veryfast / medium | x264 is the bottleneck on CPU; `veryfast` is 2.85x faster at ~3 dB lower PSNR (52.4 vs 55.5 dB on `dom-motion` at default quality). Pass `--preset quality` for the GPU-path quality |
 | Default segment length | per worker count | `duration / 6` (no blur) or `duration / 12` (blur), 0.25–2 s | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
 | Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 and no blur; `cores` with blur or with a hardware encoder through ffmpeg (`h264_nvenc`, QSV, AMF); at most 8 | Only libx264 needs a core of its own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
-| WebGL | hardware | SwiftShader (software) | Heavy WebGL/Three.js pages are much slower |
+| WebGL | hardware | SwiftShader (software); the GPU on Linux with an NVIDIA driver | Heavy WebGL/Three.js pages are much slower on SwiftShader |
 | `<video>` colour | exact BT.709 | blue-difference chroma ~4.6% weaker | Chromium's software YUV→RGB conversion; Playwright on the same machine shows the same shift. Frame timing is unaffected |
 
 ## Determinism
@@ -125,6 +144,7 @@ Output is byte-identical across runs and across worker counts on the same machin
 | --- | --- |
 | `SEEK2MP4_BACKEND=cpu` | Use the CPU backend on Windows too (for comparisons, or a GPU driver that will not start). Other values (`native`, `webgl`) choose the accumulator of the GPU backend and are ignored elsewhere |
 | `SEEK2MP4_CPU_WASM=0` | Use the JavaScript kernels instead of WASM SIMD (about 3x slower YUV conversion; same bytes) |
+| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | Linux with an NVIDIA driver: run WebGL on the GPU for every page, or never ([NVIDIA WebGL on Linux](#nvidia-webgl-on-linux)) |
 
 ## How it works
 

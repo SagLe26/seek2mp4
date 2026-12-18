@@ -1346,6 +1346,37 @@ Giờ chỉ chừa nhân khi `encoder === 'x264'` và không blur. Trên VM 4 nh
 - **Một lần chẩn đoán sai đáng nhớ:** có lúc Electron treo mà không chạy JS, trông như lỗi watchdog hoặc tiến trình mồ côi. Thực ra nguyên nhân là lệnh `sed` theo số dòng khi instrument đã nhân đôi dòng `wc.on('paint'` trong `worker.cjs` và gây lỗi cú pháp. Bản sửa deadline 5 s đã bị bỏ vì lỗi đó không có thật. Từ đó instrument chỉ làm bằng thay chuỗi duy nhất, hoặc bằng code được gate qua biến môi trường.
 - **Kết luận:** trên máy CPU, engine đã gần chạm trần. Muốn nhanh thêm đáng kể chỉ còn hai cách. Một là bỏ hai copy trong Electron, việc này cần vá Electron (mục 8). Hai là đánh đổi chất lượng encode.
 
+### Vòng 51 — Colab thật qua `colab ssh`: runtime CPU và T4, WebGL trên GPU NVIDIA (`f81ca90`)
+
+- **Bối cảnh:** đo trên Colab thật (image `20261216`) bằng colab-cli 0.8.1, đăng nhập tài khoản tạm, chạy job nền qua `colab ssh` (`nohup setsid`) vì `colab exec` mất kết nối khi job dài. Hai runtime:
+  - CPU: 2 vCPU = 1 nhân Xeon 2,2 GHz có HT (AVX2), 12,7 GB.
+  - T4: 2 vCPU = 1 nhân Xeon 2,0 GHz có HT (AVX-512), Tesla T4, driver 580; `h264_nvenc` của ffmpeg chạy được vì `libnvidia-encode` nằm ở `/usr/lib64-nvidia`.
+  - Cả hai có sẵn Node 22.23 và ffmpeg 6.1, nên dự đoán ở vòng 50 rằng "Node trên Colab quá cũ" là sai. `npx -y github:TongDucThanhNam/seek2mp4 setup` pass trong 30 s mà không cần `apt`.
+- **Số đo chính** (1080×1920@60, mặc định, so với Playwright 4 trình duyệt + libx264 trên cùng runtime):
+
+| Trang | Runtime CPU | T4 | Playwright |
+| --- | --- | --- | --- |
+| `dom-motion` 6 s | 24–31 s (TB 28,2) | 15–17 s | CPU 45–49 s (1,7×); T4 34–36 s (2,2×) |
+| `dom-motion` 2 s `sub8` | 35–38 s | | CPU 100 s (2,7×) |
+| `webgl.html` 4 s | | 18–19 s (SwiftShader: 298 s) | T4 269 s (14×) |
+| three.js 4 s | | 18 s (SwiftShader: 63 s) | baseline lỗi: trang gán `seek` sau khi bundle tải |
+| PixiJS 4 s | | 18 s (SwiftShader: 69 s) | |
+
+- **Máy bão hoà với 1 worker** (96–98% bận). 2 worker hoặc đổi độ dài segment không nhanh hơn; nhiễu giữa các lần chạy khoảng ±15%, nên mọi A/B phải xen kẽ và lặp lại.
+- **CPU mỗi frame, runtime CPU:** x264 ~50 ms, tiến trình browser Electron ~40 ms (một nửa là sys: page fault ~3 µs mỗi cái, ~4.480 fault/frame), GPU process ~15 ms. Trên T4, NVENC gỡ phần x264 nên clip 6 s từ ~28 s xuống ~16 s.
+- **WebGL trên GPU NVIDIA (đã sửa, `f81ca90`):** Chromium trên Linux không tự dùng GPU NVIDIA trong container Colab vì glvnd chỉ đăng ký Mesa (`50_mesa.json`) và driver nằm ngoài đường dẫn thư viện. Cách làm: ANGLE `--use-angle=gl-egl`, thêm `/usr/lib64-nvidia` vào `LD_LIBRARY_PATH` của tiến trình Electron, và viết file vendor glvnd `10_nvidia.json` vào thư mục tạm rồi trỏ `__EGL_VENDOR_LIBRARY_FILENAMES` vào đó. Không sửa gì trên máy.
+  - Ba chế độ đã đo:
+
+| Chế độ | `dom` 2 s | `webgl` | Tất định |
+| --- | --- | --- | --- |
+| SwiftShader + compositor phần mềm (mặc định cũ) | 7,3 s | 298 s / 4 s | Có |
+| GL đầy đủ (WebGL + compositor trên GPU) | 4,9 s | 9 s / 4 s | **Không**: ~4% frame mất canvas WebGL, md5 khác giữa các lần chạy, PSNR 20–28 dB ở frame hỏng |
+| WebGL trên GPU + `--disable-gpu-compositing` (chọn) | chậm hơn SwiftShader (`dom` 6 s: 23–25 s so với 15 s) | 18 s / 4 s | Có: trùng byte giữa các lần chạy và số worker, 0 frame dưới 35 dB so với SwiftShader |
+
+  - Chế độ được chọn chậm hơn ở trang không WebGL vì thêm một bản copy 8 MB mỗi frame từ GPU về bộ nhớ (fault ở browser tăng gấp đôi, GPU process thêm 1,6 triệu fault). Vì vậy nó chỉ bật khi `setup` đã kiểm chứng renderer phần cứng và trang (HTML hoặc script local nó tải) có dấu hiệu WebGL. Trang không WebGL giữ SwiftShader và cho ra đúng các byte cũ (`dom` md5 `5518e50c`, `canvas` `ca90eaab` trên T4).
+- **Một thay đổi đã gỡ lại:** x264 1 luồng khi máy có ≤ 2 nhân vật lý. Lần đo xen kẽ đầu cho 25,7 s so với 30,8 s, nhưng A/B sạch trên cùng code bằng `SEEK2MP4_X264_THREADS` không cho khác biệt: con số đầu là nhiễu. Đã revert trước khi commit.
+- **Kết luận:** trên Colab tốc độ do một nhân vật lý quyết định. T4 giúp ở hai chỗ: NVENC thay x264, và WebGL chạy trên GPU (3,5–16× so với SwiftShader). Capture vẫn bằng CPU vì đường zero-copy dựa trên D3D11.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1418,6 +1449,12 @@ Giờ chỉ chừa nhân khi `encoder === 'x264'` và không blur. Trên VM 4 nh
 | Tắt lookahead/mbtree của x264 để nhanh hơn | Tổng thể tệ hơn | 50 |
 
 ---
+| Bật Transparent Huge Pages trên Colab | `/sys` mount read-only trong runtime Colab | 51 |
+| Tunable malloc của glibc làm ffmpeg/x264 bớt fault | Không đổi CPU-giây hay wall | 51 |
+| `hwupload_cuda` trước `h264_nvenc` nhanh hơn | Chậm hơn đưa frame thẳng vào `h264_nvenc` | 51 |
+| x264 1 luồng nhanh hơn trên máy 1 nhân vật lý | Giảm CPU-giây của ffmpeg nhưng wall không đổi trong A/B sạch | 51 |
+| Frame WebGL trống trong chế độ GL đầy đủ là do `paintRate` / `preserveDrawingBuffer` / số frame in-flight | Vẫn còn ở paintRate 360/240/120, với `preserveDrawingBuffer`, và với `MAX_IN_FLIGHT=1` (còn 1–2 frame) | 51 |
+| Có GPU NVIDIA thì compositor GPU luôn có lợi | Nhanh hơn nhưng mất tất định; compositor phần mềm + WebGL GPU chậm hơn SwiftShader ở trang không WebGL | 51 |
 
 ## 6. Các thay đổi không làm nhanh hơn
 
@@ -1494,7 +1531,8 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
 | Mở rộng adapter sang build Remotion/Hyperframes thật | Mới có hook cơ bản | Tương thích |
 | Vá Electron cho paint phần mềm không copy (backend CPU, vòng 50) | Electron copy mỗi frame hai lần vào buffer 8 MB mới (~4.400 fault/frame, ~9–10 ms trên ~48 ms CPU). Phương án A: dùng lại bitmap `backing_` (vài dòng). Phương án B: chế độ paint phần mềm cùng hợp đồng với `useSharedTexture` (Buffer view vào pool shared memory + `release()`, ~100–200 dòng). Chưa làm vì phải tự build, phân phối và rebase Electron; nên gửi PR upstream khi có người dùng render số lượng lớn trên CPU | ~20% CPU/frame; không blur từ 1,57× lên ~1,9–2× so với Playwright |
-| Đo backend CPU trên Colab thật (runtime CPU, T4/L4, A100) | Mới có ước lượng và mô phỏng ([cpu-backend.md](cpu-backend.md#colab-what-to-expect)) | Kiểm chứng NVENC qua ffmpeg và số worker mặc định |
+| Đo A100 và L4 trên Colab | Vòng 51 mới đo runtime CPU và T4; A100 không có NVENC | Xác nhận A100 encode bằng libx264 |
+| Compositor GPU tất định trên Linux NVIDIA | Chế độ GL đầy đủ nhanh hơn (`dom` 2 s: 4,9 s so với 7,3 s) nhưng ~4% frame mất canvas WebGL (vòng 51); cần tìm chỗ đua giữa WebGL và compositor trong viz | Trang không WebGL trên T4 nhanh ~1,5× |
 | Capture GPU trên Linux (dmabuf / shared texture + Vulkan/EGL) | Hiện Linux luôn capture bằng CPU kể cả khi có GPU NVIDIA | Mang đường zero-copy sang server Linux có GPU; cần kiểm tra Electron có hỗ trợ OSR shared texture trên Linux không |
 
 Ngoài phạm vi "1 máy": phân tán segment qua nhiều GPU/máy (segment đã độc lập và cho kết quả trùng từng byte), replay display list trên GPU, ghép ở tầng bitstream.

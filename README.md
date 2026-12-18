@@ -14,7 +14,7 @@ Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.see
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 4x Playwright without blur, 12x with 8-subframe blur |
 | Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF) | Several times slower than NVIDIA |
 | Linux, macOS, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.4x faster than Playwright on the same machine |
-| Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg | Faster than the CPU-only runtime; estimated, [not yet tested on Colab](docs/cpu-backend.md#colab-what-to-expect) |
+| Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page ([measured](docs/cpu-backend.md#colab-what-to-expect)) |
 
 Same commands and output format everywhere. The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file.
 
@@ -26,7 +26,9 @@ Paste this into Claude Code, Codex, Cursor or any coding agent on the machine th
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
 and before running any fix it lists, tell me what it changes and what I give up. Then run
 `npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
-ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
+ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled. On Linux
+or macOS, if npm refuses seek2mp4 0.1.3 for the platform, use `npx -y github:TongDucThanhNam/seek2mp4`
+instead of `npx -y seek2mp4`.
 ```
 
 `setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. On Linux and macOS, `setup` reports the CPU backend as a warning, which is expected, and if Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
@@ -46,16 +48,16 @@ Linux (Debian/Ubuntu; on Ubuntu 24.04 use `libgtk-3-0t64 libasound2t64`):
 
 ```bash
 sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
-npx -y seek2mp4 setup
+npx -y github:TongDucThanhNam/seek2mp4 setup
 ```
 
-Google Colab (a notebook cell; skip the first line if `!node -v` already prints 22.12 or newer):
+Google Colab (a notebook cell; the runtime already has Node.js 22, ffmpeg and Chromium's libraries, so this is all, about 30 s):
 
 ```bash
-!curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs
-!apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
-!npx -y seek2mp4 setup
+!npx -y github:TongDucThanhNam/seek2mp4 setup
 ```
+
+Linux, macOS and Colab need a version newer than 0.1.3, the one on npm today (it installs on Windows only). Until the next npm release, install from GitHub: write `npx -y github:TongDucThanhNam/seek2mp4` wherever these docs write `npx -y seek2mp4`.
 
 Save this as `page.html`:
 

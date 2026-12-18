@@ -93,6 +93,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_BACKEND=cpu` | Use the [portable CPU backend](cpu-backend.md) on Windows too (it is automatic on every other OS) |
 | `SEEK2MP4_ENCODER_PROBE_CACHE=0` | Trial-encode with h264_nvenc / h264_qsv / h264_amf on every render instead of reusing the result `setup` recorded for the same ffmpeg binary and GPU driver |
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
+| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | CPU backend on Linux with an NVIDIA driver: WebGL on the GPU for every page, or never. Default: on the GPU for pages that use WebGL, once `setup` verified it |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
 | `SEEK2MP4_SEED_RANDOM=0` | Disable the default deterministic seeded PRNG (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) |
 | `SEEK2MP4_COOP_STEAL=0` | Turn off cooperative straggler rendering (an idle worker draws the second half of a slow segment and feeds it to the same encoder; output bytes are unchanged). It is already off on virtual-time and canvas 2D pages |
