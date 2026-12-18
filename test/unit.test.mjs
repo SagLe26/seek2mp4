@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
 import { createSharedSchedule, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
@@ -2351,5 +2351,18 @@ describe('stillVirtualTimeError (a virtual-time render whose frames are all one 
   });
   it('a one-frame render is not judged', () => {
     assert.equal(stillVirtualTimeError([seg(7, 1)], 'auto'), null);
+  });
+});
+
+describe('applyEntryQuery (--query)', () => {
+  it('adds the query to a file URL, accepts a leading "?" and replaces keys already in the URL', () => {
+    assert.equal(applyEntryQuery('file:///tmp/a.html', 'render=1'), 'file:///tmp/a.html?render=1');
+    assert.equal(applyEntryQuery('file:///tmp/a.html', '?render=1&t=0'), 'file:///tmp/a.html?render=1&t=0');
+    assert.equal(applyEntryQuery('http://127.0.0.1:8080/p?render=0&x=1', 'render=1'), 'http://127.0.0.1:8080/p?render=1&x=1');
+    assert.equal(applyEntryQuery('http://127.0.0.1:8080/p#h', 'a=b c'), 'http://127.0.0.1:8080/p?a=b+c#h');
+  });
+  it('leaves the URL alone without a query', () => {
+    assert.equal(applyEntryQuery('file:///tmp/a%20b.html', undefined), 'file:///tmp/a%20b.html');
+    assert.equal(applyEntryQuery('file:///tmp/a%20b.html', ''), 'file:///tmp/a%20b.html');
   });
 });

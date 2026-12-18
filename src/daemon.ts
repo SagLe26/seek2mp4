@@ -174,6 +174,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
       }
       renderer = await createRenderer({
         entry: reqOpts.entry,
+        query: reqOpts.query,
         width: reqOpts.width,
         height: reqOpts.height,
         fps: reqOpts.fps,
@@ -198,6 +199,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
     }
     const res = await renderer.render({
       entry: reqOpts.entry,
+      query: reqOpts.query,
       seek: reqOpts.seek,
       allowStatic: reqOpts.allowStatic,
       remotion: reqOpts.remotion,

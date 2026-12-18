@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   computePoolTelemetry,
   formatPoolTelemetryLines,
+  probePage,
   render,
   renderStream,
   type AudioOption,
@@ -34,7 +35,7 @@ function printUsage(): void {
   seek2mp4 setup [--ffmpeg <path>] [--json] [--apply|--revert gpu-preference]
   seek2mp4 skill [--path] [skills add options, e.g. -a claude-code -g -y]
   seek2mp4 bench [options]        (seek2mp4 bench --help)
-  seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> --fps <fps> --duration <sec> [options]
+  seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> [--fps <fps>] [--duration <sec>] [options]
   seek2mp4 daemon <start|status|stop> [--idle-ms <ms>]
   seek2mp4 --version
 
@@ -57,15 +58,16 @@ Render options:
   --daemon                    Render via the persistent auto-idle warm background daemon
   --width <px>                Frame width, even integer (required)
   --height <px>               Frame height, even integer (required)
-  --fps <n>                   Frames per second (required)
-  --duration <sec>            Duration in seconds (required)
+  --fps <n>                   Frames per second (required unless the page's window.__fx gives fps)
+  --duration <sec>            Duration in seconds (required unless the page's window.__fx gives duration)
+  --query <k=v[&k=v]>         Add a query string to the entry URL, local files included (repeatable)
   --subframes <n>             Motion-blur subframes per frame, 1-16 (default: 1)
   --shutter <n>               Shutter angle fraction, 0-1 (default: 0.5)
   --blur-mode <mode>          subframe | optical-flow (default: subframe)
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>               Parallel workers (default: hardware-aware cap from physical cores, VRAM, NVENC)
   --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
-  --seek <mode>               auto | custom | media | remotion | hyperframes | virtual-time (default: auto)
+  --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
   --composition <id>          Remotion bundle: composition to render (needed if it has more than one)
   --props <json|file.json>    Remotion bundle: input props, like remotion render --props
@@ -153,6 +155,7 @@ function parseArgs(argv: string[]) {
   let height = NaN;
   let fps = NaN;
   let duration = NaN;
+  const queryParts: string[] = [];
   let subframes: number | undefined;
   let shutter: number | undefined;
   let blurMode: BlurMode | undefined;
@@ -191,6 +194,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--height') { height = Number(take(i++, a)); }
     else if (a === '--fps') { fps = Number(take(i++, a)); }
     else if (a === '--duration') { duration = Number(take(i++, a)); }
+    else if (a === '--query') { queryParts.push(take(i++, a).replace(/^\?/, '')); }
     else if (a === '--subframes') { subframes = Number(take(i++, a)); }
     else if (a === '--shutter') { shutter = Number(take(i++, a)); }
     else if (a === '--blur-mode') { blurMode = take(i++, a) as BlurMode; }
@@ -233,9 +237,25 @@ function parseArgs(argv: string[]) {
     }
   }
 
-  return { cmd: 'render' as const, entry, output, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
+  const query = queryParts.length > 0 ? queryParts.join('&') : undefined;
+  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
+}
+
+// --duration / --fps left out: take them from the page's window.__fx bridge (one extra page load).
+// Only when the flag was not passed at all; an invalid value still fails validation as before.
+async function fillTimingFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number }): Promise<void> {
+  const missing = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
+  if (missing.length === 0 || !opts.entry) return;
+  const info = await probePage({ entry: opts.entry, query: opts.query, width: opts.width, height: opts.height, loadTimeout: opts.loadTimeout });
+  if (Number.isNaN(opts.duration) && info.fx?.duration) opts.duration = info.fx.duration;
+  if (Number.isNaN(opts.fps) && info.fx?.fps) opts.fps = info.fx.fps;
+  const still = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
+  if (still.length > 0) {
+    throw new Error(`Missing ${still.join(' and ')}: ${info.fx ? 'the page\'s window.__fx does not give ' + (still.length > 1 ? 'them' : 'it') : 'the page has no window.__fx bridge to read ' + (still.length > 1 ? 'them' : 'it') + ' from'}; pass ${still.join(' and ')}.`);
+  }
+  process.stderr.write(`seek2mp4: ${missing.map((m) => (m === '--duration' ? `duration ${opts.duration}s` : `fps ${opts.fps}`)).join(', ')} from window.__fx\n`);
 }
 
 function printStats(res: RenderResult): void {
@@ -328,6 +348,7 @@ async function main(): Promise<void> {
       return;
     }
     checkSetup({ gpu: !opts.daemon });
+    await fillTimingFromPage(opts);
     if (opts.output === '-') {
       if (opts.format === 'mp4') {
         throw new Error('Streaming to stdout ("-o -") requires --format fmp4 (omit --format or pass --format fmp4).');

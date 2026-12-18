@@ -32,7 +32,7 @@ if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) proce
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
 // or partial tile reuse under load), keeping output byte-identical across worker counts.
-const compositorSyncArgs = cfg.probeEnvOnly
+const compositorSyncArgs = (cfg.probeEnvOnly || cfg.probePage)
   ? []
   : [
       '--run-all-compositor-stages-before-draw',
@@ -253,6 +253,45 @@ async function runProbeEnvOnly() {
     gpuRenderer: loadInfo.gpuRenderer
   });
   try { if (!acc.isDestroyed()) acc.destroy(); } catch {}
+  app.exit(0);
+}
+
+// Page probe: load the entry once and read the window.__fx bridge's duration and fps, for a render
+// that was started without --duration or --fps. Waits for __fx.ready like a render does.
+async function runProbePage() {
+  const p = cfg.probePage || {};
+  const timeoutMs = Math.max(1000, Number(p.loadTimeoutMs) || 30000);
+  const w = new BrowserWindow({
+    show: false, width: Number(cfg.W) || 640, height: Number(cfg.H) || 360,
+    webPreferences: { offscreen: true, sandbox: false, backgroundThrottling: false }
+  });
+  const deadline = Date.now() + timeoutMs;
+  let timer = null;
+  await Promise.race([
+    w.loadURL(String(p.url)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Loading ${p.url} timed out after ${timeoutMs} ms (use --load-timeout <ms> to increase).`)), timeoutMs); })
+  ]).finally(() => clearTimeout(timer));
+  const read = () => w.webContents.executeJavaScript(`(() => {
+    const f = window.__fx;
+    if (!f || typeof f !== 'object' || f.bridge !== 1) return null;
+    return { ready: f.ready === true, duration: Number(f.duration), fps: Number(f.fps) };
+  })()`);
+  // __fx is normally published while the page's scripts run; allow a short grace for a late one.
+  const absentDeadline = Date.now() + 1000;
+  let fx = await read();
+  let last = fx;
+  while ((!fx || !fx.ready) && Date.now() < (fx ? deadline : Math.min(deadline, absentDeadline))) {
+    await sleep(25);
+    fx = await read();
+    if (fx) last = fx;
+  }
+  if (last && !last.ready) {
+    throw new Error(`window.__fx.ready did not become true within ${timeoutMs} ms on ${p.url} (use --load-timeout <ms> to wait longer).`);
+  }
+  const num = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+  globalClosing = true;
+  emitRaw({ type: 'page-info', fx: last ? { duration: num(last.duration), fps: num(last.fps) } : null });
+  try { if (!w.isDestroyed()) w.destroy(); } catch {}
   app.exit(0);
 }
 
@@ -953,16 +992,34 @@ async function runWorkerSlot(slotId) {
     }`;
     await loadUrlWithTimeout(targetUrl, currentLoadTimeoutMs);
     const cssPromise = wc.insertCSS(css);
+    const fxWait = ['auto', 'fx-bridge'].includes(require('./page-hosts.cjs').parseSeekMode(currentSeekMode || 'auto').mode);
     let adapter = await wc.executeJavaScript(`(async () => {
-      const __hadReady = Boolean(window.ready && typeof window.ready.then === 'function');
+      let __readyP = (window.ready && typeof window.ready.then === 'function') ? window.ready : null;
+      let __fxReady = false;
+      // window.__fx bridge published but not ready yet (async init): wait for an __fx with
+      // ready === true like for window.ready, so timers run while the page clock stays at 0.
+      if (!__readyP && ${fxWait} && window.__fx && window.__fx.bridge === 1 && window.__fx.ready !== true) {
+        const __nst = (window.__seek2mp4VT && window.__seek2mp4VT.natives && window.__seek2mp4VT.natives.setTimeout) || setTimeout;
+        __readyP = new Promise((__res) => {
+          const __poll = () => { const __f = window.__fx; if (__f && __f.ready === true) __res(); else __nst(__poll, 10); };
+          __poll();
+        });
+        __fxReady = true;
+      }
+      const __hadReady = Boolean(__readyP);
       if (__hadReady) {
         if (window.__seek2mp4VT && typeof window.__seek2mp4VT.awaitReady === 'function') {
-          await window.__seek2mp4VT.awaitReady(window.ready, ${readyTimeoutMs});
+          try {
+            await window.__seek2mp4VT.awaitReady(__readyP, ${readyTimeoutMs});
+          } catch (__e) {
+            if (__fxReady) throw new Error('window.__fx.ready did not become true within ${readyTimeoutMs} ms (the page published window.__fx = { bridge: 1, ready: false } and its init never finished; use --load-timeout <ms> to wait longer).');
+            throw __e;
+          }
         } else {
           let __rtid = null;
           try {
             await Promise.race([
-              window.ready,
+              __readyP,
               new Promise((_, __rrej) => {
                 __rtid = setTimeout(() => __rrej(new Error('window.ready timed out after ${readyTimeoutMs} ms (use --load-timeout <ms> to increase).')), ${readyTimeoutMs});
               })
@@ -1014,10 +1071,14 @@ async function runWorkerSlot(slotId) {
             errors: m ? m.errors : [],
             videos: document.querySelectorAll('video').length,
             waapi: typeof document.getAnimations === 'function' ? document.getAnimations().length : 0,
-            smil: document.querySelectorAll('svg animate, svg animateTransform, svg animateMotion, svg set').length
+            smil: document.querySelectorAll('svg animate, svg animateTransform, svg animateMotion, svg set').length,
+            fx: (window.__fx && typeof window.__fx === 'object')
+              ? 'bridge=' + String(window.__fx.bridge) + ' ready=' + String(window.__fx.ready) + ' seek=' + typeof window.__fx.seek
+              : ''
           };
         })()`);
         diag = ` [signals: raf=${info.rafCalls}, timers=${info.timerCalls}, waapi=${info.waapi}, smil=${info.smil}, videos=${info.videos}`
+          + (info.fx ? `, __fx: ${info.fx}` : '')
           + (info.errors && info.errors.length > 0 ? `; JS errors: ${info.errors.join('; ')}` : '')
           + ']';
       } catch {}
@@ -1989,6 +2050,10 @@ app.whenReady().then(async () => {
   try {
     if (cfg.probeEnvOnly) {
       await runProbeEnvOnly();
+      return;
+    }
+    if (cfg.probePage) {
+      await runProbePage();
       return;
     }
     const workerIds = Array.isArray(cfg.workerIds) && cfg.workerIds.length > 0

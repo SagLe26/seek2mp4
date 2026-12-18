@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+  #box { position: absolute; left: 0; top: 140px; width: 80px; height: 80px; background: #22c55e; }
+  /* Dev chrome that ?render=1 hides, like the "SHELL" template. */
+  #devbar { position: absolute; left: 0; top: 0; width: 640px; height: 40px; background: #ef4444; }
+  body.render #devbar { display: none; }
+</style>
+</head>
+<body>
+<div id="devbar"></div>
+<div id="box"></div>
+<script>
+  // Player page with the window.__fx bridge: __fx is first published with ready:false, then
+  // replaced by a new object once async init() finishes. Time only advances while playing.
+  const DURATION = 2;
+  const FPS = 30;
+  const RENDER = new URLSearchParams(location.search).get('render') === '1';
+  let T = 0, playing = false, last = 0;
+  const box = document.getElementById('box');
+  function setT(x) {
+    T = Math.min(Math.max(Number(x) || 0, 0), DURATION);
+    box.style.transform = 'translateX(' + (T / DURATION * 540).toFixed(2) + 'px)';
+  }
+  function play() { playing = true; last = performance.now(); }
+  function pause() { playing = false; }
+  function tick(now) {
+    if (playing) { setT(T + (now - last) / 1000); last = now; }
+    requestAnimationFrame(tick);
+  }
+  async function init() {
+    if (RENDER) document.body.classList.add('render');
+    await new Promise((r) => setTimeout(r, 150));
+    await document.fonts.ready;
+    setT(0);
+    window.__fx = { bridge: 1, ready: true, duration: DURATION, fps: FPS,
+      now: () => T, playing: () => playing, play, pause, seek: setT };
+    requestAnimationFrame(tick);
+  }
+  window.__fx = { bridge: 1, ready: false, duration: DURATION, fps: FPS };
+  init();
+</script>
+</body>
+</html>

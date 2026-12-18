@@ -22,8 +22,13 @@ import {
   findNvidiaWebgl,
   type NvidiaWebglPlan,
   DITHER_SEED,
+  electronDir,
+  electronLaunchArgs,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
+  killProcessTree,
+  spawnGroupOptions,
+  waitProcessGroupsExit,
   resolveBackend,
   type Backend,
   resolveElectronBinary,
@@ -55,7 +60,7 @@ import {
 } from './pool.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
-export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'virtual-time';
+export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
 
 /** Remotion bundle options (the entry is the bundle's index.html, e.g. from `npx remotion bundle`). */
 export interface RemotionOptions {
@@ -155,6 +160,11 @@ export interface DefaultWorkersInput {
 
 export interface RenderOptions {
   entry: string;
+  /**
+   * Query string added to the entry URL ("render=1" or "?render=1&t=0"); keys already in the
+   * URL are replaced. Works for local files too, where there is no other way to pass one.
+   */
+  query?: string;
   output: string;
   width: number;
   height: number;
@@ -252,6 +262,11 @@ export interface RenderResult {
 export interface RendererOptions {
   /** Optional initial HTML file path or http(s) URL to pre-load during warm startup. */
   entry?: string;
+  /**
+   * Query string added to the entry URL ("render=1" or "?render=1&t=0"); keys already in the
+   * URL are replaced. Works for local files too, where there is no other way to pass one.
+   */
+  query?: string;
   width: number;
   height: number;
   fps: number;
@@ -276,6 +291,8 @@ export interface RendererOptions {
 export interface RendererJobOptions {
   /** Optional entry override; omits navigation cost when unchanged from the warm page. */
   entry?: string;
+  /** Query string for this job's entry; defaults to the renderer's query. */
+  query?: string;
   output: string;
   duration: number;
   format?: OutputFormat;
@@ -344,8 +361,8 @@ function validateOptions(opts: RenderOptions): void {
   }
   resolveSegmentSeconds(opts.segmentSeconds, opts.duration, opts.workers ?? 1);
   const seekMode = opts.seek ?? 'auto';
-  if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes' && seekMode !== 'virtual-time') {
-    throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", "hyperframes", or "virtual-time".`);
+  if (seekMode !== 'auto' && seekMode !== 'custom' && seekMode !== 'media' && seekMode !== 'remotion' && seekMode !== 'hyperframes' && seekMode !== 'fx-bridge' && seekMode !== 'virtual-time') {
+    throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", "hyperframes", "fx-bridge", or "virtual-time".`);
   }
   validateRemotionOptions(opts.remotion, seekMode);
   const blurMode = opts.blurMode ?? 'subframe';
@@ -420,15 +437,94 @@ export function resolveSegmentSeconds(value: SegmentSecondsOption | undefined, d
   return value;
 }
 
-function resolveEntryUrl(entry: string): string {
+export function applyEntryQuery(url: string, query: string | undefined): string {
+  if (query === undefined || query === '') return url;
+  const u = new URL(url);
+  for (const [k, v] of new URLSearchParams(query.replace(/^\?/, ''))) u.searchParams.set(k, v);
+  return u.href;
+}
+
+function resolveEntryUrl(entry: string, query?: string): string {
   if (/^https?:\/\//i.test(entry) || /^file:\/\//i.test(entry)) {
-    return entry;
+    return applyEntryQuery(entry, query);
   }
   const abs = path.resolve(entry);
   if (!fs.existsSync(abs)) {
     throw new Error(`Entry file not found: "${abs}".`);
   }
-  return pathToFileURL(abs).href;
+  return applyEntryQuery(pathToFileURL(abs).href, query);
+}
+
+export interface PageInfo {
+  /** The page's window.__fx bridge ({ bridge: 1, ready: true, duration, fps, seek }), or null. */
+  fx: { duration: number | null; fps: number | null } | null;
+}
+
+/**
+ * Loads the entry once in Electron and reads its window.__fx bridge (after waiting for
+ * __fx.ready), so a render can take duration and fps from the page. Costs one page load.
+ */
+export async function probePage(opts: { entry: string; query?: string; width?: number; height?: number; loadTimeout?: number }): Promise<PageInfo> {
+  const url = resolveEntryUrl(opts.entry, opts.query);
+  await ensureElectronRuntime();
+  const backend = resolveBackend();
+  const loadTimeoutMs = opts.loadTimeout ?? 30000;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-probe-'));
+  const cfgPath = path.join(tmpDir, 'probe.json');
+  const userDataDir = path.join(tmpDir, 'ud');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    probePage: { url, loadTimeoutMs },
+    backend,
+    W: opts.width ?? 640,
+    H: opts.height ?? 360,
+    sub: 1,
+    chromiumArgs: backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS,
+    userDataDir,
+    parentPid: process.pid
+  }));
+  const proc = spawn(resolveElectronBinary(), [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
+    env: { ...process.env, SEEK2MP4_CFG: cfgPath },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    ...spawnGroupOptions()
+  });
+  return new Promise<PageInfo>((resolve, reject) => {
+    const prefix = '__SEEK2MP4_EVENT__ ';
+    let out = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (err: Error | null, info?: PageInfo) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (proc.pid && (proc.exitCode === null || process.platform !== 'win32')) killProcessTree(proc.pid);
+      void waitProcessGroupsExit(proc.pid ? [proc.pid] : []).finally(() => {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        if (err) reject(err);
+        else resolve(info as PageInfo);
+      });
+    };
+    const timer = setTimeout(() => finish(new Error(`Page probe of ${url} timed out`)), loadTimeoutMs * 2 + 30000);
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+      for (const line of out.split(/\r?\n/)) {
+        if (!line.startsWith(prefix)) continue;
+        try {
+          const ev = JSON.parse(line.slice(prefix.length));
+          if (ev.type === 'page-info') finish(null, { fx: ev.fx ?? null });
+          else if (ev.type === 'error') finish(new Error(String(ev.message)));
+        } catch {}
+      }
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    proc.on('error', (err) => finish(err));
+    proc.on('exit', (code) => {
+      setTimeout(() => finish(new Error(
+        `Electron exited with code ${code} while probing ${url}${stderr.trim() ? ': ' + stderr.trim().slice(-500) : ''}`
+      )), 200);
+    });
+  });
 }
 
 const requireNode = createRequire(import.meta.url);
@@ -1595,7 +1691,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     }
   }
 
-  const url = resolveEntryUrl(options.entry);
+  const url = resolveEntryUrl(options.entry, options.query);
   if (options.atlas && !url.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
@@ -1770,7 +1866,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     const tStart = performance.now();
     validateOptions({ ...options, output: '<stream>' });
     assertBackendSupports(options);
-    const url = resolveEntryUrl(options.entry);
+    const url = resolveEntryUrl(options.entry, options.query);
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
     }
@@ -1871,7 +1967,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   });
   assertBackendSupports(options);
 
-  const initialUrl = options.entry ? resolveEntryUrl(options.entry) : '';
+  const initialUrl = options.entry ? resolveEntryUrl(options.entry, options.query) : '';
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
@@ -1938,7 +2034,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const jobSegmentSeconds = job.segmentSeconds
         ?? (resolveBackend() === 'cpu' && format !== 'fmp4' ? cpuCanonicalSegmentSeconds(job.duration, rc.subframes) : undefined);
       const segmentSeconds = resolveSegmentSeconds(jobSegmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
-      const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
+      const jobUrl = job.entry ? resolveEntryUrl(job.entry, job.query ?? options.query) : activeUrl;
       if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.render()).');
       if (job.remotion !== undefined) validateRemotionOptions(job.remotion, job.seek ?? options.seek ?? 'auto');
       if (options.atlas && !jobUrl.startsWith('file:')) {
@@ -2075,7 +2171,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
           throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
         }
-        const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
+        const jobUrl = job.entry ? resolveEntryUrl(job.entry, job.query ?? options.query) : activeUrl;
         if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.renderStream()).');
         if (options.atlas && !jobUrl.startsWith('file:')) {
           throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');

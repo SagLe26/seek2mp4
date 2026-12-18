@@ -2804,3 +2804,81 @@ describe('virtual time: a render whose frames never change fails instead of writ
     }
   });
 });
+
+describe('window.__fx bridge: --seek auto renders a player page without an adapter', () => {
+  const fxPage = path.resolve('test', 'fixtures', 'fx-bridge.html');
+  const cliRun = (args) => spawnSync(process.execPath, [path.resolve('dist', 'cli.js'), 'render', ...args],
+    { encoding: 'utf8', timeout: 180000, windowsHide: true });
+  // Centre x of the green box on row 180 (box: 80 px wide, translateX(t / 2 s * 540 px)).
+  const boxX = (buf, frameIdx) => {
+    const W = 640;
+    const row = frameIdx * W * 360 * 3 + 180 * W * 3;
+    let sum = 0, n = 0;
+    for (let x = 0; x < W; x++) {
+      const o = row + x * 3;
+      if (buf[o + 1] > 150 && buf[o] < 100 && buf[o + 2] < 140) { sum += x; n++; }
+    }
+    return n > 0 ? sum / n : -1;
+  };
+  const devbarRed = (buf) => { const o = (20 * 640 + 320) * 3; return buf[o] > 180 && buf[o + 1] < 110; };
+
+  it('waits for __fx.ready, seeks through __fx.seek (t=0, middle and end differ) and is byte-identical w1 == w2', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-fx-'));
+    try {
+      const o1 = path.join(dir, 'w1.mp4');
+      const o2 = path.join(dir, 'w2.mp4');
+      const base = { entry: fxPage, width: 640, height: 360, fps: 30, duration: 2, query: 'render=1' };
+      const r1 = await render({ ...base, output: o1, workers: 1 });
+      await render({ ...base, output: o2, workers: 2, segmentSeconds: 1 });
+      assert.ok(r1.segmentStats.every((s) => s.seekDriver === 'fx-bridge'), `driver: ${JSON.stringify(r1.segmentStats.map((s) => s.seekDriver))}`);
+      assert.equal(sha256File(o1), sha256File(o2), 'fx-bridge render must be byte-identical w1 == w2');
+      const { buf, count } = decodeRgbFrames(o1, 640, 360);
+      assert.equal(count, 60);
+      const xs = [0, 30, 59].map((f) => boxX(buf, f));
+      const want = [40, 310, 40 + (59 / 30) * 270];
+      for (let i = 0; i < 3; i++) assert.ok(Math.abs(xs[i] - want[i]) < 4, `box x at frames 0/30/59: got ${xs}, want ${want}`);
+      assert.equal(devbarRed(buf), false, 'query render=1 must reach the page and hide its dev bar');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI: takes duration and fps from __fx when --duration/--fps are left out; --query works on a local file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-fx-'));
+    try {
+      const out = path.join(dir, 'cli.mp4');
+      const r = cliRun([fxPage, '-o', out, '--width', '640', '--height', '360', '--query', 'render=1']);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /duration 2s, fps 30 from window\.__fx/);
+      const { buf, count } = decodeRgbFrames(out, 640, 360);
+      assert.equal(count, 60);
+      assert.equal(devbarRed(buf), false, '--query render=1 must hide the dev bar');
+      assert.ok(boxX(buf, 59) > boxX(buf, 0) + 400, 'the box must move across the clip');
+
+      const outNoQuery = path.join(dir, 'noquery.mp4');
+      const r2 = cliRun([fxPage, '-o', outNoQuery, '--width', '640', '--height', '360', '--fps', '30', '--duration', '1']);
+      assert.equal(r2.status, 0, r2.stderr);
+      assert.equal(devbarRed(decodeRgbFrames(outNoQuery, 640, 360).buf), true, 'without --query the dev bar shows');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI: a page without __fx still needs --duration, and an __fx that never becomes ready fails with a clear error', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-fx-'));
+    try {
+      const r = cliRun([path.resolve('examples', 'dom-motion.html'), '-o', path.join(dir, 'a.mp4'), '--width', '640', '--height', '360', '--fps', '30']);
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /Missing --duration: the page has no window\.__fx bridge/);
+
+      const stuck = path.join(dir, 'stuck.html');
+      fs.writeFileSync(stuck, '<!doctype html><body><script>window.__fx = { bridge: 1, ready: false, duration: 2, fps: 30 };'
+        + 'requestAnimationFrame(function t() { requestAnimationFrame(t); });</script></body>');
+      const r2 = cliRun([stuck, '-o', path.join(dir, 'b.mp4'), '--width', '640', '--height', '360', '--fps', '30', '--duration', '1', '--load-timeout', '1500']);
+      assert.notEqual(r2.status, 0);
+      assert.match(r2.stderr, /window\.__fx\.ready did not become true within 1500 ms/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

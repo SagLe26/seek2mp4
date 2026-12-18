@@ -1086,6 +1086,27 @@ async function installSeekAdapter(opts = {}) {
     ? videoRedirectMod.getWindowState(window)
     : null;
 
+  // 0. window.__fx bridge ({ bridge: 1, ready, duration, fps, seek, play, pause, ... }): a player
+  // page whose own clock only moves while playing, so virtual time would render a still video.
+  // Its seek becomes window.seek, and step 1 adds the usual <video> handling. Not ready yet: report
+  // not installed so the worker retries (the worker also waits for ready before this runs).
+  let fxBridge = false;
+  if ((mode === 'auto' || mode === 'fx-bridge') && typeof window.seek !== 'function') {
+    const fx = window.__fx;
+    if (fx && fx.bridge === 1) {
+      if (fx.ready === true && typeof fx.seek === 'function') {
+        window.seek = (t) => window.__fx.seek(t);
+        fxBridge = true;
+      } else if (fx.ready !== true) {
+        return { installed: false, driver: null, destroy: () => {} };
+      }
+    }
+    if (!fxBridge && mode === 'fx-bridge') {
+      return { installed: false, driver: null, destroy: () => {} };
+    }
+  }
+  const explicitDriver = (name) => (fxBridge ? name.replace(/^window\.seek/, 'fx-bridge') : name);
+
   // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
   if (typeof window.seek === 'function') {
     if (vt) vt.disarm();
@@ -1103,7 +1124,7 @@ async function installSeekAdapter(opts = {}) {
         };
         return {
           installed: true,
-          driver: `window.seek+media(${mgr.kinds().join(',')})`,
+          driver: explicitDriver(`window.seek+media(${mgr.kinds().join(',')})`),
           destroy: () => mgr.destroy()
         };
       } else if (videoRedirect) {
@@ -1137,10 +1158,10 @@ async function installSeekAdapter(opts = {}) {
           if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
           return origSeek(t);
         };
-        return { installed: true, driver: 'window.seek', destroy: () => { if (mgr) mgr.destroy(); } };
+        return { installed: true, driver: explicitDriver('window.seek'), destroy: () => { if (mgr) mgr.destroy(); } };
       }
     }
-    return { installed: true, driver: 'window.seek', destroy: () => {} };
+    return { installed: true, driver: explicitDriver('window.seek'), destroy: () => {} };
   }
   if (mode === 'custom') {
     return { installed: false, driver: null, destroy: () => {} };
