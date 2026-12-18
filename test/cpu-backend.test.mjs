@@ -65,6 +65,12 @@ describe('CPU backend defaults', () => {
     assert.equal(cpuCanonicalSegmentSeconds(2, 8), 0.25);
     assert.equal(cpuCanonicalSegmentSeconds(6, 8), 0.5);
     assert.equal(cpuCanonicalSegmentSeconds(1, 2), 0.5);
+    // Reported on 0.2.0: 2 s at 30 fps gave 8 segments with --subframes 4, 22 s gave 11 and 24 s gave 12.
+    assert.equal(cpuCanonicalSegmentSeconds(2, 4), 0.25);
+    assert.equal(cpuCanonicalSegmentSeconds(2, 1), 1);
+    assert.equal(cpuCanonicalSegmentSeconds(22, 1), 2);
+    assert.equal(cpuCanonicalSegmentSeconds(24, 1), 2);
+    assert.equal(cpuCanonicalSegmentSeconds(9, 1), 1.5);
   });
 });
 

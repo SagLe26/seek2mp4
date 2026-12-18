@@ -69,7 +69,9 @@ Render options:
   --blur-mode <mode>          subframe | optical-flow (default: subframe)
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>               Parallel workers (default: hardware-aware cap from physical cores, VRAM, NVENC)
-  --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2); auto = one segment per worker
+  --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2 on the GPU backend; CPU
+                              backend: duration/6 within 1-2 s, or duration/12 with --subframes > 1);
+                              auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
   --composition <id>          Remotion bundle: composition to render (needed if it has more than one)

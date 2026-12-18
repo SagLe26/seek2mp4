@@ -397,7 +397,9 @@ function validateOptions(opts: RenderOptions): void {
  * (README: byte-identical across worker counts). 2 s segments left workers idle on short clips
  * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into a fixed number of
  * pieces instead: 6 for sub=1 (balances 1, 2, 3 and 6 workers), 12 with subframe blur, where a
- * frame costs `sub` captures and per-segment overhead (~60 ms) matters less. Pass
+ * frame costs `sub` captures and per-segment overhead (~60 ms) matters less. A segment is never
+ * longer than 2 s, nor shorter than max(0.25, 1/sub) s: 1 s without blur, where frames are cheap.
+ * So a 2 s clip is 2 segments at sub=1 and 8 at sub=4; 12 s and longer is 2 s segments. Pass
  * segmentSeconds: 'auto' to split by worker count instead (~6-9% faster, smaller file, output then
  * depends on the worker count).
  */
