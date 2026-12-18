@@ -71,7 +71,7 @@ jobs:
         run: |
           set -o pipefail
           if ! npm publish --provenance --access public --tag "$DIST_TAG" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
-            # Surface npm's own error lines as an annotation (ENEEDAUTH: trusted publishing is not set up).
+            # Surface npm's own error lines as an annotation (E404 on PUT or ENEEDAUTH: trusted publishing is not set up).
             msg=$(grep -E 'npm (error|ERR!)' "$RUNNER_TEMP/publish.log" | head -15 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=npm publish failed::${msg:-see the log}See docs/releasing.md, One-time setup."
             exit 1

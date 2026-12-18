@@ -49,7 +49,7 @@ The workflow signs in to npm with GitHub's OIDC token (trusted publishing), so n
 4. Save, then within 2 days open **Actions**, **Release**, **Run workflow** on `main`. npm expires a trusted publisher whose first publish does not happen within 2 days.
 5. Optional: under **Settings**, **Publishing access**, choose **Require two-factor authentication and disallow tokens**. Trusted publishing keeps working; leaked tokens can no longer publish.
 
-npm only checks this configuration at publish time. If it is missing or wrong, the `Publish` step fails with `ENEEDAUTH` and nothing is published. Trusted publishing needs npm 11.5.1+ and Node.js 22.14+; the workflow installs both. Provenance (the "Built and signed on GitHub Actions" badge on npm) comes with it, since the repository is public; it needs `repository.url` in `package.json` to match the GitHub repository exactly.
+npm only checks this configuration at publish time. If it is missing or wrong, the `Publish` step fails with `npm error 404 Not Found - PUT https://registry.npmjs.org/seek2mp4` ("you do not have permission"), or `ENEEDAUTH`, and nothing is published. The run page shows npm's error as an annotation. Trusted publishing needs npm 11.5.1+ and Node.js 22.14+; the workflow installs both. Provenance (the "Built and signed on GitHub Actions" badge on npm) comes with it, since the repository is public; it needs `repository.url` in `package.json` to match the GitHub repository exactly.
 
 ## Not covered by CI
 
