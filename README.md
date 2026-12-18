@@ -1,17 +1,26 @@
 # seek2mp4
 
-Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.seek(t)`, a pure function of time `t` in seconds, and seek2mp4 renders every frame on the GPU.
+Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.seek(t)`, a pure function of time `t` in seconds, and seek2mp4 renders it frame by frame: on the GPU on Windows, on the CPU everywhere else (Linux, macOS, containers, Colab).
 
-- **Fast:** frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. On an RTX 3060 Laptop with a warm renderer, a 24 s 1080x1920 DOM motion page renders in 1.8 s, a heavy 15 s 1080p60 DOM/SVG page (`motion-dom`) in 3.5 s (with automatic transform compositing on by default), and a heavy 15 s 1080p60 canvas reel (9,000 particles, 3D mesh) in 5.4 s (2.2 s with `--graphite`). Against 6 parallel Playwright browsers taking screenshots into ffmpeg, it is 4x faster without blur and 12x faster with 8-subframe blur, both cold ([benchmarks](docs/benchmarks.md#compared-with-playwright-screenshots--ffmpeg)).
-- **Deterministic:** light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts; heavy DOM/SVG, CSS-filter and GPU-canvas pages can differ by ~1 grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB, invisible; see [pages](docs/pages.md)).
+- **Fast:** on Windows with NVIDIA, frames stay on the GPU, from Chromium's texture to NVIDIA's hardware encoder and straight into the MP4. On an RTX 3060 Laptop with a warm renderer, a 24 s 1080x1920 DOM motion page renders in 1.8 s, a heavy 15 s 1080p60 DOM/SVG page (`motion-dom`) in 3.5 s (with automatic transform compositing on by default), and a heavy 15 s 1080p60 canvas reel (9,000 particles, 3D mesh) in 5.4 s (2.2 s with `--graphite`). Against 6 parallel Playwright browsers taking screenshots into ffmpeg, it is 4x faster without blur and 12x faster with 8-subframe blur, both cold ([benchmarks](docs/benchmarks.md#compared-with-playwright-screenshots--ffmpeg)).
+- **Deterministic:** light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts (the CPU backend too, on the same machine); heavy DOM/SVG, CSS-filter and GPU-canvas pages can differ by ~1 grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB, invisible; see [pages](docs/pages.md)).
 - **Motion blur:** real subframe blur, or hardware optical-flow blur from one capture per frame (`--nvof`).
 - **More than a file:** live fragmented MP4 streaming, audio pass-through from the page's video, and a warm renderer for many renders in a row.
 
-Fastest on Windows 10/11 with a hardware GPU; NVIDIA (RTX 20 series or newer) gets the full fast path. On Linux, macOS, containers, CI and Colab it switches automatically to a [portable CPU backend](docs/cpu-backend.md): same commands and output format, several times slower than the GPU path but 1.5–2.4x faster than Playwright screenshots into ffmpeg on the same machine. `--nvof` and `--atlas` need the GPU path.
+## Where it runs
+
+| Machine | Backend (picked automatically) | Speed |
+| --- | --- | --- |
+| Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 4x Playwright without blur, 12x with 8-subframe blur |
+| Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF) | Several times slower than NVIDIA |
+| Linux, macOS, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.4x faster than Playwright on the same machine |
+| Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg | Faster than the CPU-only runtime; estimated, [not yet tested on Colab](docs/cpu-backend.md#colab-what-to-expect) |
+
+Same commands and output format everywhere. The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file.
 
 ## Install with your AI agent
 
-Paste this into Claude Code, Codex, Cursor or any coding agent on the machine that will render:
+Paste this into Claude Code, Codex, Cursor or any coding agent on the machine that will render (Windows, Linux, macOS or a cloud VM):
 
 ```text
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
@@ -20,14 +29,32 @@ and before running any fix it lists, tell me what it changes and what I give up.
 ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
 
-`setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. Details: [installation](docs/installation.md).
+`setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off. `render` will not start until setup has passed. On Linux and macOS, `setup` reports the CPU backend as a warning, which is expected, and if Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
 
 ## Quick start by hand
 
-Needs Node.js `>= 22.12` (`winget install --id OpenJS.NodeJS.LTS -e`). ffmpeg is only needed without an NVIDIA GPU.
+Needs Node.js `>= 22.12`. ffmpeg is needed everywhere except Windows with an NVIDIA GPU.
+
+Windows (PowerShell):
 
 ```powershell
+winget install --id OpenJS.NodeJS.LTS -e   # if Node.js is missing or older than 22.12
 npx -y seek2mp4 setup
+```
+
+Linux (Debian/Ubuntu; on Ubuntu 24.04 use `libgtk-3-0t64 libasound2t64`):
+
+```bash
+sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
+npx -y seek2mp4 setup
+```
+
+Google Colab (a notebook cell; skip the first line if `!node -v` already prints 22.12 or newer):
+
+```bash
+!curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs
+!apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2
+!npx -y seek2mp4 setup
 ```
 
 Save this as `page.html`:
@@ -48,11 +75,11 @@ Save this as `page.html`:
 
 Render 3 s of 1080x1920 at 60 fps with 8x motion blur:
 
-```powershell
+```bash
 npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 --duration 3 --subframes 8
 ```
 
-> **Tip for fast repeated renders / AI agents:** `npx` adds ~0.6 s (+524–619 ms) of launcher overhead on every invocation. Install once (`npm install -g seek2mp4` or `npm install seek2mp4` in your project) and call `seek2mp4` / `.\node_modules\.bin\seek2mp4` directly, or pass `--daemon` when rendering multiple clips.
+> **Tip for fast repeated renders / AI agents:** `npx` adds ~0.6 s (+524–619 ms) of launcher overhead on every invocation. Install once (`npm install -g seek2mp4` or `npm install seek2mp4` in your project) and call `seek2mp4` or `./node_modules/.bin/seek2mp4` (`.\node_modules\.bin\seek2mp4` in PowerShell) directly, or pass `--daemon` when rendering multiple clips.
 
 From Node.js, after `npm install seek2mp4` in your project:
 
@@ -75,16 +102,16 @@ More in [writing pages](docs/pages.md), including determinism, fonts and the `10
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--preset fast\|balanced\|quality` | `balanced` | Encoder speed and quality |
-| `--subframes N` / `--nvof` | off | Motion blur: N real subframes, or hardware optical flow |
+| `--preset fast\|balanced\|quality` | `balanced` | Encoder speed and quality (on the CPU backend: x264 `superfast` / `veryfast` / `medium`) |
+| `--subframes N` / `--nvof` | off | Motion blur: N real subframes, or hardware optical flow (`--nvof`: NVIDIA on Windows only) |
 | `--audio` | off | Copy the audio of the page's local video into the MP4 |
 | `--qp N` | `11` | Quality and size. Higher means smaller files |
-| `-o -` | — | Stream fragmented MP4 to stdout while rendering |
+| `-o -` | — | Stream fragmented MP4 to stdout while rendering (NVIDIA on Windows only) |
 | `--daemon` | off | Keep a warm renderer between CLI renders |
 | `--no-composite-transforms` | compositing on | Disable automatic `will-change: transform` compositing for JS-animated DOM transforms |
 | `--stats` | off | Print per-segment table, pool Gantt, idle ratios, and frame latency percentiles |
 
-Default worker count scales automatically from physical CPU cores, dedicated GPU VRAM, and detected NVENC engines. All options, commands and environment variables are in [options](docs/options.md).
+Default worker count scales automatically from physical CPU cores, dedicated GPU VRAM, and detected NVENC engines; on the CPU backend it is one per core, minus one core left for libx264 when it encodes without blur. All options, commands and environment variables are in [options](docs/options.md).
 
 ## Documentation
 

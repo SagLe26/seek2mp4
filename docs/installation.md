@@ -14,7 +14,7 @@ seek2mp4 needs Node.js `>= 22.12`. It is fastest on **Windows 10 or 11 with a ha
 
 ## Install with an AI agent
 
-Paste this into Claude Code, Codex, Cursor or any coding agent running on the Windows machine:
+Paste this into Claude Code, Codex, Cursor or any coding agent running on the machine that will render (Windows, Linux, macOS, a cloud VM or Colab):
 
 ```text
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
@@ -28,7 +28,7 @@ ask me before installing it. In PowerShell, use npx.cmd if running scripts is di
 ### 1. Install Node.js (and, if needed, git and ffmpeg)
 
 - **git** is only needed to install from GitHub or clone the repository; npm installs do not need it.
-- **ffmpeg** is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`.
+- **ffmpeg** is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`. The CPU backend (Linux, macOS, containers, Colab) always needs it.
 
 With winget:
 
@@ -110,12 +110,12 @@ Setup cannot change these, but they matter on laptops:
 ## Requirements in detail
 
 - **Node.js** `>= 22.12` (required by Electron 45).
-- **OS and GPU:** Windows with a D3D11 hardware GPU only. Software renderers (SwiftShader, Microsoft Basic Render) are rejected. There is no CPU-only capture fallback, so most CI runners cannot render.
-- **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → CPU `libx264`. Only NVENC skips ffmpeg entirely.
+- **OS and GPU:** the GPU backend needs Windows with a D3D11 hardware GPU; on Windows, software renderers (SwiftShader, Microsoft Basic Render) are rejected for it. Everywhere else (Linux, macOS, containers, CI runners, Colab), or with `SEEK2MP4_BACKEND=cpu`, seek2mp4 uses the [portable CPU backend](cpu-backend.md), which needs no GPU.
+- **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync (`h264_qsv`) → AMD AMF (`h264_amf`) → CPU `libx264`. Only NVENC on Windows skips ffmpeg entirely; on the CPU backend, `h264_nvenc` is used through ffmpeg when ffmpeg can reach an NVIDIA GPU.
 - **ffmpeg** is never bundled. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put it on `PATH`.
 - **Electron** is pinned to exactly `45.0.0`, because the offscreen `sharedTexture` API is experimental.
 
-Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060, and on an RTX 3060 Laptop.
+Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060, on an RTX 3060 Laptop, and (CPU backend) on Ubuntu 24.04 x86_64 without a GPU, Node.js 22.23, ffmpeg 6.1.
 
 ## Running the tests
 
