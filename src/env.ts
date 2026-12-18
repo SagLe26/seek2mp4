@@ -51,6 +51,49 @@ export function resolveBackend(env: NodeJS.ProcessEnv = process.env, platform: N
  * Switches that must be on Electron's real command line (before the app script): they are read
  * before worker.cjs runs, so app.commandLine.appendSwitch() would be too late for them.
  */
+let physicalCoresCache: number | undefined;
+
+/**
+ * Physical CPU cores of this machine, counting SMT siblings once: unique (physical id, core id)
+ * pairs in /proc/cpuinfo on Linux, hw.physicalcpu on macOS. 0 when unknown.
+ */
+export function physicalCpuCores(cpuinfo?: string): number {
+  if (cpuinfo === undefined && physicalCoresCache !== undefined) return physicalCoresCache;
+  let n = 0;
+  try {
+    if (cpuinfo !== undefined || process.platform === 'linux') {
+      const text = cpuinfo ?? fs.readFileSync('/proc/cpuinfo', 'utf8');
+      const cores = new Set<string>();
+      for (const block of text.split(/\n\s*\n/)) {
+        const phys = /^physical id\s*:\s*(\d+)/m.exec(block)?.[1];
+        const core = /^core id\s*:\s*(\d+)/m.exec(block)?.[1];
+        if (core !== undefined) cores.add(`${phys ?? 0}:${core}`);
+      }
+      n = cores.size;
+    } else if (process.platform === 'darwin') {
+      n = Number(execFileSync('sysctl', ['-n', 'hw.physicalcpu'], { encoding: 'utf8', timeout: 2000 }).trim()) || 0;
+    }
+  } catch {
+    n = 0;
+  }
+  if (cpuinfo === undefined) physicalCoresCache = n;
+  return n;
+}
+
+/**
+ * libx264 threads per encoder on the CPU backend. On machines with at most 2 physical cores (a
+ * Colab or small cloud VM: 2 vCPU = 1 core with 2 hyperthreads) a second x264 thread only competes
+ * with Chromium for the same core: measured on a Colab CPU runtime, 1 thread renders 6 s of
+ * 1080x1920@60 in 25.7 s against 30.8 s for 2. Elsewhere 2 threads. Chosen from the machine only,
+ * never from the worker count, so output stays byte-identical across worker counts.
+ * SEEK2MP4_X264_THREADS overrides it.
+ */
+export function cpuBackendX264Threads(env: NodeJS.ProcessEnv = process.env, physicalCores = physicalCpuCores()): number {
+  const forced = Number(env.SEEK2MP4_X264_THREADS);
+  if (Number.isInteger(forced) && forced >= 1 && forced <= 64) return forced;
+  return physicalCores > 0 && physicalCores <= 2 ? 1 : 2;
+}
+
 export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform = process.platform): string[] {
   if (backend !== 'cpu' || platform !== 'linux') return [];
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.

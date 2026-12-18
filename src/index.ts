@@ -18,6 +18,7 @@ import {
 } from './stats.js';
 import {
   CPU_BACKEND_ARGS,
+  cpuBackendX264Threads,
   DITHER_SEED,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
@@ -766,7 +767,8 @@ export function buildFfmpegArgs(
     const x264Preset = backend === 'cpu'
       ? (preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast')
       : 'medium';
-    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
+    const x264Threads = backend === 'cpu' ? cpuBackendX264Threads() : 2;
+    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', String(x264Threads)];
   }
 
   return [

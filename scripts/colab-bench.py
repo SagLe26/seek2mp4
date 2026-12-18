@@ -216,7 +216,9 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--no-install", action="store_true")
     ap.add_argument("--no-baseline", action="store_true")
-    args = ap.parse_args()
+    # `colab exec -f` runs this inside the Jupyter kernel, whose sys.argv holds the kernel's own flags.
+    argv = [] if "ipykernel" in sys.modules and not sys.argv[0].endswith(".py") else sys.argv[1:]
+    args, _ = ap.parse_known_args(argv)
     runs = 1 if args.quick else args.runs
     long_s, blur_s = (2, 1) if args.quick else (6, 2)
 

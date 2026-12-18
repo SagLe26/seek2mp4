@@ -176,3 +176,28 @@ describe('encoder probe cache', async () => {
     }
   });
 });
+
+describe('CPU backend: x264 threads by machine', async () => {
+  const { cpuBackendX264Threads, physicalCpuCores } = await import('../dist/env.js');
+  const { buildFfmpegArgs } = await import('../dist/index.js');
+  const cpu = (proc, phys, core) => `processor\t: ${proc}\nphysical id\t: ${phys}\ncore id\t\t: ${core}\nflags\t\t: avx2\n`;
+
+  it('counts hyperthread siblings once (Colab: 2 vCPU on 1 core)', () => {
+    assert.equal(physicalCpuCores([cpu(0, 0, 0), cpu(1, 0, 0)].join('\n')), 1);
+    assert.equal(physicalCpuCores([0, 1, 2, 3].map((i) => cpu(i, 0, i)).join('\n')), 4);
+    assert.equal(physicalCpuCores([cpu(0, 0, 0), cpu(1, 1, 0)].join('\n')), 2, 'two sockets, same core id');
+    assert.equal(physicalCpuCores('processor\t: 0\n'), 0, 'unknown layout');
+  });
+
+  it('uses 1 x264 thread on machines with at most 2 physical cores, 2 elsewhere', () => {
+    assert.equal(cpuBackendX264Threads({}, 1), 1);
+    assert.equal(cpuBackendX264Threads({}, 2), 1);
+    assert.equal(cpuBackendX264Threads({}, 4), 2);
+    assert.equal(cpuBackendX264Threads({}, 0), 2, 'unknown core count keeps the old default');
+    assert.equal(cpuBackendX264Threads({ SEEK2MP4_X264_THREADS: '3' }, 1), 3);
+    const args = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'x264', 11, 16, 'o.mp4', 'balanced', 'cpu');
+    assert.equal(args[args.indexOf('-threads') + 1], String(cpuBackendX264Threads()));
+    const gpu = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'x264', 11, 16, 'o.mp4', 'balanced', 'gpu');
+    assert.equal(gpu[gpu.indexOf('-threads') + 1], '2');
+  });
+});
