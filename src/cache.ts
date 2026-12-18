@@ -20,7 +20,10 @@ export function resolveCacheRoot(env: NodeJS.ProcessEnv = process.env): string |
   const v = String(env.SEEK2MP4_CACHE_DIR ?? '').trim();
   if (/^(0|off|false|no|none)$/i.test(v)) return null;
   if (v) return path.resolve(v);
-  const base = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const base = env.LOCALAPPDATA
+    || (process.platform === 'win32'
+      ? path.join(os.homedir(), 'AppData', 'Local')
+      : (env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache')));
   return path.join(base, 'seek2mp4', 'chromium-cache');
 }
 

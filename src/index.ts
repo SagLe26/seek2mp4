@@ -17,10 +17,12 @@ import {
   type WorkerGanttSegment
 } from './stats.js';
 import {
-  assertSupportedPlatform,
+  CPU_BACKEND_ARGS,
   DITHER_SEED,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
+  resolveBackend,
+  type Backend,
   resolveElectronBinary,
   resolveFfmpeg,
   shutterTimes
@@ -142,6 +144,10 @@ export interface DefaultWorkersInput {
   segments?: number;
   /** Optional one-shot clip duration in seconds for short-clip worker cap (<=4s: 1, <=8s: 2). */
   durationSec?: number;
+  /** Capture backend (default 'gpu'). */
+  backend?: Backend;
+  /** Subframes per output frame (CPU backend sizing). */
+  subframes?: number;
 }
 
 export interface RenderOptions {
@@ -366,6 +372,23 @@ function validateOptions(opts: RenderOptions): void {
 }
 
 /**
+ * Default segment length on the CPU backend. Each segment starts with an IDR frame, so segment
+ * boundaries must not depend on the worker count or the output would differ between machines
+ * (README: byte-identical across worker counts). 2 s segments left workers idle on short clips
+ * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into a fixed number of
+ * pieces instead: 6 for sub=1 (balances 1, 2, 3 and 6 workers), 12 with subframe blur, where a
+ * frame costs `sub` captures and per-segment overhead (~60 ms) matters less. Pass
+ * segmentSeconds: 'auto' to split by worker count instead (~6-9% faster, smaller file, output then
+ * depends on the worker count).
+ */
+export function cpuCanonicalSegmentSeconds(duration: number, subframes: number): number {
+  const sub = Math.max(1, Math.floor(subframes) || 1);
+  const pieces = sub > 1 ? 12 : 6;
+  const minLen = Math.max(0.25, 1 / sub);
+  return Math.min(2, Math.max(minLen, duration / pieces));
+}
+
+/**
  * Round 18 (B1): splits totalFrames across workers so segment frame counts differ by at most 1.
  */
 export function computeAutoSegmentFrames(totalFrames: number, workers: number): number[] {
@@ -518,6 +541,18 @@ export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilitie
 }
 
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
+  if (input.backend === 'cpu') {
+    // CPU backend: each worker is a single-threaded capture loop (Electron main thread ~14 ms per
+    // 1080x1920 paint) plus compositor, renderer and 2 x264 threads, so throughput scales with cores
+    // until they saturate. Measured on 4 cores, dom-motion 1080x1920: sub=1 best at 3 workers
+    // (x264 needs the spare core), sub=8 best at 4. No NVENC or GPU start-up cost to amortize, so
+    // there is no short-clip cap; render() splits short clips evenly ('auto' segments) instead.
+    const logical = Math.max(1, Number(input.logicalCores) || 1);
+    let w = (input.subframes ?? 1) > 1 ? logical : logical - 1;
+    w = Math.max(1, Math.min(8, w));
+    if (typeof input.segments === 'number' && input.segments > 0) w = Math.min(w, input.segments);
+    return w;
+  }
   const physicalCores = Number(input.physicalCores) || 0;
   const logicalCores = Math.max(1, Number(input.logicalCores) || 1);
   const vramMiB = Number(input.vramMiB) || 0;
@@ -687,7 +722,8 @@ export function buildFfmpegArgs(
   qp: number,
   crf: number,
   outputPath: string,
-  preset: NvencPreset = 'balanced'
+  preset: NvencPreset = 'balanced',
+  backend: Backend = resolveBackend()
 ): string[] {
   const inputArgs = [
     ffmpegBin,
@@ -720,7 +756,13 @@ export function buildFfmpegArgs(
       '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
     ];
   } else {
-    codecArgs = ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf), '-threads', '2'];
+    // On the CPU backend libx264 competes with page compositing for the same cores, and 'medium'
+    // (~19 ms per 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline.
+    // --preset picks the trade-off there: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
+    const x264Preset = backend === 'cpu'
+      ? (preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast')
+      : 'medium';
+    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
   }
 
   return [
@@ -1420,22 +1462,48 @@ function resolveRuntimeConfig(opts: {
     vramMiB: gpuCaps.vramMiB,
     nvencEngines: detectedNvencEngines,
     encoder,
-    durationSec: opts.durationSec
+    durationSec: opts.durationSec,
+    backend: resolveBackend(),
+    subframes
   });
   const requestedWorkers = opts.workers ?? defaultWorkers;
 
   return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, gpuCaps, usedCachedGpuCaps };
 }
 
-/** Chromium switches for a render: GPU raster, plus Skia Graphite when asked for. */
-export function chromiumArgsFor(options: { graphite?: boolean }): string[] {
+/**
+ * Chromium switches for a render: GPU raster (plus Skia Graphite when asked for) on the Windows GPU
+ * backend, software compositing with SwiftShader WebGL on the CPU backend.
+ */
+export function chromiumArgsFor(options: { graphite?: boolean }, backend = resolveBackend()): string[] {
+  if (backend === 'cpu') return CPU_BACKEND_ARGS;
   return options.graphite ? [...GPU_RASTER_ARGS, '--enable-skia-graphite'] : GPU_RASTER_ARGS;
+}
+
+function streamBackendHint(): string {
+  return resolveBackend() === 'cpu'
+    ? ' The portable CPU backend encodes with ffmpeg, so it renders to a file only: use -o out.mp4 instead of -o -.'
+    : '';
+}
+
+/** Rejects options that only the Windows GPU backend implements, with a reason the user can act on. */
+function assertBackendSupports(opts: { atlas?: boolean; blurMode?: BlurMode }): void {
+  if (resolveBackend() !== 'cpu') return;
+  const where = process.platform === 'win32'
+    ? 'SEEK2MP4_BACKEND=cpu is set'
+    : `this machine runs ${process.platform}, which has no Direct3D 11`;
+  if (opts.blurMode === 'optical-flow') {
+    throw new Error(`blurMode "optical-flow" (--nvof) needs the Windows GPU backend with an NVIDIA GPU (${where}). Use subframes (--subframes N) for motion blur instead.`);
+  }
+  if (opts.atlas) {
+    throw new Error(`--atlas needs the Windows GPU backend (${where}).`);
+  }
 }
 
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
-  assertSupportedPlatform();
   validateOptions(options);
+  assertBackendSupports(options);
   const format: OutputFormat = options.format ?? 'mp4';
   if (format === 'fmp4') {
     if (options.audio && options.audio !== 'none' && options.audio !== 'auto') {
@@ -1493,14 +1561,16 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       liveGpuProbe: attempt > 0
     });
     const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
-    const segmentSeconds = resolveSegmentSeconds(options.segmentSeconds, options.duration, rc.requestedWorkers);
+    const segmentSecondsOpt = options.segmentSeconds
+      ?? (resolveBackend() === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
+    const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
       const { totalFrames, segments } = buildSegments({
         duration: options.duration, fps: options.fps, segmentSeconds,
-        autoWorkers: options.segmentSeconds === 'auto' ? rc.requestedWorkers : undefined,
+        autoWorkers: segmentSecondsOpt === 'auto' ? rc.requestedWorkers : undefined,
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
         preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
@@ -1528,7 +1598,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         };
       }
 
-      const verifyCachedGpu = rc.usedCachedGpuCaps && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+      const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
         poolResult = await runWorkerPool({
@@ -1632,8 +1702,8 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
   const stream = new PassThrough();
   const done = (async (): Promise<RenderResult> => {
     const tStart = performance.now();
-    assertSupportedPlatform();
     validateOptions({ ...options, output: '<stream>' });
+    assertBackendSupports(options);
     const url = resolveEntryUrl(options.entry);
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
@@ -1641,7 +1711,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
     if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
-      throw new Error('renderStream() requires the native D3D11 Direct NVENC engine (NVIDIA GPU without SEEK2MP4_MUX=ffmpeg / --encoder x264).');
+      throw new Error('renderStream() requires the native D3D11 Direct NVENC engine (NVIDIA GPU without SEEK2MP4_MUX=ffmpeg / --encoder x264).' + streamBackendHint());
     }
     await ensureElectronRuntime();
     const electronBin = resolveElectronBinary();
@@ -1726,7 +1796,6 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
 }
 
 export async function createRenderer(options: RendererOptions): Promise<Renderer> {
-  assertSupportedPlatform();
   validateOptions({
     entry: options.entry || 'about:blank', output: 'warm.mp4',
     width: options.width, height: options.height, fps: options.fps, duration: 1,
@@ -1734,6 +1803,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     workers: options.workers, seek: options.seek, remotion: options.remotion, atlas: options.atlas,
     encoder: options.encoder, preset: options.preset, qp: options.qp, crf: options.crf, ffmpegPath: options.ffmpegPath
   });
+  assertBackendSupports(options);
 
   const initialUrl = options.entry ? resolveEntryUrl(options.entry) : '';
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
@@ -1747,7 +1817,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   let closed = false;
   let pool: PersistentPool;
   try {
-    const verifyCachedGpu = rc.usedCachedGpuCaps && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+    const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
@@ -1799,7 +1869,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
       }
       const format: OutputFormat = job.format ?? 'mp4';
-      const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
+      const jobSegmentSeconds = job.segmentSeconds
+        ?? (resolveBackend() === 'cpu' && format !== 'fmp4' ? cpuCanonicalSegmentSeconds(job.duration, rc.subframes) : undefined);
+      const segmentSeconds = resolveSegmentSeconds(jobSegmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
       const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
       if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.render()).');
       if (job.remotion !== undefined) validateRemotionOptions(job.remotion, job.seek ?? options.seek ?? 'auto');
@@ -1811,7 +1883,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
       const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
-      if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.');
+      if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
       const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
@@ -1935,7 +2007,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         }
         const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, true);
         if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
-          throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.');
+          throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
         }
         const jobUrl = job.entry ? resolveEntryUrl(job.entry) : activeUrl;
         if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.renderStream()).');

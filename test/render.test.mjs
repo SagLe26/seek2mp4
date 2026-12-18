@@ -9,7 +9,16 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
-import { electronRuntimeStatus } from '../dist/env.js';
+import { CPU_BACKEND_ARGS, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
+
+// The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
+// HLSL accumulator and no NVOF. Tests of those GPU-only paths skip there with this reason.
+const cpuBackend = resolveBackend() === 'cpu';
+const GPU_ONLY = 'needs the Windows Direct3D 11 GPU backend (running on the portable CPU backend)';
+
+// Standalone Electron harnesses: on the CPU backend (no GPU) WebGL needs SwiftShader, and Linux needs
+// the headless Ozone platform; the same switches seek2mp4's own workers get.
+const harnessElectronArgs = () => (resolveBackend() === 'cpu' ? [...electronLaunchArgs('cpu'), ...CPU_BACKEND_ARGS] : []);
 import { packageVersion } from '../dist/setup.js';
 
 const W = 540;
@@ -481,7 +490,7 @@ describe('seek2mp4 render integration', () => {
     assert.ok(mid8 > mid1 + 4, `expected subframes=8 to produce more intermediate pixels than subframes=1 (mid8=${mid8}, mid1=${mid1})`);
   });
 
-  it('atlas mode matches the normal render on flat content, for 1 and 2 workers (subframes=8)', async () => {
+  it('atlas mode matches the normal render on flat content, for 1 and 2 workers (subframes=8)', { skip: cpuBackend && GPU_ONLY }, async () => {
     const outNormal = path.join(tmpDir, 'atlas-normal.mp4');
     const outAtlas1 = path.join(tmpDir, 'atlas-w1.mp4');
     const outAtlas2 = path.join(tmpDir, 'atlas-w2.mp4');
@@ -499,8 +508,14 @@ describe('seek2mp4 render integration', () => {
   it('rejects atlas mode for an http(s) entry', async () => {
     await assert.rejects(
       render({ entry: 'http://127.0.0.1:9/page.html', output: path.join(tmpDir, 'atlas-http.mp4'), width: W, height: H, fps: FPS, duration: 1, subframes: 8, atlas: true }),
-      /local file entry/
+      cpuBackend ? /local file entry|--atlas needs the Windows GPU backend/ : /local file entry/
     );
+  });
+
+  it('rejects --atlas and --nvof with a clear message on the portable CPU backend', { skip: !cpuBackend && 'only runs on the CPU backend' }, async () => {
+    const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 1 };
+    await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-atlas.mp4'), subframes: 8, atlas: true }), /--atlas needs the Windows GPU backend/);
+    await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-nvof.mp4'), blurMode: 'optical-flow' }), /optical-flow.*needs the Windows GPU backend/);
   });
 
   it('supports async window.seek(t) returning a Promise', async () => {
@@ -656,7 +671,7 @@ describe('seek2mp4 render integration', () => {
     assert.equal(sha256File(out1), sha256File(out2), 'motion-reel benchmark must be byte-identical across workers=1 vs workers=2');
   });
 
-  it('native D3D11 HLSL compute matches WebGL2 fallback bit-for-bit (subframes=8)', async () => {
+  it('native D3D11 HLSL compute matches WebGL2 fallback bit-for-bit (subframes=8)', { skip: cpuBackend && GPU_ONLY }, async () => {
     const outWebgl = path.join(tmpDir, 'parity-webgl.mp4');
     const outNativeYuv = path.join(tmpDir, 'parity-native-yuv.mp4');
     const outNativeNvenc = path.join(tmpDir, 'parity-native-nvenc.mp4');
@@ -815,7 +830,7 @@ describe('seek2mp4 render integration', () => {
     }
   });
 
-  it('supports Temporal Frame Atlas (--atlas with subframes=1 and --nvof) deterministically across workers', async (t) => {
+  it('supports Temporal Frame Atlas (--atlas with subframes=1 and --nvof) deterministically across workers', { skip: cpuBackend && GPU_ONLY }, async (t) => {
     const outSub1W1 = path.join(tmpDir, 'tatlas-sub1-w1.mp4');
     const outSub1W2 = path.join(tmpDir, 'tatlas-sub1-w2.mp4');
     const base1 = { entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, subframes: 1, atlas: true, segmentSeconds: 1 };
@@ -1877,7 +1892,7 @@ app.whenReady().then(async () => {
   }
 });
 `);
-    const r = spawnSync(electronPath, [harnessPath], { encoding: 'utf8', timeout: 100000, windowsHide: true });
+    const r = spawnSync(electronPath, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', timeout: 100000, windowsHide: true });
     assert.equal(r.status, 0, `toBlob matrix harness failed: ${r.stderr}\n${r.stdout}`);
     const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     assert.ok(data.checked >= 200, `expected >= 200 checked combinations, got ${data.checked}`);
@@ -2093,7 +2108,7 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
         }
       });
     `);
-    const r = spawnSync(electronBin, [harnessPath], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    const r = spawnSync(electronBin, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', timeout: 30000, windowsHide: true });
     assert.equal(r.status, 0, `convertToBlob matrix harness failed: ${r.stderr}`);
     const rep = JSON.parse(fs.readFileSync(outJson, 'utf8'));
     assert.deepEqual(rep.failures, [], `convertToBlob byte-parity failures: ${JSON.stringify(rep.failures)}`);
@@ -2273,6 +2288,12 @@ describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS vid
     return mse === 0 ? 99 : 10 * Math.log10((255 * 255) / mse);
   }
 
+  // Colour fidelity floor. Chromium's software YUV->RGB path (CPU backend: decoded VideoFrames are
+  // converted on the CPU) reconstructs blue with a ~4.6% smaller Cb gain than BT.709 (measured on
+  // in-gamut pixels: Y and V exact, U x0.954), costing 1-3 dB here. Frame alignment is still
+  // checked: a one-frame shift on these clips scores 23-25 dB.
+  const MIN_PSNR = cpuBackend ? 35 : 40;
+
   function assertMatchesRefAt3Times(outMp4, refMp4, srcFps, renFps, label) {
     for (const t of [0.25, 1.0, 1.75]) {
       const renIdx = Math.round(t * renFps);
@@ -2281,7 +2302,7 @@ describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS vid
       const got = extractFrameRgb(outMp4, renIdx);
       const ref = extractFrameRgb(refMp4, srcIdx);
       const p = computePsnr(got, ref);
-      assert.ok(p >= 40, `${label} at t=${t}s (ren f=${renIdx}, src f=${srcIdx}): expected PSNR >= 40 dB, got ${p.toFixed(2)} dB`);
+      assert.ok(p >= MIN_PSNR, `${label} at t=${t}s (ren f=${renIdx}, src f=${srcIdx}): expected PSNR >= ${MIN_PSNR} dB, got ${p.toFixed(2)} dB`);
     }
   }
 
@@ -2346,10 +2367,10 @@ describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS vid
       const qBL = extractFrameRgb(m1, idx30, 'crop=320:180:0:180');
       const qTR = extractFrameRgb(m1, idx30, 'crop=320:180:320:0');
       const qBR = extractFrameRgb(m1, idx30, 'crop=320:180:320:180');
-      assert.ok(computePsnr(qTL, ref30) >= 40, `f=${idx30} drawImage(hidden) PSNR < 40 dB`);
-      assert.ok(computePsnr(qBL, ref30) >= 40, `f=${idx30} createPattern(hidden) PSNR < 40 dB`);
-      assert.ok(computePsnr(qTR, ref60) >= 40, `f=${idx30} drawImage(detached) PSNR < 40 dB`);
-      assert.ok(computePsnr(qBR, ref60) >= 40, `f=${idx30} createImageBitmap(detached) PSNR < 40 dB`);
+      assert.ok(computePsnr(qTL, ref30) >= MIN_PSNR, `f=${idx30} drawImage(hidden) PSNR < ${MIN_PSNR} dB`);
+      assert.ok(computePsnr(qBL, ref30) >= MIN_PSNR, `f=${idx30} createPattern(hidden) PSNR < ${MIN_PSNR} dB`);
+      assert.ok(computePsnr(qTR, ref60) >= MIN_PSNR, `f=${idx30} drawImage(detached) PSNR < ${MIN_PSNR} dB`);
+      assert.ok(computePsnr(qBR, ref60) >= MIN_PSNR, `f=${idx30} createImageBitmap(detached) PSNR < ${MIN_PSNR} dB`);
     }
   });
 

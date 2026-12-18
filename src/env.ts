@@ -18,6 +18,47 @@ export const GPU_RASTER_ARGS = [
   '--disable-features=StatefulMemoryPressure'
 ];
 
+/**
+ * Chromium switches for the portable CPU backend: software compositing (Chromium's fastest
+ * no-GPU path; SwiftShader GPU compositing measured ~10x slower at 1080x1920), with WebGL kept
+ * alive through SwiftShader so three.js / PixiJS pages still render.
+ */
+export const CPU_BACKEND_ARGS = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=swiftshader-webgl',
+  '--enable-unsafe-swiftshader',
+  '--disable-features=StatefulMemoryPressure'
+];
+
+/**
+ * Which capture backend renders a job:
+ * - 'gpu': Windows, Direct3D 11 shared textures (+ NVENC / NVOF when present). The fast path.
+ * - 'cpu': everything else (Linux, macOS, cloud VMs, Colab, containers without a GPU), or
+ *   SEEK2MP4_BACKEND=cpu anywhere. Electron paints offscreen into a CPU bitmap, JS accumulates
+ *   subframes and packs YUV, ffmpeg encodes (h264_nvenc when ffmpeg has it, else libx264).
+ */
+export type Backend = 'gpu' | 'cpu';
+
+export function resolveBackend(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Backend {
+  const v = String(env.SEEK2MP4_BACKEND || '').trim().toLowerCase();
+  if (v === 'cpu') return 'cpu';
+  if (platform !== 'win32') return 'cpu';
+  return 'gpu';
+}
+
+/**
+ * Switches that must be on Electron's real command line (before the app script): they are read
+ * before worker.cjs runs, so app.commandLine.appendSwitch() would be too late for them.
+ */
+export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform = process.platform): string[] {
+  if (backend !== 'cpu' || platform !== 'linux') return [];
+  // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
+  // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
+  // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.
+  return ['--no-sandbox', '--ozone-platform=headless'];
+}
+
 export function shutterTimes(
   duration: number,
   fromT: number,
@@ -174,14 +215,11 @@ export function resolveFfmpeg(explicitPath?: string): string {
   );
 }
 
-export function assertSupportedPlatform(): void {
-  if (process.platform !== 'win32') {
-    throw new Error(
-      `seek2mp4 only runs on Windows with a D3D11 hardware GPU (detected platform "${process.platform}"). `
-      + 'It captures frames through Direct3D 11 shared textures, which other platforms do not provide.'
-    );
-  }
-}
+/**
+ * Kept for API compatibility. Every platform is supported now: Windows with a hardware GPU takes the
+ * Direct3D 11 path and everything else the portable CPU backend (see resolveBackend()).
+ */
+export function assertSupportedPlatform(): void {}
 
 export function killProcessTree(pid: number): void {
   if (!pid || pid <= 0) return;
@@ -191,8 +229,48 @@ export function killProcessTree(pid: number): void {
         stdio: 'ignore',
         windowsHide: true
       });
-    } else {
-      process.kill(pid, 'SIGKILL');
+      return;
     }
-  } catch {}
+  } catch {
+    return;
+  }
+  // POSIX: Electron is spawned as a process-group leader (spawnGroupOptions), and its zygote,
+  // renderer, GPU and network-service children stay in that group, so kill the whole group.
+  try { process.kill(-pid, 'SIGKILL'); } catch {}
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+}
+
+/**
+ * spawn() options that make a child the leader of its own process group on POSIX, so the whole
+ * Electron tree can be signalled and awaited as one (Windows uses taskkill /T instead).
+ */
+export function spawnGroupOptions(): { detached?: boolean } {
+  return process.platform === 'win32' ? {} : { detached: true };
+}
+
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * POSIX: waits until every process of the given groups has exited, SIGKILLing what is left after
+ * `graceMs`. Chromium's network service outlives the Electron main process by a few ms and writes
+ * its cache index on the way out; deleting the profile before that left a stray temp folder behind.
+ */
+export async function waitProcessGroupsExit(pgids: number[], graceMs = 1000): Promise<void> {
+  if (process.platform === 'win32') return;
+  const groups = pgids.filter((p) => Number.isInteger(p) && p > 0);
+  const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let deadline = Date.now() + graceMs;
+  while (groups.some(processGroupAlive) && Date.now() < deadline) await sleepMs(20);
+  for (const g of groups) {
+    if (processGroupAlive(g)) { try { process.kill(-g, 'SIGKILL'); } catch {} }
+  }
+  deadline = Date.now() + 1000;
+  while (groups.some(processGroupAlive) && Date.now() < deadline) await sleepMs(10);
 }

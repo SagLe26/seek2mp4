@@ -14,12 +14,34 @@ function pidAlive(pid) {
   }
 }
 
+// On POSIX the pool spawns Electron as a process-group leader (pgid = pid). Chromium helpers
+// (network service, GPU, zygote) can outlive the main process and keep writing into userDataDir,
+// so wait for the whole group, not just the leader.
+function groupAlive(pgid) {
+  if (process.platform === 'win32' || !(pgid > 0)) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const waitDeadline = Date.now() + 10_000;
   while (targetPid > 0 && pidAlive(targetPid) && Date.now() < waitDeadline) {
     await sleep(25);
+  }
+  if (groupAlive(targetPid)) {
+    const graceDeadline = Date.now() + 1000;
+    while (groupAlive(targetPid) && Date.now() < graceDeadline) await sleep(20);
+    if (groupAlive(targetPid)) {
+      try { process.kill(-targetPid, 'SIGKILL'); } catch {}
+      const killDeadline = Date.now() + 1000;
+      while (groupAlive(targetPid) && Date.now() < killDeadline) await sleep(20);
+    }
   }
 
   if (cfgPath) {

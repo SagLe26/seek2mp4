@@ -109,8 +109,9 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
 }
 
-async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk }) {
-  const addon = tryLoadNativeAddon();
+// `addonOverride` swaps in another engine with the same API (electron/cpu-acc.cjs on the CPU backend).
+async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
+  const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
 
   const wantDirectNvenc = encoder === 'nvenc'
@@ -138,6 +139,9 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   } catch (err) {
     if (wantNvof) throw err;
     return null;
+  }
+  if (addonOverride && (!initRes || !initRes.ok)) {
+    throw new Error('seek2mp4 CPU backend: ' + ((initRes && initRes.error) || 'engine init failed'));
   }
   if (!initRes || !initRes.ok) return null;
 

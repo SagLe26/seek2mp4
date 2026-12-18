@@ -1,0 +1,138 @@
+// Unit tests for the portable CPU backend: backend selection, launch switches, worker and segment
+// defaults, and the YUV kernels (WASM SIMD must match the JS reference byte for byte).
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { describe, it } from 'node:test';
+import { computeDefaultWorkers, cpuCanonicalSegmentSeconds } from '../dist/index.js';
+import { CPU_BACKEND_ARGS, electronLaunchArgs, resolveBackend } from '../dist/env.js';
+
+const require = createRequire(import.meta.url);
+const cpuAcc = require('../electron/cpu-acc.cjs');
+
+describe('resolveBackend', () => {
+  it('uses the GPU backend on Windows and the CPU backend everywhere else', () => {
+    assert.equal(resolveBackend({}, 'win32'), 'gpu');
+    assert.equal(resolveBackend({}, 'linux'), 'cpu');
+    assert.equal(resolveBackend({}, 'darwin'), 'cpu');
+  });
+
+  it('honours SEEK2MP4_BACKEND=cpu on Windows, and the older webgl/native values keep the GPU backend', () => {
+    assert.equal(resolveBackend({ SEEK2MP4_BACKEND: 'cpu' }, 'win32'), 'cpu');
+    assert.equal(resolveBackend({ SEEK2MP4_BACKEND: ' CPU ' }, 'win32'), 'cpu');
+    assert.equal(resolveBackend({ SEEK2MP4_BACKEND: 'webgl' }, 'win32'), 'gpu');
+    assert.equal(resolveBackend({ SEEK2MP4_BACKEND: 'native' }, 'win32'), 'gpu');
+    assert.equal(resolveBackend({ SEEK2MP4_BACKEND: 'native' }, 'linux'), 'cpu');
+  });
+});
+
+describe('electronLaunchArgs', () => {
+  it('runs headless and unsandboxed only for the CPU backend on Linux', () => {
+    assert.deepEqual(electronLaunchArgs('cpu', 'linux'), ['--no-sandbox', '--ozone-platform=headless']);
+    assert.deepEqual(electronLaunchArgs('cpu', 'darwin'), []);
+    assert.deepEqual(electronLaunchArgs('cpu', 'win32'), []);
+    assert.deepEqual(electronLaunchArgs('gpu', 'win32'), []);
+  });
+
+  it('CPU Chromium switches keep WebGL alive through SwiftShader', () => {
+    assert.ok(CPU_BACKEND_ARGS.includes('--use-angle=swiftshader-webgl'));
+    assert.ok(CPU_BACKEND_ARGS.includes('--force-color-profile=srgb'));
+    assert.ok(!CPU_BACKEND_ARGS.includes('--use-angle=d3d11'));
+  });
+});
+
+describe('CPU backend defaults', () => {
+  const base = { nvencEngines: 0, encoder: 'x264', backend: 'cpu' };
+
+  it('leaves a core for x264 at subframes=1 and uses every core with motion blur', () => {
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 4, subframes: 1 }), 3);
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 4, subframes: 8 }), 4);
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 2, subframes: 1 }), 1);
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 1, subframes: 1 }), 1);
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 64, subframes: 1 }), 8);
+    assert.equal(computeDefaultWorkers({ ...base, logicalCores: 8, subframes: 1, segments: 2 }), 2);
+  });
+
+  it('segment length depends only on duration and subframes, never on the worker count', () => {
+    assert.equal(cpuCanonicalSegmentSeconds(6, 1), 1);
+    assert.equal(cpuCanonicalSegmentSeconds(60, 1), 2);
+    assert.equal(cpuCanonicalSegmentSeconds(1, 1), 1); // sub=1 frames are cheap: no segment under 1 s
+    assert.equal(cpuCanonicalSegmentSeconds(2, 8), 0.25);
+    assert.equal(cpuCanonicalSegmentSeconds(6, 8), 0.5);
+    assert.equal(cpuCanonicalSegmentSeconds(1, 2), 0.5);
+  });
+});
+
+describe('CPU YUV kernels', () => {
+  const W = 34, H = 6;
+  const yuvBytes = W * H + 2 * (W >> 1) * (H >> 1);
+  const solid = (r, g, b) => {
+    const bmp = Buffer.alloc(W * (H + 1) * 4);
+    for (let i = 0; i < W * H; i++) { bmp[i * 4] = b; bmp[i * 4 + 1] = g; bmp[i * 4 + 2] = r; bmp[i * 4 + 3] = 255; }
+    return bmp;
+  };
+  const planes = (yuv) => ({
+    y: yuv.subarray(0, W * H),
+    u: yuv.subarray(W * H, W * H + (W >> 1) * (H >> 1)),
+    v: yuv.subarray(W * H + (W >> 1) * (H >> 1), yuvBytes)
+  });
+  // Dither moves each channel by at most 1 code value before the matrix, so allow +-1.
+  const near = (arr, want) => arr.every((v) => Math.abs(v - want) <= 1);
+
+  for (const [name, rgb, yuv] of [
+    ['black', [0, 0, 0], [16, 128, 128]],
+    ['white', [255, 255, 255], [235, 128, 128]],
+    ['grey', [128, 128, 128], [126, 128, 128]],
+    ['red', [255, 0, 0], [63, 102, 240]]
+  ]) {
+    it(`maps ${name} to BT.709 TV-range YUV`, () => {
+      const k = cpuAcc.createJsKernels(W, H, 1, 1701);
+      const p = planes(k.packBgra(solid(...rgb)));
+      assert.ok(near(p.y, yuv[0]), `Y ${[...new Set(p.y)]}`);
+      assert.ok(near(p.u, yuv[1]), `U ${[...new Set(p.u)]}`);
+      assert.ok(near(p.v, yuv[2]), `V ${[...new Set(p.v)]}`);
+    });
+  }
+
+  it('averaging N identical subframes gives the same bytes as one frame', () => {
+    const bmp = solid(200, 30, 90);
+    const one = Buffer.from(cpuAcc.createJsKernels(W, H, 1, 1701).packBgra(bmp));
+    const k = cpuAcc.createJsKernels(W, H, 5, 1701);
+    for (let i = 0; i < 5; i++) k.accumulate(bmp, i === 0);
+    assert.ok(Buffer.from(k.packSum()).equals(one));
+  });
+
+  it('WASM SIMD kernels match the JS reference byte for byte (when the module loads)', (t) => {
+    const W2 = 66, H2 = 10; // odd number of 16-pixel blocks: exercises the scalar tail too
+    const rnd = (seed) => {
+      const b = Buffer.alloc(W2 * (H2 + 1) * 4);
+      for (let i = 0; i < b.length; i++) b[i] = (Math.imul(i + 7919 * seed, 2654435761) >>> 24) & 255;
+      return b;
+    };
+    const wa1 = cpuAcc.createWasmKernels(W2, H2, 1, 1701);
+    if (!wa1) { t.skip('electron/cpu-pack.wasm not built or SEEK2MP4_CPU_WASM=0'); return; }
+    assert.ok(cpuAcc.wasmMatchesReference());
+    const js1 = cpuAcc.createJsKernels(W2, H2, 1, 1701);
+    for (let s = 0; s < 3; s++) {
+      assert.ok(Buffer.from(wa1.packBgra(rnd(s))).equals(Buffer.from(js1.packBgra(rnd(s)))), `pack_bgra seed ${s}`);
+    }
+    for (const sub of [2, 3, 4, 8, 16, 32]) {
+      const js = cpuAcc.createJsKernels(W2, H2, sub, 99);
+      const wa = cpuAcc.createWasmKernels(W2, H2, sub, 99);
+      assert.ok(wa, `wasm kernels for sub=${sub}`);
+      for (let i = 0; i < sub; i++) { js.accumulate(rnd(i), i === 0); wa.accumulate(rnd(i), i === 0); }
+      assert.ok(Buffer.from(wa.packSum()).equals(Buffer.from(js.packSum())), `pack_sum sub=${sub}`);
+    }
+  });
+});
+
+describe('setup on bare Linux images', async () => {
+  const { electronLibraryFix } = await import('../dist/setup.js');
+  it('suggests the apt packages when Electron is missing a shared library', () => {
+    const fix = electronLibraryFix('electron: error while loading shared libraries: libnss3.so: cannot open shared object file', 'linux');
+    assert.ok(fix);
+    assert.match(fix.command, /apt-get install -y .*libnss3/);
+    assert.match(fix.scope, /libnss3\.so is missing/);
+    assert.equal(electronLibraryFix('some other crash', 'linux'), null);
+    assert.equal(electronLibraryFix('error while loading shared libraries: x.so: nope', 'win32'), null);
+  });
+});

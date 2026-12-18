@@ -1,11 +1,11 @@
 ---
 name: seek2mp4
-description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hyperframes) to deterministic MP4 on Windows with the seek2mp4 CLI. Use when the user wants to install or set up seek2mp4, turn a web page or animation into a video, pick render options (speed, quality, file size, motion blur), stream fMP4, or benchmark their machine.
+description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hyperframes) to deterministic MP4 with the seek2mp4 CLI (Windows GPU fast path; portable CPU backend on Linux, macOS, containers and Colab). Use when the user wants to install or set up seek2mp4, turn a web page or animation into a video, pick render options (speed, quality, file size, motion blur), stream fMP4, or benchmark their machine.
 ---
 
 # seek2mp4
 
-seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`, and seek2mp4 encodes on the GPU. It runs on **Windows only** and needs a hardware GPU. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs fall back to ffmpeg and are several times slower.
+seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`, and seek2mp4 encodes on the GPU. It is fastest on **Windows with a hardware GPU**: NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC); Intel and AMD GPUs fall back to ffmpeg and are several times slower. On Linux, macOS, containers, CI and Colab it switches automatically to a **portable CPU backend**: same commands and output, needs ffmpeg, several times slower than the GPU path, and `--nvof` / `--atlas` are rejected there (use `--subframes N` for motion blur).
 
 Prefer calling an installed `seek2mp4` binary directly (`seek2mp4 <command>` if installed globally, or `.\node_modules\.bin\seek2mp4 <command>` in a project) rather than `npx` per clip: `npx` adds **~0.6 s** (+524–619 ms measured) of launcher overhead before `seek2mp4` even starts. If `seek2mp4` is not installed yet, installing it (`npm install -g seek2mp4`, or as a project dependency) changes the user's machine or project: explain the ~0.6 s per-clip saving and ask before installing; otherwise keep using `npx`. Use `npx -y seek2mp4` only for one-off setup/install (in PowerShell, `npx.cmd` if running scripts is disabled), and add `--daemon` when rendering multiple clips in a row. Each install location keeps its own setup state, so run setup with the same binary/command you render with.
 
@@ -25,6 +25,8 @@ Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to
   - `gpu-adapter`: a laptop with two GPUs runs Electron on the integrated GPU. The fix, `seek2mp4 setup --apply gpu-preference`, sets the Windows graphics preference for seek2mp4's own `electron.exe` only.
   - `ffmpeg`: ffmpeg is only required without NVIDIA NVENC. It is installed with `winget`.
   - `node`: Node.js is older than 22.12.
+  - `gpu` with `warn` and "Portable CPU backend": normal on Linux/macOS/Colab, not a problem to fix. Tell the user renders run on the CPU (slower; no `--nvof`/`--atlas`).
+  - `gpu` with `fail` and "system libraries are missing" (Linux): the fix is an `apt-get install` of Chromium's shared libraries. On Colab drop `sudo`.
 - Tell the user these as well, even though setup cannot fix them:
   - Laptops render much faster **on AC power** with Windows power mode set to **Best performance**.
   - An old NVIDIA driver can hide NVENC or NVOF. Point the user to the NVIDIA driver download page; do not install drivers yourself.

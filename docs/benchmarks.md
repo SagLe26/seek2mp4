@@ -147,6 +147,10 @@ RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-
 - The warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` uses 2 workers by default while `render` uses 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Pass `--workers 4` to compare.
 - A simple sequential Playwright script (one browser) is several times slower again: on an RTX 3060 Laptop, 79 s with PNG for the same 6 s clip.
 
+### On a machine without a GPU (portable CPU backend)
+
+On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). On a 4-core VM with no GPU, 1080x1920@60 `dom-motion`, libx264 for both: 6 s without blur 5.01 s vs 7.29 s for the best Playwright setup (1.5x); 2 s with 8 subframes 7.04 s vs 16.96 s (2.4x).
+
 ## Compared with Remotion and HyperFrames' own renderers
 
 The same project rendered by each framework's CLI and by seek2mp4, stock pages, no shims. RTX 5060 desktop, i5-12400F, seek2mp4 0.1.3 (December 2026). Wall times are measured around `npx` on both sides, so both include process startup; renderers' browsers were already downloaded.

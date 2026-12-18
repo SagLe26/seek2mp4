@@ -4,14 +4,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  CPU_BACKEND_ARGS,
   electronDir,
+  electronLaunchArgs,
   electronRuntimeStatus,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
+  resolveBackend,
   packageRoot,
   resolveElectronBinary,
-  resolveFfmpeg
+  resolveFfmpeg,
+  spawnGroupOptions,
+  waitProcessGroupsExit
 } from './env.js';
 import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
 
@@ -27,6 +32,43 @@ export interface SetupOptions {
 function nodeVersionOk(): boolean {
   const [major, minor] = process.versions.node.split('.').map(Number);
   return major > MIN_NODE[0] || (major === MIN_NODE[0] && minor >= MIN_NODE[1]);
+}
+
+// Install commands for the tools setup may ask for, per platform. All need the user's consent.
+function installHint(tool: 'node' | 'ffmpeg'): { command: string; scope: string; undo?: string } {
+  if (process.platform === 'win32') {
+    return tool === 'node'
+      ? { command: 'winget install --id OpenJS.NodeJS.LTS -e', scope: 'Installs or upgrades Node.js for the whole user account' }
+      : { command: 'winget install --id Gyan.FFmpeg -e', scope: 'Installs ffmpeg for the whole user account and adds it to PATH (open a new terminal afterwards)', undo: 'winget uninstall --id Gyan.FFmpeg -e' };
+  }
+  if (process.platform === 'darwin') {
+    return tool === 'node'
+      ? { command: 'brew install node@22', scope: 'Installs Node.js 22 with Homebrew' }
+      : { command: 'brew install ffmpeg', scope: 'Installs ffmpeg with Homebrew', undo: 'brew uninstall ffmpeg' };
+  }
+  return tool === 'node'
+    ? { command: 'curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs', scope: 'Installs Node.js 22 system-wide from NodeSource (Debian/Ubuntu; use your distro\'s package manager elsewhere)' }
+    : { command: 'sudo apt-get install -y ffmpeg', scope: 'Installs ffmpeg system-wide (Debian/Ubuntu; use your distro\'s package manager elsewhere)', undo: 'sudo apt-get remove -y ffmpeg' };
+}
+
+/**
+ * Chromium's runtime libraries, by Debian/Ubuntu package (libgtk-3-0 pulls in ATK, Cairo, Pango and
+ * the X11 client libraries). Bare cloud images (Colab, Docker slim, CI runners) often lack them.
+ * Ubuntu 24.04 renamed some packages with a t64 suffix, so try that set if the first one fails.
+ */
+const ELECTRON_LINUX_PACKAGES = 'libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommon0 libdrm2';
+const ELECTRON_LINUX_PACKAGES_T64 = 'libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2';
+
+export function electronLibraryFix(stderr: string, platform: NodeJS.Platform = process.platform): SetupFix | null {
+  if (platform !== 'linux') return null;
+  const m = /error while loading shared libraries: (\S+?):/.exec(stderr);
+  if (!m) return null;
+  return {
+    command: `sudo apt-get install -y ${ELECTRON_LINUX_PACKAGES} || sudo apt-get install -y ${ELECTRON_LINUX_PACKAGES_T64}`,
+    consent: true,
+    scope: `Electron cannot start: ${m[1]} is missing. Installs the shared libraries Chromium needs, system-wide (Debian/Ubuntu; on Colab drop "sudo").`,
+    tradeoff: 'About 50-100 MB of system libraries; nothing else changes.'
+  };
 }
 
 function errorMessage(err: unknown): string {
@@ -53,26 +95,28 @@ function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nv
 
 // Launches one offscreen Electron worker in probe mode: it creates the WebGL2 accumulator,
 // reports the GPU renderer string and exits, without loading a page or encoding.
-function probeGpu(electronBin: string): Promise<string> {
+function probeGpu(electronBin: string, backend = resolveBackend()): Promise<string> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-setup-'));
   const cfgPath = path.join(tmpDir, 'probe.json');
   const userDataDir = path.join(tmpDir, 'ud');
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(cfgPath, JSON.stringify({
     probeEnvOnly: true,
+    backend,
     W: 16,
     H: 16,
     sub: 1,
-    chromiumArgs: GPU_RASTER_ARGS,
+    chromiumArgs: backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS,
     userDataDir,
     parentPid: process.pid
   }));
 
   return new Promise<string>((resolve, reject) => {
-    const proc = spawn(electronBin, [path.join(electronDir(), 'worker.cjs')], {
+    const proc = spawn(electronBin, [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
       env: { ...process.env, SEEK2MP4_CFG: cfgPath },
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      ...spawnGroupOptions()
     });
     let out = '';
     let stderr = '';
@@ -81,10 +125,14 @@ function probeGpu(electronBin: string): Promise<string> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (proc.pid && proc.exitCode === null) killProcessTree(proc.pid);
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-      if (err) reject(err);
-      else resolve(renderer || '');
+      // On POSIX kill the whole process group even after the leader exited: Chromium helpers can
+      // outlive it and keep writing into userDataDir, so wait for them before removing tmpDir.
+      if (proc.pid && (proc.exitCode === null || process.platform !== 'win32')) killProcessTree(proc.pid);
+      void waitProcessGroupsExit(proc.pid ? [proc.pid] : []).finally(() => {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        if (err) reject(err);
+        else resolve(renderer || '');
+      });
     };
     const timer = setTimeout(() => finish(new Error('GPU probe timed out after 60s')), 60000);
 
@@ -210,7 +258,10 @@ export function readValidatedSetupGpuCaps(): GpuCapabilities | null {
 // wiped a state file kept inside it. One file per install folder, because the GPU preference and
 // the Electron runtime belong to that install's electron.exe.
 function defaultStateDir(): string {
-  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'seek2mp4');
+  if (process.env.LOCALAPPDATA || process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'seek2mp4');
+  }
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'seek2mp4');
 }
 const GPU_PREF_KEY = 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences';
 
@@ -310,7 +361,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     : {
         id: 'node', status: 'warn',
         summary: `Node.js ${process.versions.node}: Electron 45 expects >= ${MIN_NODE.join('.')}`,
-        fix: { command: 'winget install --id OpenJS.NodeJS.LTS -e', consent: true, scope: 'Installs or upgrades Node.js for the whole user account', tradeoff: 'Other Node.js projects on this machine will also use the new version.' }
+        fix: { ...installHint('node'), consent: true, tradeoff: 'Other Node.js projects on this machine will also use the new version.' }
       });
 
   let electronBin = '';
@@ -322,16 +373,35 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     checks.push({ id: 'electron', status: 'fail', summary: 'Electron runtime could not be downloaded', detail: errorMessage(err) });
   }
 
+  const backend = resolveBackend();
   const caps = getGpuCapabilities({ live: true });
   const gpuKey = getGpuFingerprint({ fresh: true });
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
   if (electronBin) {
     try {
-      renderer = await probeGpu(electronBin);
-      checks.push({ id: 'gpu', status: 'ok', summary: `GPU ${renderer}` });
+      renderer = await probeGpu(electronBin, backend);
+      checks.push(backend === 'cpu'
+        ? {
+            id: 'gpu', status: 'warn',
+            summary: `Portable CPU backend: ${renderer}`,
+            detail: process.platform === 'win32'
+              ? 'SEEK2MP4_BACKEND=cpu is set. Unset it to use the Direct3D 11 GPU path, which is several times faster.'
+              : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `
+                + 'Renders work everywhere but are several times slower than the Windows GPU path; --nvof and --atlas are unavailable.'
+          }
+        : { id: 'gpu', status: 'ok', summary: `GPU ${renderer}` });
     } catch (err) {
-      checks.push({ id: 'gpu', status: 'fail', summary: 'No usable hardware GPU in Electron', detail: errorMessage(err) });
+      const libFix = electronLibraryFix(errorMessage(err));
+      checks.push({
+        id: 'gpu', status: 'fail',
+        summary: libFix
+          ? 'Electron could not start: system libraries are missing'
+          : backend === 'cpu' ? 'Electron could not start for the CPU backend' : 'No usable hardware GPU in Electron',
+        detail: errorMessage(err)
+          + (backend === 'gpu' ? '\nNo GPU? Set SEEK2MP4_BACKEND=cpu to render on the CPU instead (several times slower).' : ''),
+        ...(libFix ? { fix: libFix } : {})
+      });
     }
   }
 
@@ -358,7 +428,9 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     checks.push({ id: 'gpu-adapter', status: 'ok', summary: 'Electron renders on the NVIDIA GPU' });
   }
 
-  if (caps.nvencAvailable) {
+  if (backend === 'cpu') {
+    // Encoding goes through ffmpeg; the ffmpeg check below reports which encoders it has.
+  } else if (caps.nvencAvailable) {
     checks.push({ id: 'nvenc', status: 'ok', summary: `Direct NVENC: ${caps.nvencEngines} engine${caps.nvencEngines === 1 ? '' : 's'}` });
     checks.push(caps.nvofAvailable
       ? { id: 'nvof', status: 'ok', summary: `NVIDIA Optical Flow (--nvof) API ${caps.nvofApiVersion || 'ok'}` }
@@ -374,10 +446,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   // ffmpeg is only needed without Direct NVENC (or for --encoder qsv|amf|x264).
   let ffmpegBin: string | null = null;
   const ffmpegFix: SetupFix = {
-    command: 'winget install --id Gyan.FFmpeg -e',
+    ...installHint('ffmpeg'),
     consent: true,
-    scope: 'Installs ffmpeg for the whole user account and adds it to PATH (open a new terminal afterwards)',
-    undo: 'winget uninstall --id Gyan.FFmpeg -e',
     tradeoff: caps.nvencAvailable
       ? 'Optional on this machine: only needed for --encoder qsv|amf|x264.'
       : 'Required on this machine: without NVIDIA NVENC every render encodes through ffmpeg.'

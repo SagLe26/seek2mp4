@@ -7,11 +7,11 @@ Turn any HTML page into a deterministic H.264 MP4. Your page defines `window.see
 - **Motion blur:** real subframe blur, or hardware optical-flow blur from one capture per frame (`--nvof`).
 - **More than a file:** live fragmented MP4 streaming, audio pass-through from the page's video, and a warm renderer for many renders in a row.
 
-Windows 10/11 with a hardware GPU only. NVIDIA (RTX 20 series or newer) gets the full fast path.
+Fastest on Windows 10/11 with a hardware GPU; NVIDIA (RTX 20 series or newer) gets the full fast path. On Linux, macOS, containers, CI and Colab it switches automatically to a [portable CPU backend](docs/cpu-backend.md): same commands and output format, several times slower than the GPU path but 1.5–2.4x faster than Playwright screenshots into ffmpeg on the same machine. `--nvof` and `--atlas` need the GPU path.
 
 ## Install with your AI agent
 
-Paste this into Claude Code, Codex, Cursor or any coding agent on the Windows machine:
+Paste this into Claude Code, Codex, Cursor or any coding agent on the machine that will render:
 
 ```text
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
@@ -95,6 +95,7 @@ Default worker count scales automatically from physical CPU cores, dedicated GPU
 | [Options](docs/options.md) | Every option, CLI command and environment variable, and which to pick |
 | [API](docs/api.md) | `render()`, `createRenderer()`, `renderStream()` |
 | [Features](docs/features.md) | Motion blur, atlas, `--nvof`, audio, streaming, daemon, limitations |
+| [CPU backend](docs/cpu-backend.md) | Linux, macOS, cloud and Colab: install, speed, differences from the GPU path |
 | [Benchmarks](docs/benchmarks.md) | Current numbers, history, comparison with Playwright |
 | [Architecture](docs/architecture.md) and [internals](docs/internals.md) | How the pipeline works |
 | [Performance research](docs/PERFORMANCE-RESEARCH.md) | How every bottleneck was found and fixed (Vietnamese) |

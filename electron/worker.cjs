@@ -6,6 +6,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
+const { createCpuAddon } = require('./cpu-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 const { resolvePaintRate, collectChromiumSwitches, IDLE_PUMP_PAINT_RATE } = require('./paint-rate.cjs');
 
@@ -22,6 +23,10 @@ if (!cfgPath) {
   process.exit(1);
 }
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+// 'cpu': portable backend (Linux/macOS/no GPU). Electron paints offscreen into CPU bitmaps and
+// electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
+// segments, ffmpeg) is shared with the Windows GPU backend.
+const cpuBackend = cfg.backend === 'cpu';
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -203,6 +208,19 @@ if (typeof cfg.parentPid === 'number' && cfg.parentPid > 0) {
 }
 
 async function runProbeEnvOnly() {
+  if (cpuBackend) {
+    // No GPU to probe: report the software renderer; the setup self-test render proves capture works.
+    const { CPU_RENDERER_LABEL } = require('./cpu-acc.cjs');
+    globalClosing = true;
+    emitRaw({
+      type: 'env',
+      electronVersion: process.versions.electron || '',
+      chromeVersion: process.versions.chrome || '',
+      gpuRenderer: CPU_RENDERER_LABEL
+    });
+    app.exit(0);
+    return;
+  }
   const acc = new BrowserWindow({
     show: false, width: 16, height: 16,
     webPreferences: { nodeIntegration: true, contextIsolation: false, sandbox: false, backgroundThrottling: false }
@@ -394,7 +412,7 @@ async function runWorkerSlot(slotId) {
     enableLargerThanScreen: true,
     webPreferences: {
       partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
-      offscreen: { useSharedTexture: true },
+      offscreen: cpuBackend ? true : { useSharedTexture: true },
       backgroundThrottling: false,
       contextIsolation: false,
       sandbox: false,
@@ -634,6 +652,29 @@ async function runWorkerSlot(slotId) {
   };
   ipcMain.on('seek2mp4-painted-req', onPaintedReq);
   ipcMain.on('seek2mp4-invalidate', onInvalidate);
+
+  if (cpuBackend) {
+    // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
+    wc.on('paint', (_e, _dirty, image) => {
+      if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
+        if (onDroppedPaintProbe && !slotClosing && !globalClosing) onDroppedPaintProbe(performance.now());
+        return;
+      }
+      if (!image) return;
+      totalTexCaptured++;
+      totalTexReleased++;
+      const res = nativeAcc.processPaint(image.toBitmap(), () => {});
+      if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+        if (res.status === 'ok') {
+          recordFrameAck(res.id);
+          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+        } else if (res.status === 'rewind') {
+          pendingPaintReq = null;
+          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+        }
+      }
+    });
+  }
 
   wc.on('paint', (e) => {
     const tex = e.texture;
@@ -1029,7 +1070,9 @@ async function runWorkerSlot(slotId) {
     }
     const blurMode = cfg.blurMode === 'optical-flow' ? 'optical-flow' : 'subframe';
     const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
+    if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
     nativeAcc = await createNativeAccumulator({
+      addonOverride: cpuBackend ? createCpuAddon() : null,
       W,
       H,
       sub,

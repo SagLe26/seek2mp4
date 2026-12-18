@@ -83,7 +83,7 @@ Both keep RAM and VRAM in use while alive. Output is byte-identical to cold rend
 
 ## Limitations
 
-- **Windows only**, with a hardware D3D11 GPU. The fast path is verified on NVIDIA. There is no CPU-only fallback.
+- **Fast path on Windows only**, with a hardware D3D11 GPU (verified on NVIDIA). Elsewhere the [portable CPU backend](cpu-backend.md) renders several times slower, without `--nvof` or `--atlas`.
 - **Electron 45.0.0 only:** the offscreen `sharedTexture` API is experimental and may change.
 - **`100vh` is one pixel too tall** ([pages](pages.md#layout-caveats)).
 - **Remotion:** no `<OffthreadVideo>` or page audio. **HyperFrames:** no media clips ([pages](pages.md#pages-without-windowseek)).

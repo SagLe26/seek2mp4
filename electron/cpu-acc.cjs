@@ -1,0 +1,458 @@
+'use strict';
+
+// Portable CPU "soft addon": the same API that native-acc.cjs drives on native/seek2mp4_gpu.node,
+// implemented in JavaScript over Electron's software offscreen bitmaps (BGRA, W x (H + 1)).
+//
+//   paint bitmap ─► 8 px marker at y = H ─► stale / rewind / accept (same protocol as the D3D11
+//   engine and electron/acc.html) ─► Uint16 RGB subframe sum ─► dithered BT.709 TV-range YUV420p
+//   ─► native-acc.cjs YUV ring ─► ffmpeg stdin
+//
+// The colour pipeline follows electron/acc.html (WebGL2 fallback): integer subframe sums, rounding
+// (sum + (sub >> 1)) / sub, a static {-1, 0, +1} PCG3D dither (seed 1701), BT.709 TV-range luma and
+// 2x2 box-averaged chroma, in Q16 integer math. Output is identical across runs and worker counts;
+// it can differ from the D3D11 path by 1 level where a float product lands on a rounding tie.
+
+const MK = 8;
+const MAX_PENDING_YUV = 10;
+
+// PCG3D hash (Jarzynski & Olano, JCGT 2020), 32-bit unsigned arithmetic, as in the shaders.
+function pcg3d(x, y, z) {
+  x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+  y = (Math.imul(y, 1664525) + 1013904223) >>> 0;
+  z = (Math.imul(z, 1664525) + 1013904223) >>> 0;
+  x = (x + Math.imul(y, z)) >>> 0;
+  y = (y + Math.imul(z, x)) >>> 0;
+  z = (z + Math.imul(x, y)) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  y = (y ^ (y >>> 16)) >>> 0;
+  z = (z ^ (z >>> 16)) >>> 0;
+  x = (x + Math.imul(y, z)) >>> 0;
+  y = (y + Math.imul(z, x)) >>> 0;
+  z = (z + Math.imul(x, y)) >>> 0;
+  return [x, y, z];
+}
+
+// Per-pixel dither in {-1, 0, +1} for R, G, B, depending only on (x, y, seed): computed once.
+function buildDitherTable(W, H, seed) {
+  const t = new Int8Array(W * H * 3);
+  const s = seed >>> 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const v = pcg3d(x, y, s);
+      const o = (y * W + x) * 3;
+      t[o] = (v[0] % 3) - 1;
+      t[o + 1] = (v[1] % 3) - 1;
+      t[o + 2] = (v[2] % 3) - 1;
+    }
+  }
+  return t;
+}
+
+function decodeMarker(bmp, rowOff, stats) {
+  const b0 = bmp[rowOff], g0 = bmp[rowOff + 1], r0 = bmp[rowOff + 2];
+  for (let i = 1; i < MK; i++) {
+    const o = rowOff + i * 4;
+    if (bmp[o] !== b0 || bmp[o + 1] !== g0 || bmp[o + 2] !== r0) {
+      stats.markerDisagreements++;
+      return -1;
+    }
+  }
+  return r0 | (g0 << 8) | (b0 << 16);
+}
+
+// BT.709 TV-range matrix in Q16 fixed point (rounded so grey keeps U = V = 128 exactly):
+//   Y = 16 + 0.182586 R + 0.614231 G + 0.062007 B
+//   U = 128 - 0.100644 R - 0.338572 G + 0.439216 B   (2x2 box average)
+//   V = 128 + 0.439216 R - 0.398942 G - 0.040274 B
+// Integer math keeps the hot loop free of float rounding calls (~23 ms -> a few ms per 1080x1920
+// frame in V8) and is bit-exact on every machine, so output stays identical across worker counts.
+const KYR = 11966, KYG = 40254, KYB = 4064;          // sum 56284 = 0.858824 * 65536
+const KUR = -6596, KUG = -22189, KUB = 28785;        // sum 0
+const KVR = 28784, KVG = -26145, KVB = -2639;        // sum 0
+const Y_OFF = (16 << 16) + (1 << 15);
+const C_OFF = (128 << 18) + (1 << 17);               // chroma sums 4 pixels: Q16 * 4 = Q18
+
+/**
+ * Packs one frame into planar YUV420p (Y, then U, then V) in `out`.
+ * src: BGRA bitmap (sub === 1) or a Uint16 interleaved RGB sum (sub > 1, rounded through `div`).
+ */
+function packYuv420(out, W, H, dither, src, isSum, div) {
+  if (isSum) packFromSum(out, W, H, dither, src, div);
+  else packFromBgra(out, W, H, dither, src);
+}
+
+function packFromBgra(out, W, H, dt, src) {
+  const halfW = W >> 1;
+  const uBase = W * H;
+  const vBase = uBase + halfW * (H >> 1);
+  let ci = 0;
+  for (let y = 0; y < H; y += 2) {
+    const row0 = y * W, row1 = row0 + W;
+    for (let x = 0; x < W; x += 2) {
+      const p0 = row0 + x, p1 = p0 + 1, p2 = row1 + x, p3 = p2 + 1;
+      let o = p0 << 2, d = p0 * 3;
+      let r0 = src[o + 2] + dt[d], g0 = src[o + 1] + dt[d + 1], b0 = src[o] + dt[d + 2];
+      o = p1 << 2; d = p1 * 3;
+      let r1 = src[o + 2] + dt[d], g1 = src[o + 1] + dt[d + 1], b1 = src[o] + dt[d + 2];
+      o = p2 << 2; d = p2 * 3;
+      let r2 = src[o + 2] + dt[d], g2 = src[o + 1] + dt[d + 1], b2 = src[o] + dt[d + 2];
+      o = p3 << 2; d = p3 * 3;
+      let r3 = src[o + 2] + dt[d], g3 = src[o + 1] + dt[d + 1], b3 = src[o] + dt[d + 2];
+      r0 = r0 < 0 ? 0 : (r0 > 255 ? 255 : r0); g0 = g0 < 0 ? 0 : (g0 > 255 ? 255 : g0); b0 = b0 < 0 ? 0 : (b0 > 255 ? 255 : b0);
+      r1 = r1 < 0 ? 0 : (r1 > 255 ? 255 : r1); g1 = g1 < 0 ? 0 : (g1 > 255 ? 255 : g1); b1 = b1 < 0 ? 0 : (b1 > 255 ? 255 : b1);
+      r2 = r2 < 0 ? 0 : (r2 > 255 ? 255 : r2); g2 = g2 < 0 ? 0 : (g2 > 255 ? 255 : g2); b2 = b2 < 0 ? 0 : (b2 > 255 ? 255 : b2);
+      r3 = r3 < 0 ? 0 : (r3 > 255 ? 255 : r3); g3 = g3 < 0 ? 0 : (g3 > 255 ? 255 : g3); b3 = b3 < 0 ? 0 : (b3 > 255 ? 255 : b3);
+      out[p0] = (KYR * r0 + KYG * g0 + KYB * b0 + Y_OFF) >> 16;
+      out[p1] = (KYR * r1 + KYG * g1 + KYB * b1 + Y_OFF) >> 16;
+      out[p2] = (KYR * r2 + KYG * g2 + KYB * b2 + Y_OFF) >> 16;
+      out[p3] = (KYR * r3 + KYG * g3 + KYB * b3 + Y_OFF) >> 16;
+      const R = r0 + r1 + r2 + r3, G = g0 + g1 + g2 + g3, B = b0 + b1 + b2 + b3;
+      out[uBase + ci] = (KUR * R + KUG * G + KUB * B + C_OFF) >> 18;
+      out[vBase + ci] = (KVR * R + KVG * G + KVB * B + C_OFF) >> 18;
+      ci++;
+    }
+  }
+}
+
+function packFromSum(out, W, H, dt, src, div) {
+  const halfW = W >> 1;
+  const uBase = W * H;
+  const vBase = uBase + halfW * (H >> 1);
+  let ci = 0;
+  for (let y = 0; y < H; y += 2) {
+    const row0 = y * W, row1 = row0 + W;
+    for (let x = 0; x < W; x += 2) {
+      const p0 = row0 + x, p1 = p0 + 1, p2 = row1 + x, p3 = p2 + 1;
+      let d = p0 * 3;
+      let r0 = div[src[d]] + dt[d], g0 = div[src[d + 1]] + dt[d + 1], b0 = div[src[d + 2]] + dt[d + 2];
+      d = p1 * 3;
+      let r1 = div[src[d]] + dt[d], g1 = div[src[d + 1]] + dt[d + 1], b1 = div[src[d + 2]] + dt[d + 2];
+      d = p2 * 3;
+      let r2 = div[src[d]] + dt[d], g2 = div[src[d + 1]] + dt[d + 1], b2 = div[src[d + 2]] + dt[d + 2];
+      d = p3 * 3;
+      let r3 = div[src[d]] + dt[d], g3 = div[src[d + 1]] + dt[d + 1], b3 = div[src[d + 2]] + dt[d + 2];
+      r0 = r0 < 0 ? 0 : (r0 > 255 ? 255 : r0); g0 = g0 < 0 ? 0 : (g0 > 255 ? 255 : g0); b0 = b0 < 0 ? 0 : (b0 > 255 ? 255 : b0);
+      r1 = r1 < 0 ? 0 : (r1 > 255 ? 255 : r1); g1 = g1 < 0 ? 0 : (g1 > 255 ? 255 : g1); b1 = b1 < 0 ? 0 : (b1 > 255 ? 255 : b1);
+      r2 = r2 < 0 ? 0 : (r2 > 255 ? 255 : r2); g2 = g2 < 0 ? 0 : (g2 > 255 ? 255 : g2); b2 = b2 < 0 ? 0 : (b2 > 255 ? 255 : b2);
+      r3 = r3 < 0 ? 0 : (r3 > 255 ? 255 : r3); g3 = g3 < 0 ? 0 : (g3 > 255 ? 255 : g3); b3 = b3 < 0 ? 0 : (b3 > 255 ? 255 : b3);
+      out[p0] = (KYR * r0 + KYG * g0 + KYB * b0 + Y_OFF) >> 16;
+      out[p1] = (KYR * r1 + KYG * g1 + KYB * b1 + Y_OFF) >> 16;
+      out[p2] = (KYR * r2 + KYG * g2 + KYB * b2 + Y_OFF) >> 16;
+      out[p3] = (KYR * r3 + KYG * g3 + KYB * b3 + Y_OFF) >> 16;
+      const R = r0 + r1 + r2 + r3, G = g0 + g1 + g2 + g3, B = b0 + b1 + b2 + b3;
+      out[uBase + ci] = (KUR * R + KUG * G + KUB * B + C_OFF) >> 18;
+      out[vBase + ci] = (KVR * R + KVG * G + KVB * B + C_OFF) >> 18;
+      ci++;
+    }
+  }
+}
+
+function accumulate(sum, bmp, nPix, first) {
+  if (first) {
+    for (let i = 0, o = 0, d = 0; i < nPix; i++, o += 4, d += 3) {
+      sum[d] = bmp[o + 2]; sum[d + 1] = bmp[o + 1]; sum[d + 2] = bmp[o];
+    }
+  } else {
+    for (let i = 0, o = 0, d = 0; i < nPix; i++, o += 4, d += 3) {
+      sum[d] += bmp[o + 2]; sum[d + 1] += bmp[o + 1]; sum[d + 2] += bmp[o];
+    }
+  }
+}
+
+const CPU_RENDERER_LABEL = 'CPU (Chromium software compositor, SwiftShader WebGL)';
+
+// ---- Kernels --------------------------------------------------------------------------------------
+// Both kernels expose: packBgra(bmp) -> YUV Buffer, accumulate(bmp, first), packSum() -> YUV Buffer.
+// The returned Buffer is only valid until the next pack call (callers copy it out right away).
+
+function createJsKernels(W, H, sub, ditherSeed) {
+  const dither = buildDitherTable(W, H, ditherSeed);
+  const div = new Uint8Array(255 * sub + 1);
+  for (let v = 0; v < div.length; v++) div[v] = Math.floor((v + (sub >> 1)) / sub);
+  const sum = sub > 1 ? new Uint16Array(W * H * 3) : null;
+  const out = Buffer.allocUnsafe(W * H + 2 * (W >> 1) * (H >> 1));
+  return {
+    kind: 'js',
+    packBgra: (bmp) => { packFromBgra(out, W, H, dither, bmp); return out; },
+    accumulate: (bmp, first) => accumulate(sum, bmp, W * H, first),
+    packSum: () => { packFromSum(out, W, H, dither, sum, div); return out; }
+  };
+}
+
+let wasmModule;
+function loadWasmModule() {
+  if (wasmModule !== undefined) return wasmModule;
+  wasmModule = null;
+  if (process.env.SEEK2MP4_CPU_WASM === '0') return null;
+  try {
+    const bytes = require('node:fs').readFileSync(require('node:path').join(__dirname, 'cpu-pack.wasm'));
+    wasmModule = new WebAssembly.Module(bytes);
+  } catch {
+    wasmModule = null;
+  }
+  return wasmModule;
+}
+
+// (v * mul) >> 18 === floor(v / sub) for every v the kernel can see; else the JS kernels are used.
+function exactDivMul(sub) {
+  const mul = Math.ceil((1 << 18) / sub);
+  const vmax = 255 * sub + (sub >> 1);
+  for (let v = 0; v <= vmax; v++) {
+    if (Math.floor((v * mul) / (1 << 18)) !== Math.floor(v / sub)) return 0;
+  }
+  return mul;
+}
+
+function createWasmKernels(W, H, sub, ditherSeed, interleavedDither) {
+  const mod = loadWasmModule();
+  if (!mod) return null;
+  const mul = sub > 1 ? exactDivMul(sub) : 1;
+  if (!mul) return null;
+  const n = W * H;
+  const yuvBytes = n + 2 * (W >> 1) * (H >> 1);
+  const align = (v) => (v + 15) & ~15;
+  // Layout after the module's stack (__heap_base): dither R/G/B planes, bitmap, YUV out, sum planes.
+  const probe = new WebAssembly.Memory({ initial: 2 });
+  const inst0 = new WebAssembly.Instance(mod, { env: { memory: probe } });
+  const heapBase = align(inst0.exports.__heap_base.value);
+  const pDR = heapBase, pDG = align(pDR + n), pDB = align(pDG + n);
+  const pSrc = align(pDB + n);
+  const pOut = align(pSrc + W * (H + 1) * 4);
+  const pSR = align(pOut + yuvBytes), pSG = align(pSR + 2 * n), pSB = align(pSG + 2 * n);
+  const end = sub > 1 ? align(pSB + 2 * n) : pSR;
+  const memory = new WebAssembly.Memory({ initial: Math.ceil(end / 65536) + 1 });
+  const ex = new WebAssembly.Instance(mod, { env: { memory } }).exports;
+  const u8 = new Uint8Array(memory.buffer);
+  const dt = interleavedDither || buildDitherTable(W, H, ditherSeed);
+  const dR = new Int8Array(memory.buffer, pDR, n), dG = new Int8Array(memory.buffer, pDG, n), dB = new Int8Array(memory.buffer, pDB, n);
+  for (let i = 0, d = 0; i < n; i++, d += 3) { dR[i] = dt[d]; dG[i] = dt[d + 1]; dB[i] = dt[d + 2]; }
+  const out = Buffer.from(memory.buffer, pOut, yuvBytes);
+  const bmpBytes = W * H * 4;
+  return {
+    kind: 'wasm-simd',
+    packBgra: (bmp) => {
+      u8.set(bmp.subarray(0, bmpBytes), pSrc);
+      ex.pack_bgra(pOut, pSrc, pDR, pDG, pDB, W, H);
+      return out;
+    },
+    accumulate: (bmp, first) => {
+      u8.set(bmp.subarray(0, bmpBytes), pSrc);
+      ex.accumulate(pSR, pSG, pSB, pSrc, n, first ? 1 : 0);
+    },
+    packSum: () => {
+      ex.pack_sum(pOut, pSR, pSG, pSB, pDR, pDG, pDB, sub >> 1, mul, W, H);
+      return out;
+    }
+  };
+}
+
+// Runs both kernels on a small odd-width frame (SIMD body + scalar tail) and compares the bytes.
+let wasmVerified;
+function wasmMatchesReference() {
+  if (wasmVerified !== undefined) return wasmVerified;
+  wasmVerified = false;
+  try {
+    const W = 50, H = 6, sub = 3;
+    const bmps = [0, 1, 2].map((k) => {
+      const b = Buffer.alloc(W * (H + 1) * 4);
+      for (let i = 0; i < b.length; i++) b[i] = (Math.imul(i + 977 * k, 2654435761) >>> 24) & 255;
+      for (let i = 0; i < 64; i++) { b[i * 4] = 0; b[i * 4 + 1] = 255; b[i * 4 + 2] = k ? 255 : 0; }
+      return b;
+    });
+    const js = createJsKernels(W, H, 1, 1701), wa = createWasmKernels(W, H, 1, 1701);
+    if (!wa || !Buffer.from(wa.packBgra(bmps[0])).equals(Buffer.from(js.packBgra(bmps[0])))) return false;
+    const js3 = createJsKernels(W, H, sub, 1701), wa3 = createWasmKernels(W, H, sub, 1701);
+    if (!wa3) return false;
+    bmps.forEach((b, k) => { js3.accumulate(b, k === 0); wa3.accumulate(b, k === 0); });
+    wasmVerified = Buffer.from(wa3.packSum()).equals(Buffer.from(js3.packSum()));
+  } catch {
+    wasmVerified = false;
+  }
+  return wasmVerified;
+}
+
+function createKernels(W, H, sub, ditherSeed) {
+  if (wasmMatchesReference()) {
+    const k = createWasmKernels(W, H, sub, ditherSeed);
+    if (k) return k;
+  }
+  return createJsKernels(W, H, sub, ditherSeed);
+}
+
+// ---- Engine (the addon API that native-acc.cjs calls) --------------------------------------------
+
+function createCpuAddon() {
+  const engines = new Map();
+  let nextId = 1;
+
+  const init = (W, H, sub, ditherSeed, _wantDirectNvenc, _fps, _qp, atlasCols, atlasRows, nvof) => {
+    if ((atlasCols || 1) !== 1 || (atlasRows || 1) !== 1) {
+      return { ok: false, error: '--atlas needs the Windows GPU backend' };
+    }
+    if (nvof) return { ok: false, error: '--nvof needs an NVIDIA GPU on the Windows backend' };
+    if (W % 2 !== 0 || H % 2 !== 0) return { ok: false, error: 'width and height must be even' };
+    const s = Math.max(1, sub | 0);
+    const id = nextId++;
+    const yuvBytes = W * H + 2 * (W >> 1) * (H >> 1);
+    const kernels = createKernels(W, H, s, ditherSeed >>> 0);
+    engines.set(id, {
+      W, H, sub: s, kernels, yuvBytes,
+      yuvPool: [],
+      pending: [],
+      totalFrames: 0, framesEncoded: 0, nextExpected: 1, subInFrame: 0, accumMask: 0,
+      epoch: 0, rewinds: 0, maxRewinds: 200,
+      stats: { rejectedStale: 0, markerDisagreements: 0, accumMs: 0, readMs: 0 }
+    });
+    return {
+      ok: true, id, yuvBytes,
+      gpuRenderer: CPU_RENDERER_LABEL + ' [' + kernels.kind + ']',
+      nvencActive: false, nvofActive: false
+    };
+  };
+
+  // Frames wait here until native-acc.cjs moves them into its ffmpeg write ring (usually right after
+  // the paint). sub === 1 queues the bitmap itself and packs it straight into the ring buffer; a
+  // finished subframe sum is packed at once (the sum planes are reused) and queued as YUV.
+  const queueYuv = (e, packed) => {
+    const buf = e.yuvPool.pop() || Buffer.allocUnsafe(e.yuvBytes);
+    packed.copy(buf, 0, 0, e.yuvBytes);
+    e.pending.push({ yuv: buf, bmp: null });
+  };
+
+  const beginSegment = (id, totalFrames, initialEpoch) => {
+    const e = engines.get(id);
+    if (!e) return { ok: false, error: 'unknown engine' };
+    while (e.pending.length > 0) {
+      const item = e.pending.shift();
+      if (item.yuv) e.yuvPool.push(item.yuv);
+    }
+    e.totalFrames = Number(totalFrames) || 0;
+    e.maxRewinds = Math.max(200, e.totalFrames * 4);
+    e.framesEncoded = 0;
+    e.nextExpected = 1;
+    e.subInFrame = 0;
+    e.accumMask = 0;
+    e.epoch = (Number(initialEpoch) || 0) & 0xf;
+    e.rewinds = 0;
+    e.stats.rejectedStale = 0;
+    e.stats.markerDisagreements = 0;
+    e.stats.accumMs = 0;
+    e.stats.readMs = 0;
+    return { ok: true };
+  };
+
+  const ok = (e, id, emitted) => ({
+    status: 'ok', id, epoch: e.epoch, emitted,
+    done: e.framesEncoded >= e.totalFrames, frames: e.framesEncoded,
+    pendingYuv: e.pending.length, holdTex: false
+  });
+
+  // bmp: BGRA Buffer of W x (H + 1) from NativeImage.toBitmap().
+  const processTexture = (id, bmp) => {
+    const e = engines.get(id);
+    if (!e) return { status: 'ignore' };
+    if (e.framesEncoded >= e.totalFrames) return { status: 'ignore' };
+    const { W, H, sub } = e;
+    if (!bmp || bmp.length < W * (H + 1) * 4) {
+      e.stats.rejectedStale++;
+      return { status: 'stale' };
+    }
+    const raw = decodeMarker(bmp, H * W * 4, e.stats);
+    if (raw < 0) { e.stats.rejectedStale++; return { status: 'stale' }; }
+    const ep = (raw >>> 20) & 0xf;
+    const fid = raw & 0xfffff;
+    if (fid === 0 || ep !== e.epoch || fid < e.nextExpected) {
+      e.stats.rejectedStale++;
+      return { status: 'stale' };
+    }
+    if (fid > e.nextExpected) {
+      e.rewinds++;
+      if (e.rewinds > e.maxRewinds) return { status: 'fatal', error: 'seek2mp4 rewind limit exceeded' };
+      e.epoch = (e.epoch + 1) & 0xf;
+      e.nextExpected = e.framesEncoded * sub + 1;
+      e.subInFrame = 0;
+      e.accumMask = 0;
+      return { status: 'rewind', rewindId: e.nextExpected, epoch: e.epoch };
+    }
+    if (e.pending.length >= MAX_PENDING_YUV) return { status: 'need_drain' };
+
+    if (sub === 1) {
+      e.pending.push({ yuv: null, bmp });
+      e.nextExpected++;
+      e.framesEncoded++;
+      return ok(e, fid, true);
+    }
+    const t0 = performance.now();
+    e.kernels.accumulate(bmp, e.subInFrame === 0);
+    e.accumMask |= (1 << e.subInFrame);
+    e.subInFrame++;
+    e.nextExpected++;
+    e.stats.accumMs += performance.now() - t0;
+    let emitted = false;
+    if (e.subInFrame === sub) {
+      const want = sub >= 31 ? 0x7fffffff : ((1 << sub) - 1);
+      if (e.accumMask !== want) return { status: 'fatal', error: 'subframe accumulation mask mismatch' };
+      const t1 = performance.now();
+      queueYuv(e, e.kernels.packSum());
+      e.stats.readMs += performance.now() - t1;
+      e.subInFrame = 0;
+      e.accumMask = 0;
+      e.framesEncoded++;
+      emitted = true;
+    }
+    return ok(e, fid, emitted);
+  };
+
+  const readYuvFrame = (id, buf) => {
+    const e = engines.get(id);
+    if (!e || e.pending.length === 0) return false;
+    const item = e.pending.shift();
+    if (item.bmp) {
+      const t0 = performance.now();
+      e.kernels.packBgra(item.bmp).copy(buf, 0, 0, e.yuvBytes);
+      e.stats.readMs += performance.now() - t0;
+    } else {
+      item.yuv.copy(buf, 0, 0, e.yuvBytes);
+      if (e.yuvPool.length < MAX_PENDING_YUV) e.yuvPool.push(item.yuv);
+    }
+    return true;
+  };
+
+  const getStats = (id) => {
+    const e = engines.get(id);
+    if (!e) return { frames: 0, subframes: 0, rejectedStale: 0, rewinds: 0, markerDisagreements: 0, accumMs: 0, readMs: 0, finalEpoch: 0, pendingYuv: 0, gpuRenderer: CPU_RENDERER_LABEL };
+    return {
+      frames: e.framesEncoded,
+      subframes: e.framesEncoded * e.sub,
+      rejectedStale: e.stats.rejectedStale,
+      rewinds: e.rewinds,
+      markerDisagreements: e.stats.markerDisagreements,
+      accumMs: e.stats.accumMs,
+      readMs: e.stats.readMs,
+      finalEpoch: e.epoch,
+      pendingYuv: e.pending.length,
+      gpuRenderer: CPU_RENDERER_LABEL + ' [' + e.kernels.kind + ']'
+    };
+  };
+
+  return {
+    init,
+    beginSegment,
+    processTexture,
+    readYuvFrame,
+    pollTexReleases: () => 0,
+    getStats,
+    destroy: (id) => { engines.delete(id); }
+  };
+}
+
+module.exports = {
+  createCpuAddon,
+  createJsKernels,
+  createWasmKernels,
+  wasmMatchesReference,
+  packYuv420,
+  buildDitherTable,
+  pcg3d,
+  CPU_RENDERER_LABEL
+};

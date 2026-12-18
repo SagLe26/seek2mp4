@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
-import { electronDir, killProcessTree } from './env.js';
+import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, waitProcessGroupsExit } from './env.js';
 import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
@@ -611,6 +611,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const workerCount = Math.max(1, opts.workers);
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
+  const backend = resolveBackend();
+  const launchArgs = [...electronLaunchArgs(backend), workerScript];
   const addonPath = path.resolve(electronDir(), '..', 'native', 'seek2mp4_gpu.node');
   const useSharedHost = shouldUseSharedHost({
     workerCount,
@@ -761,6 +763,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       }
     }
   };
+  // POSIX: an exited Electron main can leave children in its process group for a moment.
+  const waitTreesGone = () => waitProcessGroupsExit([...procs].map((p) => p.pid || 0));
 
   const failPool = (err: Error) => {
     if (poolFatal) return;
@@ -1555,6 +1559,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     workerIds: number[]
   ) => ({
     url: currentUrl,
+    backend,
     W: opts.width,
     H: opts.height,
     fps: opts.fps,
@@ -1593,10 +1598,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const profile = prepareProfile(userDataDir, workerIds);
     const cfgPath = path.join(tmpDir, 'cfg-host.json');
     fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, 0, workerIds)));
-    const proc = spawn(opts.electronBin, [workerScript], {
+    const proc = spawn(opts.electronBin, launchArgs, {
       env: { ...process.env, SEEK2MP4_CFG: cfgPath },
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      ...spawnGroupOptions()
     });
     releaseCacheOnExit(proc, profile.lease);
     for (const id of workerIds) {
@@ -1621,10 +1627,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       const profile = prepareProfile(userDataDir, [i]);
       const cfgPath = path.join(tmpDir, `cfg-${i}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, i, [i])));
-      const proc = spawn(opts.electronBin, [workerScript], {
+      const proc = spawn(opts.electronBin, launchArgs, {
         env: { ...process.env, SEEK2MP4_CFG: cfgPath },
         stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
+        windowsHide: true,
+        ...spawnGroupOptions()
       });
       releaseCacheOnExit(proc, profile.lease);
       const slot: WorkerSlot = {
@@ -1846,6 +1853,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const close = async (): Promise<void> => {
     if (closed) {
       hardCleanup();
+      await waitTreesGone();
       return;
     }
     closed = true;
@@ -1867,6 +1875,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       if (closeTimer) clearTimeout(closeTimer);
     }
     hardCleanup();
+    await waitTreesGone();
   };
 
   const detachClose = async (cleanupTmpDir?: string): Promise<void> => {

@@ -2,7 +2,7 @@
 
 [← Docs index](README.md)
 
-seek2mp4 runs on **Windows 10 or 11 with a hardware GPU** and needs Node.js `>= 22.12`. NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC). Intel and AMD GPUs encode through ffmpeg. Install it from npm, from GitHub (latest `main`), or build it from a clone.
+seek2mp4 needs Node.js `>= 22.12`. It is fastest on **Windows 10 or 11 with a hardware GPU**: NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC), Intel and AMD GPUs encode through ffmpeg. On Linux, macOS, containers and Colab it uses the [portable CPU backend](cpu-backend.md) automatically and needs ffmpeg; see that page for the Linux and Colab install commands. Install it from npm, from GitHub (latest `main`), or build it from a clone.
 
 - [Install with an AI agent](#install-with-an-ai-agent)
 - [Install by hand](#install-by-hand)

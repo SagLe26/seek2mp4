@@ -262,11 +262,19 @@ describe('media-seek MP4 demuxer and object-fit geometry', () => {
 
 describe('chromiumArgsFor', () => {
   it('adds Skia Graphite only when graphite is set', () => {
-    assert.ok(!chromiumArgsFor({}).includes('--enable-skia-graphite'));
-    assert.ok(!chromiumArgsFor({ graphite: false }).includes('--enable-skia-graphite'));
-    const g = chromiumArgsFor({ graphite: true });
+    assert.ok(!chromiumArgsFor({}, 'gpu').includes('--enable-skia-graphite'));
+    assert.ok(!chromiumArgsFor({ graphite: false }, 'gpu').includes('--enable-skia-graphite'));
+    const g = chromiumArgsFor({ graphite: true }, 'gpu');
     assert.ok(g.includes('--enable-skia-graphite'));
     assert.ok(g.includes('--enable-gpu-rasterization'));
+  });
+
+  it('uses software compositing with SwiftShader WebGL on the CPU backend', () => {
+    const c = chromiumArgsFor({ graphite: true }, 'cpu');
+    assert.ok(c.includes('--use-angle=swiftshader-webgl'));
+    assert.ok(c.includes('--enable-unsafe-swiftshader'));
+    assert.ok(!c.includes('--enable-skia-graphite'));
+    assert.ok(!c.includes('--enable-gpu-rasterization'));
   });
 });
 
