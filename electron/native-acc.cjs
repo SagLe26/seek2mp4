@@ -1,6 +1,7 @@
 ﻿'use strict';
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 // Native D3D11 + HLSL Compute + Direct NVENC accumulator wrapper running directly inside worker.cjs.
 // Zero-copy path (encoder === 'nvenc' on NVIDIA): OpenSharedResource1 -> HLSL NV12 Compute
@@ -166,6 +167,22 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   let lastProgressSent = 0;
   let pollTimer = null;
   let pendingYuvCount = 0;
+  // Still-frame check for the segment: CRC-32 of every YUV frame handed to the encoder, until one
+  // differs from the first. A page that animates differs at its second frame, so this costs one
+  // CRC of a frame (~1 ms at 1080x1920); a segment whose frames are all identical reports the
+  // shared CRC, and the pool fails a virtual-time render whose whole output is one still image.
+  // With direct NVENC the frames never reach JavaScript: the segment reports null (unknown).
+  let stillFrames = 0;
+  let stillCrc = -1;
+  let stillVaries = false;
+  const trackStill = (buf) => {
+    if (stillVaries) return;
+    const c = zlib.crc32(buf);
+    if (stillFrames === 0) stillCrc = c;
+    else if (c !== stillCrc) { stillVaries = true; return; }
+    stillFrames++;
+  };
+  const stillState = () => (nvencActive ? null : { frames: stillFrames, crc: stillVaries ? null : stillCrc });
   let fatalError = null;
   const heldTextureCallbacks = [];
   const heldTokenMap = new Map();
@@ -288,6 +305,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       }
       pendingYuvCount = Math.max(0, pendingYuvCount - 1);
       drained++;
+      trackStill(buf);
       yuvRing.enqueue(buf);
       if (blockingOne) break;
     }
@@ -386,6 +404,9 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     pendingFfmpegMeta = null;
     pendingYuvCount = 0;
     fatalError = null;
+    stillFrames = 0;
+    stillCrc = -1;
+    stillVaries = false;
 
     activeFfEpoch = typeof segEpoch === 'number' ? segEpoch : (activeFfEpoch + 1);
     currentSegIndex = typeof segIndex === 'number' ? segIndex : currentSegIndex;
@@ -549,7 +570,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         drainMs: flushMs,
         gpuRenderer: st.gpuRenderer || gpuRenderer,
         finalEpoch: st.finalEpoch,
-        rawH264: true
+        rawH264: true,
+        still: null
       };
     }
 
@@ -616,7 +638,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       drainMs: performance.now() - t0,
       gpuRenderer: st.gpuRenderer || gpuRenderer,
       finalEpoch: st.finalEpoch,
-      rawH264: false
+      rawH264: false,
+      still: stillState()
     };
   };
 

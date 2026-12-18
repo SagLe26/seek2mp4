@@ -2324,3 +2324,32 @@ describe('round 44: net-idle, awaitReady clock pin, virtual <audio>, AudioContex
     }
   });
 });
+
+describe('stillVirtualTimeError (a virtual-time render whose frames are all one image fails)', async () => {
+  const { stillVirtualTimeError } = await import('../dist/pool.js');
+  const seg = (crc, frames = 30, seekDriver = 'virtual-time') => ({ still: { frames, crc }, seekDriver });
+
+  it('fails when every frame of every segment has the same CRC', () => {
+    const err = stillVirtualTimeError([seg(7), seg(7)], 'auto');
+    assert.ok(err);
+    assert.equal(err.code, 'STATIC_OUTPUT');
+    assert.match(err.message, /all 60 frames are identical/);
+    assert.match(err.message, /--allow-static/);
+    assert.match(err.message, /window\.seek\(t\)/);
+  });
+  it('passes when any segment changes, or two still segments differ', () => {
+    assert.equal(stillVirtualTimeError([seg(7), seg(null)], 'auto'), null);
+    assert.equal(stillVirtualTimeError([seg(7), seg(8)], 'auto'), null);
+  });
+  it('--allow-static accepts a still output', () => {
+    assert.equal(stillVirtualTimeError([seg(7), seg(7)], 'auto:{"allowStatic":true}'), null);
+  });
+  it('judges only virtual time, and skips unknown (direct NVENC) or missing segments', () => {
+    assert.equal(stillVirtualTimeError([seg(7, 30, 'window.seek'), seg(7, 30, 'window.seek')], 'auto'), null);
+    assert.equal(stillVirtualTimeError([seg(7), { still: null, seekDriver: 'virtual-time' }], 'auto'), null);
+    assert.equal(stillVirtualTimeError([seg(7), undefined], 'auto'), null);
+  });
+  it('a one-frame render is not judged', () => {
+    assert.equal(stillVirtualTimeError([seg(7, 1)], 'auto'), null);
+  });
+});

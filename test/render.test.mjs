@@ -2506,9 +2506,11 @@ describe('round 44 regression suite (net-idle, awaitReady pin, WAAPI/CSS FF even
       const offRgb = probeRgbAtFrame(fOff, 0, 640, 360, 80, 100);
       assert.ok(offRgb[0] > 180 && offRgb[1] < 100, `SEEK2MP4_NET_IDLE=0 should not wait for delayed fetch (expected red), got ${JSON.stringify(offRgb)}`);
 
-      // window.ready must keep VT rAF frozen and clock pinned at 0
+      // window.ready must keep VT rAF frozen and clock pinned at 0.
+      // The indicator page is still by design (its colour is set once, on the first tick),
+      // so it opts in to a still video; allowStatic does not change which driver is picked.
       const pPin = path.join(tmpDir, 'r44-ready-pin.mp4');
-      await render({ entry: `${base}/ready-pin`, output: pPin, width: 640, height: 360, fps: 30, duration: 1, workers: 1 });
+      await render({ entry: `${base}/ready-pin`, output: pPin, width: 640, height: 360, fps: 30, duration: 1, workers: 1, allowStatic: true });
       const pinRgb = probeRgbAtFrame(pPin, 0, 640, 360, 120, 120);
       assert.ok(pinRgb[1] > 170 && pinRgb[0] < 80, `frame 0 must be green (ticks===1, firstNow===0 during window.ready), got ${JSON.stringify(pinRgb)}`);
     } finally {
@@ -2622,11 +2624,12 @@ describe('round 44 regression suite (net-idle, awaitReady pin, WAAPI/CSS FF even
     assert.ok(tuLed[2] > 180 && tuLed[1] > 140, `timeupdate LED must be sky-blue at t=1.3s, got ${JSON.stringify(tuLed)}`);
     assert.ok(acLed[0] > 190 && acLed[1] > 120 && acLed[2] < 80, `AudioContext.currentTime LED must be amber at t=1.3s, got ${JSON.stringify(acLed)}`);
 
-    // Opt-out SEEK2MP4_VIRTUAL_AUDIO=0 disables virtual <audio> advancement (LED stays slate)
+    // Opt-out SEEK2MP4_VIRTUAL_AUDIO=0 disables virtual <audio> advancement (LED stays slate).
+    // With the clocks frozen nothing on the page changes, so the render opts in to a still video.
     const aOff = path.join(tmpDir, 'r44-vaud-off.mp4');
     const rVaOff = spawnSync(process.execPath, [
       cliPath, 'render', fix('r44-virtual-audio.html'), '-o', aOff,
-      '--width', '640', '--height', '360', '--fps', '30', '--duration', '2', '--workers', '1'
+      '--width', '640', '--height', '360', '--fps', '30', '--duration', '2', '--workers', '1', '--allow-static'
     ], { encoding: 'utf8', env: { ...process.env, SEEK2MP4_VIRTUAL_AUDIO: '0' }, timeout: 30000 });
     assert.equal(rVaOff.status, 0, rVaOff.stderr);
     const offLed = probeRgbAtTime(aOff, 1.3, 640, 360, 160, 180);
@@ -2751,6 +2754,51 @@ describe('round 47 fast-forward no-op: scoped clip, putImageData, never-cleared 
       const buf = exec2(resolveFfmpeg(), ['-nostdin', '-v', 'error', '-ss', '2.0', '-i', out, '-frames:v', '1',
         '-vf', 'crop=4:4:150:110', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true });
       assert.ok(buf[0] > 150 && buf[2] > 200, `static purple background must survive at 2 s, got ${[buf[0], buf[1], buf[2]]}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('virtual time: a render whose frames never change fails instead of writing a still video', () => {
+  const cli = (entry, output, extra = []) => spawnSync(process.execPath, [path.resolve('dist', 'cli.js'), 'render', entry, '-o', output,
+    '--width', '640', '--height', '360', '--fps', '30', '--duration', '2', ...extra],
+    { encoding: 'utf8', timeout: 180000, windowsHide: true });
+
+  it('a paused "player" page (rAF loop that only moves time while playing) exits non-zero with a clear error and no output', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-still-'));
+    try {
+      const out = path.join(dir, 'still.mp4');
+      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out);
+      assert.notEqual(r.status, 0, `expected a failure, got exit ${r.status}: ${r.stdout}`);
+      assert.match(r.stderr, /virtual time advanced but the page did not change: all 60 frames are identical/);
+      assert.match(r.stderr, /--allow-static/);
+      assert.equal(fs.existsSync(out), false, 'a failed render must not leave an output file');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('--allow-static renders the same page', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-still-'));
+    try {
+      const out = path.join(dir, 'still.mp4');
+      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out, ['--allow-static']);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(decodeRgbFrames(out, 640, 360).count, 60);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a page that is still for 1.5 s and then moves is not a still video', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-still-'));
+    try {
+      const out = path.join(dir, 'late.mp4');
+      const r = cli(path.resolve('test', 'fixtures', 'vt-late-start.html'), out);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(decodeRgbFrames(out, 640, 360).count, 60);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

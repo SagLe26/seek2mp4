@@ -59,6 +59,13 @@ export interface SegmentStats {
   idleBeforeMs: number;
   /** Per-frame capture durations in milliseconds (0-based frame index within this segment). */
   frameMs: number[];
+  /**
+   * Still-frame check: CRC-32 shared by every frame of the segment, or crc null when frames differ;
+   * null when unknown (direct NVENC: frames never reach JavaScript).
+   */
+  still?: { frames: number; crc: number | null } | null;
+  /** The page's seek driver in the worker that rendered this segment (window.seek, virtual-time, ...). */
+  seekDriver?: string;
   gpuRenderer: string;
   rawH264?: boolean;
   inMemoryAvcc?: boolean;
@@ -557,6 +564,39 @@ function readUint32ArrayLE(buf: Buffer): Uint32Array {
   const out = new Uint32Array(count);
   for (let i = 0; i < count; i++) out[i] = buf.readUInt32LE(i * 4);
   return out;
+}
+
+export class StillOutputError extends Error {
+  code = 'STATIC_OUTPUT';
+}
+
+/**
+ * A virtual-time render whose frames are all one image is a failure, not a video: a "player" page
+ * whose rAF loop only moves time while playing, or a page that waits for input, renders its first
+ * frame for the whole duration. Returns the error to fail with, or null. Only virtual time is
+ * judged (an explicit window.seek that draws a still card is the page's choice), --allow-static
+ * accepts the still output, and segments with an unknown state (direct NVENC) skip the check.
+ */
+export function stillVirtualTimeError(stats: Array<SegmentStats | undefined>, seekMode: string): StillOutputError | null {
+  const sep = seekMode.indexOf(':');
+  if (sep >= 0) {
+    try { if (JSON.parse(seekMode.slice(sep + 1))?.allowStatic) return null; } catch { /* not JSON: no options */ }
+  }
+  let frames = 0;
+  let crc: number | null = null;
+  for (const st of stats) {
+    if (!st || !String(st.seekDriver || '').startsWith('virtual-time')) return null;
+    if (!st.still || st.still.crc === null) return null;
+    if (crc !== null && st.still.crc !== crc) return null;
+    crc = st.still.crc;
+    frames += st.still.frames;
+  }
+  if (frames < 2) return null;
+  return new StillOutputError(
+    `virtual time advanced but the page did not change: all ${frames} frames are identical. `
+    + 'The page may be a player that waits for play() or for input; expose window.seek(t) (or window.__fx with seek), '
+    + 'or pass --allow-static if a still video is intended.'
+  );
 }
 
 interface ActiveJobState {
@@ -1436,6 +1476,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             idleBeforeMs: timing ? timing.idleBeforeMs : 0,
             frameMs,
             gpuRenderer: String(ev.gpuRenderer || ''),
+            still: (ev.still && typeof ev.still.frames === 'number')
+              ? { frames: ev.still.frames, crc: typeof ev.still.crc === 'number' ? ev.still.crc : null }
+              : null,
+            seekDriver: slot.seekDriver,
             ...(ev.rawH264 ? { rawH264: true } : {}),
             ...(ev.inMemoryAvcc ? { inMemoryAvcc: true } : {})
           };
@@ -1487,6 +1531,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
                   s.shuttingDown = true;
                   try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}
                 }
+              }
+              // After the shutdown message, so a one-shot render's workers still exit on this path.
+              const stillErr = stillVirtualTimeError(finished.results, currentSeekMode);
+              if (stillErr) {
+                finished.reject(stillErr);
+                return;
               }
               finished.resolve({
                 stats: finished.results,

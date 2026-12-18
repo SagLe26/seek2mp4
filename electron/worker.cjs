@@ -1928,6 +1928,7 @@ async function runWorkerSlot(slotId) {
       runMs,
       accumMs: fin.accumMs,
       readMs: fin.readMs,
+      still: fin.still === undefined ? null : fin.still,
       preDrainTotalMs: performance.now() - segStarted,
       seekAvgMs: streamStats?.seekAvgMs ?? 0,
       frameMs: segFrameMs.slice()

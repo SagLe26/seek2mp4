@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+#box { position: absolute; left: 0; top: 130px; width: 100px; height: 100px; background: #f59e0b; }
+</style></head><body><div id="box"></div><script>
+// A "player" page: a rAF loop that only moves time while playing. Nothing calls play(), so
+// under virtual time the page never changes (the bug: a full-length MP4 of frame 0, exit 0).
+const DURATION = 2, FPS = 30;
+const box = document.getElementById('box');
+let T = 0, playing = false, last = 0;
+function setT(t) { T = Math.max(0, Math.min(DURATION, t)); box.style.transform = 'translateX(' + (T / DURATION * 540).toFixed(2) + 'px)'; }
+function tick(now) {
+  if (playing) { T += (now - last) / 1000; setT(T); }
+  last = now;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+setT(0);
+window.__fx = {
+  bridge: 1, ready: true, duration: DURATION, fps: FPS,
+  play: () => { playing = true; }, pause: () => { playing = false; },
+  now: () => T, get playing() { return playing; }
+};
+</script></body></html>

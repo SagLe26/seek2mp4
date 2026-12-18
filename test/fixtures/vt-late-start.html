@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; }
+#box { position: absolute; left: 0; top: 130px; width: 100px; height: 100px; background: #14b8a6; }
+</style></head><body><div id="box"></div><script>
+// Still for the first 1.5 s, then moves: not a still video, must render without --allow-static.
+const box = document.getElementById('box');
+let start = null;
+function tick(now) {
+  if (start === null) start = now;
+  const t = (now - start) / 1000;
+  if (t > 1.5) box.style.transform = 'translateX(' + ((t - 1.5) * 400).toFixed(2) + 'px)';
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>
