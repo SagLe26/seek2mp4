@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   CPU_BACKEND_ARGS,
+  CPU_BACKEND_NVIDIA_WEBGL_ARGS,
+  findNvidiaWebgl,
   electronDir,
   electronLaunchArgs,
   electronRuntimeStatus,
@@ -95,7 +97,7 @@ function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nv
 
 // Launches one offscreen Electron worker in probe mode: it creates the WebGL2 accumulator,
 // reports the GPU renderer string and exits, without loading a page or encoding.
-function probeGpu(electronBin: string, backend = resolveBackend()): Promise<string> {
+function probeGpu(electronBin: string, backend = resolveBackend(), override?: { args: string[]; env: Record<string, string> }): Promise<string> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-setup-'));
   const cfgPath = path.join(tmpDir, 'probe.json');
   const userDataDir = path.join(tmpDir, 'ud');
@@ -106,14 +108,14 @@ function probeGpu(electronBin: string, backend = resolveBackend()): Promise<stri
     W: 16,
     H: 16,
     sub: 1,
-    chromiumArgs: backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS,
+    chromiumArgs: override?.args ?? (backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS),
     userDataDir,
     parentPid: process.pid
   }));
 
   return new Promise<string>((resolve, reject) => {
     const proc = spawn(electronBin, [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
-      env: { ...process.env, SEEK2MP4_CFG: cfgPath },
+      env: { ...process.env, ...(override?.env || {}), SEEK2MP4_CFG: cfgPath },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()
@@ -213,6 +215,8 @@ interface SetupState {
   gpuCaps?: GpuCapabilities;
   /** ffmpeg hardware-encoder probes from setup, so each render skips ~3 trial encodes (~120 ms). */
   encoderProbe?: EncoderProbeCache;
+  /** NVIDIA driver build (findNvidiaWebgl().key) whose WebGL setup verified for the Linux CPU backend. */
+  cpuWebglKey?: string;
 }
 
 interface EncoderProbeCache {
@@ -249,6 +253,16 @@ export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv
     return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true };
   } catch {
     return null;
+  }
+}
+
+/** True when the last successful setup verified NVIDIA WebGL with this exact driver build. */
+export function isCpuWebglVerified(key: string): boolean {
+  try {
+    const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
+    return state.v === 1 && state.packageVersion === packageVersion() && state.cpuWebglKey === key;
+  } catch {
+    return false;
   }
 }
 
@@ -417,17 +431,34 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const gpuKey = getGpuFingerprint({ fresh: true });
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
+  // Linux CPU backend with an NVIDIA driver (Colab T4/L4): try WebGL on the GPU; keep it only if the
+  // page really gets a hardware WebGL renderer, otherwise stay on SwiftShader.
+  const nvidiaWebgl = backend === 'cpu' ? findNvidiaWebgl() : null;
+  let cpuWebglKey: string | undefined;
+  let nvidiaWebglNote = '';
+  if (electronBin && nvidiaWebgl) {
+    try {
+      const r = await probeGpu(electronBin, backend, { args: CPU_BACKEND_NVIDIA_WEBGL_ARGS, env: nvidiaWebgl.env });
+      if (/swiftshader|llvmpipe|softpipe|^no webgl$/i.test(r) || !r) nvidiaWebglNote = `NVIDIA WebGL unavailable (got ${r || 'no WebGL'}); using SwiftShader.`;
+      else { cpuWebglKey = nvidiaWebgl.key; renderer = r; }
+    } catch (err) {
+      nvidiaWebglNote = `NVIDIA WebGL failed to start (${errorMessage(err).slice(0, 200)}); using SwiftShader.`;
+    }
+  }
   if (electronBin) {
     try {
-      renderer = await probeGpu(electronBin, backend);
+      if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
       checks.push(backend === 'cpu'
         ? {
             id: 'gpu', status: 'warn',
-            summary: `Portable CPU backend: ${renderer}`,
+            summary: `Portable CPU backend: CPU compositing, WebGL on ${renderer}`,
             detail: process.platform === 'win32'
               ? 'SEEK2MP4_BACKEND=cpu is set. Unset it to use the Direct3D 11 GPU path, which is several times faster.'
-              : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `
+              : (cpuWebglKey
+                ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the NVIDIA GPU (${nvidiaWebgl?.libDir}). `
+                : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `)
                 + 'Renders work everywhere but are several times slower than the Windows GPU path; --nvof and --atlas are unavailable.'
+                + (nvidiaWebglNote ? ' ' + nvidiaWebglNote : '')
           }
         : { id: 'gpu', status: 'ok', summary: `GPU ${renderer}` });
     } catch (err) {
@@ -518,7 +549,14 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const blocking = checks.some((c) => c.status === 'fail');
   if (!blocking) {
     try {
-      const t = await selfTest(options.ffmpegPath);
+      const prevWebgl = process.env.SEEK2MP4_CPU_WEBGL;
+      if (cpuWebglKey && prevWebgl === undefined) process.env.SEEK2MP4_CPU_WEBGL = 'nvidia';
+      let t: { ms: number; encoder: string };
+      try {
+        t = await selfTest(options.ffmpegPath);
+      } finally {
+        if (prevWebgl === undefined) delete process.env.SEEK2MP4_CPU_WEBGL;
+      }
       checks.push({ id: 'self-test', status: 'ok', summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})` });
     } catch (err) {
       checks.push({ id: 'self-test', status: 'fail', summary: 'Self-test render failed', detail: errorMessage(err) });
@@ -538,7 +576,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       ffmpeg: ffmpegBin,
       checkedAt: new Date().toISOString(),
       ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {}),
-      ...(encoderProbe ? { encoderProbe } : {})
+      ...(encoderProbe ? { encoderProbe } : {}),
+      ...(cpuWebglKey ? { cpuWebglKey } : {})
     };
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });

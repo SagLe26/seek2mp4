@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultQpFor } from './qp.js';
-import { readCachedEncoderProbe, readValidatedSetupGpuCaps } from './setup.js';
+import { isCpuWebglVerified, readCachedEncoderProbe, readValidatedSetupGpuCaps } from './setup.js';
 import {
   computePoolTelemetry,
   formatPoolTelemetryLines,
@@ -18,7 +18,9 @@ import {
 } from './stats.js';
 import {
   CPU_BACKEND_ARGS,
-  cpuBackendX264Threads,
+  CPU_BACKEND_NVIDIA_WEBGL_ARGS,
+  findNvidiaWebgl,
+  type NvidiaWebglPlan,
   DITHER_SEED,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
@@ -767,8 +769,7 @@ export function buildFfmpegArgs(
     const x264Preset = backend === 'cpu'
       ? (preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast')
       : 'medium';
-    const x264Threads = backend === 'cpu' ? cpuBackendX264Threads() : 2;
-    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', String(x264Threads)];
+    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
   }
 
   return [
@@ -1485,8 +1486,63 @@ function resolveRuntimeConfig(opts: {
  * Chromium switches for a render: GPU raster (plus Skia Graphite when asked for) on the Windows GPU
  * backend, software compositing with SwiftShader WebGL on the CPU backend.
  */
-export function chromiumArgsFor(options: { graphite?: boolean }, backend = resolveBackend()): string[] {
-  if (backend === 'cpu') return CPU_BACKEND_ARGS;
+const WEBGL_HINT = /\bwebgl2?\b|experimental-webgl|WebGL2?RenderingContext|\bTHREE\.|three(?:\.module)?(?:\.min)?\.js|\bPIXI\b|pixi(?:\.min)?\.js|babylon|regl|twgl/i;
+const SCRIPT_REF = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']|\bimport\s*(?:[^'"]*?\bfrom\s*)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gi;
+
+/**
+ * Whether a local page uses WebGL, from its HTML and the local scripts it loads (followed through
+ * <script src> and static/dynamic imports, at most 40 files and 32 MB). URLs and unreadable pages
+ * count as not using WebGL.
+ */
+export function pageUsesWebgl(entry: string | undefined): boolean {
+  if (!entry || /^https?:\/\//i.test(entry)) return false;
+  let start: string;
+  try {
+    start = /^file:\/\//i.test(entry) ? fileURLToPath(entry) : path.resolve(entry);
+  } catch {
+    return false;
+  }
+  const seen = new Set<string>();
+  const queue = [start];
+  let bytes = 0;
+  while (queue.length > 0 && seen.size < 40 && bytes < 32 * 1024 * 1024) {
+    const file = queue.shift()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    let text: string;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    bytes += text.length;
+    if (WEBGL_HINT.test(text)) return true;
+    for (const m of text.matchAll(SCRIPT_REF)) {
+      const ref = (m[1] || m[2] || m[3] || '').split(/[?#]/)[0];
+      if (!ref || /^(?:[a-z]+:)?\/\//i.test(ref) || /^(?:data|blob):/i.test(ref)) continue;
+      if (!ref.startsWith('.') && !ref.startsWith('/')) continue;
+      queue.push(path.resolve(path.dirname(file), ref));
+    }
+  }
+  return false;
+}
+
+/**
+ * NVIDIA WebGL for the Linux CPU backend, or null for SwiftShader. Used when setup verified it with
+ * this exact driver build and the page uses WebGL: it composites in software either way, and on
+ * pages without WebGL keeping the GPU process on SwiftShader was faster (Colab T4, dom-motion 15 s
+ * vs 23-25 s). SEEK2MP4_CPU_WEBGL=nvidia forces it, =swiftshader turns it off.
+ */
+export function cpuWebglPlan(options: { entry?: string } = {}, backend = resolveBackend()): NvidiaWebglPlan | null {
+  if (backend !== 'cpu') return null;
+  const plan = findNvidiaWebgl();
+  if (!plan) return null;
+  if (process.env.SEEK2MP4_CPU_WEBGL === 'nvidia') return plan;
+  return isCpuWebglVerified(plan.key) && pageUsesWebgl(options.entry) ? plan : null;
+}
+
+export function chromiumArgsFor(options: { graphite?: boolean; entry?: string }, backend = resolveBackend()): string[] {
+  if (backend === 'cpu') return cpuWebglPlan(options, backend) ? CPU_BACKEND_NVIDIA_WEBGL_ARGS : CPU_BACKEND_ARGS;
   return options.graphite ? [...GPU_RASTER_ARGS, '--enable-skia-graphite'] : GPU_RASTER_ARGS;
 }
 
@@ -1616,7 +1672,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
@@ -1741,7 +1797,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: effectiveWorkers,
+        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
         tmpDir, waitReady: false
       });
       const jobTag = crypto.randomBytes(6).toString('hex');
@@ -1833,7 +1889,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
+      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
       expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
       expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
       tmpDir, waitReady: true
@@ -1850,7 +1906,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), workers: rc.requestedWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
           tmpDir, waitReady: true
         });
       } catch (retryErr) {

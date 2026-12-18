@@ -160,6 +160,9 @@ function accumulate(sum, bmp, nPix, first) {
 }
 
 const CPU_RENDERER_LABEL = 'CPU (Chromium software compositor, SwiftShader WebGL)';
+const CPU_NVIDIA_WEBGL_LABEL = 'CPU (Chromium software compositor, NVIDIA WebGL)';
+// Set by worker.cjs when the Linux CPU backend runs WebGL on an NVIDIA GPU (ANGLE gl-egl).
+const cpuWebglOnGpu = () => process.env.SEEK2MP4_CPU_WEBGL_ON_GPU === '1';
 
 // ---- Kernels --------------------------------------------------------------------------------------
 // Both kernels expose: packBgra(bmp) -> YUV Buffer, accumulate(bmp, first), packSum() -> YUV Buffer.
@@ -305,7 +308,7 @@ function createCpuAddon() {
     });
     return {
       ok: true, id, yuvBytes,
-      gpuRenderer: CPU_RENDERER_LABEL + ' [' + kernels.kind + ']',
+      gpuRenderer: (cpuWebglOnGpu() ? CPU_NVIDIA_WEBGL_LABEL : CPU_RENDERER_LABEL) + ' [' + kernels.kind + ']',
       nvencActive: false, nvofActive: false
     };
   };

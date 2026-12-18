@@ -27,6 +27,7 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 // electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
 // segments, ffmpeg) is shared with the Windows GPU backend.
 const cpuBackend = cfg.backend === 'cpu';
+if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = '1';
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -209,14 +210,23 @@ if (typeof cfg.parentPid === 'number' && cfg.parentPid > 0) {
 
 async function runProbeEnvOnly() {
   if (cpuBackend) {
-    // No GPU to probe: report the software renderer; the setup self-test render proves capture works.
-    const { CPU_RENDERER_LABEL } = require('./cpu-acc.cjs');
+    // Report which WebGL implementation pages get (SwiftShader, or the GPU when setup tries NVIDIA
+    // WebGL on Linux); the setup self-test render proves capture works.
+    let webgl = '';
+    try {
+      const w = new BrowserWindow({ show: false, width: 16, height: 16, webPreferences: { offscreen: true, sandbox: false } });
+      await w.loadURL('about:blank');
+      webgl = String(await w.webContents.executeJavaScript(`(() => { const g = document.createElement('canvas').getContext('webgl');
+        if (!g) return ''; const e = g.getExtension('WEBGL_debug_renderer_info');
+        return String(e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER)); })()`) || '');
+      w.destroy();
+    } catch {}
     globalClosing = true;
     emitRaw({
       type: 'env',
       electronVersion: process.versions.electron || '',
       chromeVersion: process.versions.chrome || '',
-      gpuRenderer: CPU_RENDERER_LABEL
+      gpuRenderer: webgl || 'no WebGL'
     });
     app.exit(0);
     return;

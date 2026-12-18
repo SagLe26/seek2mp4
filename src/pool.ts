@@ -82,6 +82,8 @@ export interface PersistentPoolOptions {
   qp?: number;
   ditherSeed: number;
   chromiumArgs: string[];
+  /** Extra environment for the Electron processes (NVIDIA WebGL on the Linux CPU backend). */
+  childEnv?: Record<string, string>;
   workers: number;
   tmpDir: string;
   waitReady?: boolean;
@@ -1599,7 +1601,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const cfgPath = path.join(tmpDir, 'cfg-host.json');
     fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, 0, workerIds)));
     const proc = spawn(opts.electronBin, launchArgs, {
-      env: { ...process.env, SEEK2MP4_CFG: cfgPath },
+      env: { ...process.env, ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()
@@ -1628,7 +1630,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       const cfgPath = path.join(tmpDir, `cfg-${i}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, i, [i])));
       const proc = spawn(opts.electronBin, launchArgs, {
-        env: { ...process.env, SEEK2MP4_CFG: cfgPath },
+        env: { ...process.env, ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         ...spawnGroupOptions()

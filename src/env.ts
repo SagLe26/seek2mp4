@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -32,6 +33,84 @@ export const CPU_BACKEND_ARGS = [
 ];
 
 /**
+ * CPU backend with an NVIDIA GPU on Linux (Colab T4/L4, cloud VMs): WebGL runs on the GPU through
+ * ANGLE's EGL/OpenGL backend while Chromium still composites in software. Measured on a Colab T4,
+ * 4 s of 1080x1920@60: a WebGL page 298 s -> ~9 s, three.js 63 s -> 18 s. GPU compositing would be
+ * faster still but is not deterministic in offscreen mode there: a WebGL canvas was missing from
+ * ~4% of frames; with software compositing every run gave the same bytes.
+ */
+export const CPU_BACKEND_NVIDIA_WEBGL_ARGS = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=gl-egl',
+  '--enable-gpu',
+  '--ignore-gpu-blocklist',
+  '--disable-gpu-compositing',
+  '--disable-features=StatefulMemoryPressure'
+];
+
+const NVIDIA_EGL = 'libEGL_nvidia.so.0';
+// Where NVIDIA's user-space driver lives: Colab mounts it in /usr/lib64-nvidia, the NVIDIA container
+// runtime in /usr/local/nvidia/lib64, distribution packages in the multiarch directory.
+const NVIDIA_LIB_DIRS = [
+  '/usr/lib64-nvidia', '/usr/local/nvidia/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu',
+  '/usr/lib64', '/usr/lib'
+];
+const GLVND_VENDOR_DIRS = ['/etc/glvnd/egl_vendor.d', '/usr/share/glvnd/egl_vendor.d'];
+
+export interface NvidiaWebglPlan {
+  /** Directory holding libEGL_nvidia.so.0. */
+  libDir: string;
+  /** Identifies the driver build, so setup's verification is redone after a driver change. */
+  key: string;
+  /** Environment for the Electron processes (library path and glvnd vendor file when missing). */
+  env: Record<string, string>;
+}
+
+/**
+ * Finds NVIDIA's EGL driver for the CPU backend on Linux, or null (no NVIDIA device, no driver
+ * library, or SEEK2MP4_CPU_WEBGL=swiftshader). Many images ship the driver without registering it
+ * with glvnd (Colab lists only Mesa), so a vendor file is written to the temp folder when needed.
+ */
+export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NvidiaWebglPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader') return null;
+  if (!fs.existsSync('/dev/nvidiactl')) return null;
+  const dirs = [...String(env.LD_LIBRARY_PATH || '').split(':').filter(Boolean), ...NVIDIA_LIB_DIRS];
+  const libDir = dirs.find((d) => fs.existsSync(path.join(d, NVIDIA_EGL)));
+  if (!libDir) return null;
+  let key: string;
+  try {
+    const real = fs.realpathSync(path.join(libDir, NVIDIA_EGL));
+    const st = fs.statSync(real);
+    key = JSON.stringify([real, st.size, Math.floor(st.mtimeMs)]);
+  } catch {
+    return null;
+  }
+  const out: Record<string, string> = {};
+  const ld = String(env.LD_LIBRARY_PATH || '');
+  if (!ld.split(':').includes(libDir)) out.LD_LIBRARY_PATH = ld ? `${libDir}:${ld}` : libDir;
+  const registered = GLVND_VENDOR_DIRS.some((d) => {
+    try {
+      return fs.readdirSync(d).some((f) => /nvidia/i.test(fs.readFileSync(path.join(d, f), 'utf8')));
+    } catch {
+      return false;
+    }
+  });
+  if (!registered && !env.__EGL_VENDOR_LIBRARY_FILENAMES) {
+    try {
+      const dir = path.join(os.tmpdir(), 'seek2mp4-egl');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, '10_nvidia.json');
+      fs.writeFileSync(file, JSON.stringify({ file_format_version: '1.0.0', ICD: { library_path: NVIDIA_EGL } }));
+      out.__EGL_VENDOR_LIBRARY_FILENAMES = file;
+    } catch {
+      return null;
+    }
+  }
+  return { libDir, key, env: out };
+}
+
+/**
  * Which capture backend renders a job:
  * - 'gpu': Windows, Direct3D 11 shared textures (+ NVENC / NVOF when present). The fast path.
  * - 'cpu': everything else (Linux, macOS, cloud VMs, Colab, containers without a GPU), or
@@ -51,49 +130,6 @@ export function resolveBackend(env: NodeJS.ProcessEnv = process.env, platform: N
  * Switches that must be on Electron's real command line (before the app script): they are read
  * before worker.cjs runs, so app.commandLine.appendSwitch() would be too late for them.
  */
-let physicalCoresCache: number | undefined;
-
-/**
- * Physical CPU cores of this machine, counting SMT siblings once: unique (physical id, core id)
- * pairs in /proc/cpuinfo on Linux, hw.physicalcpu on macOS. 0 when unknown.
- */
-export function physicalCpuCores(cpuinfo?: string): number {
-  if (cpuinfo === undefined && physicalCoresCache !== undefined) return physicalCoresCache;
-  let n = 0;
-  try {
-    if (cpuinfo !== undefined || process.platform === 'linux') {
-      const text = cpuinfo ?? fs.readFileSync('/proc/cpuinfo', 'utf8');
-      const cores = new Set<string>();
-      for (const block of text.split(/\n\s*\n/)) {
-        const phys = /^physical id\s*:\s*(\d+)/m.exec(block)?.[1];
-        const core = /^core id\s*:\s*(\d+)/m.exec(block)?.[1];
-        if (core !== undefined) cores.add(`${phys ?? 0}:${core}`);
-      }
-      n = cores.size;
-    } else if (process.platform === 'darwin') {
-      n = Number(execFileSync('sysctl', ['-n', 'hw.physicalcpu'], { encoding: 'utf8', timeout: 2000 }).trim()) || 0;
-    }
-  } catch {
-    n = 0;
-  }
-  if (cpuinfo === undefined) physicalCoresCache = n;
-  return n;
-}
-
-/**
- * libx264 threads per encoder on the CPU backend. On machines with at most 2 physical cores (a
- * Colab or small cloud VM: 2 vCPU = 1 core with 2 hyperthreads) a second x264 thread only competes
- * with Chromium for the same core: measured on a Colab CPU runtime, 1 thread renders 6 s of
- * 1080x1920@60 in 25.7 s against 30.8 s for 2. Elsewhere 2 threads. Chosen from the machine only,
- * never from the worker count, so output stays byte-identical across worker counts.
- * SEEK2MP4_X264_THREADS overrides it.
- */
-export function cpuBackendX264Threads(env: NodeJS.ProcessEnv = process.env, physicalCores = physicalCpuCores()): number {
-  const forced = Number(env.SEEK2MP4_X264_THREADS);
-  if (Number.isInteger(forced) && forced >= 1 && forced <= 64) return forced;
-  return physicalCores > 0 && physicalCores <= 2 ? 1 : 2;
-}
-
 export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform = process.platform): string[] {
   if (backend !== 'cpu' || platform !== 'linux') return [];
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
