@@ -89,6 +89,17 @@ Why these guesses:
 - **What NVENC does not change.** Capture stays on the CPU because the zero-copy path is built on D3D11 shared textures. A page that is heavy on WebGL or Three.js stays slow on a GPU runtime.
 - **When the encoder probe fails.** `setup` test-encodes with each hardware encoder and uses libx264 when that fails, so a missing driver library costs speed but does not break rendering. The result is cached per ffmpeg binary and per `/dev/nvidiactl`, so switching between a CPU and a GPU runtime probes again.
 
+To measure instead of guess, [`scripts/colab-bench.py`](../scripts/colab-bench.py) installs everything on a fresh runtime, runs `setup --json`, and times seek2mp4 against Playwright screenshots into ffmpeg on the same runtime. With [colab-cli](https://github.com/googlecolab/google-colab-cli) (Linux or macOS; on Windows use WSL):
+
+```bash
+uv tool install google-colab-cli          # or: pip install google-colab-cli
+curl -fsSLO https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/scripts/colab-bench.py
+colab run --timeout 0 colab-bench.py > colab-cpu.txt
+colab run --timeout 0 --gpu T4 colab-bench.py > colab-t4.txt
+```
+
+Each run takes about 5-10 minutes and ends with a JSON result between `BEGIN-RESULT` and `END-RESULT`. On a GPU runtime it also times `--encoder x264`, which shows what NVENC adds. `colab run` releases the runtime when the script ends.
+
 Checks once you are on Colab: `node -v` must print 22.12 or newer (Colab's preinstalled Node is usually older), and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
 
 ## What is different on the CPU backend
