@@ -91,6 +91,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_BACKEND=cpu` | Use the [portable CPU backend](cpu-backend.md) on Windows too (it is automatic on every other OS) |
+| `SEEK2MP4_ENCODER_PROBE_CACHE=0` | Trial-encode with h264_nvenc / h264_qsv / h264_amf on every render instead of reusing the result `setup` recorded for the same ffmpeg binary and GPU driver |
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
 | `SEEK2MP4_SEED_RANDOM=0` | Disable the default deterministic seeded PRNG (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) |

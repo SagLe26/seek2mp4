@@ -149,7 +149,7 @@ RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-
 
 ### On a machine without a GPU (portable CPU backend)
 
-On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). On a 4-core VM with no GPU, 1080x1920@60 `dom-motion`, libx264 for both: 6 s without blur 5.01 s vs 7.29 s for the best Playwright setup (1.5x); 2 s with 8 subframes 7.04 s vs 16.96 s (2.4x).
+On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). On a 4-core VM with no GPU, 1080x1920@60 `dom-motion`, libx264 for both: 6 s without blur 4.85 s vs 7.61 s for 6 Playwright browsers (1.57x); 12 s 8.67 s vs 14.08 s (1.62x); 2 s with 8 subframes 7.23 s vs 17.00 s (2.35x).
 
 ## Compared with Remotion and HyperFrames' own renderers
 

@@ -136,3 +136,37 @@ describe('setup on bare Linux images', async () => {
     assert.equal(electronLibraryFix('error while loading shared libraries: x.so: nope', 'win32'), null);
   });
 });
+
+describe('encoder probe cache', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { encoderProbeKey, packageVersion, readCachedEncoderProbe } = await import('../dist/setup.js');
+  const { resolveFfmpeg } = await import('../dist/index.js');
+
+  it('reuses setup probes only for the same ffmpeg binary and driver', (t) => {
+    let bin;
+    try { bin = resolveFfmpeg(); } catch { t.skip('ffmpeg not installed'); return; }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-probe-'));
+    const statePath = path.join(dir, 'state.json');
+    const prev = { state: process.env.SEEK2MP4_SETUP_STATE, off: process.env.SEEK2MP4_ENCODER_PROBE_CACHE };
+    const write = (key) => fs.writeFileSync(statePath, JSON.stringify({
+      v: 1, packageVersion: packageVersion(), encoderProbe: { key, nvenc: true, qsv: false, amf: true }
+    }));
+    try {
+      process.env.SEEK2MP4_SETUP_STATE = statePath;
+      delete process.env.SEEK2MP4_ENCODER_PROBE_CACHE;
+      write(encoderProbeKey(bin));
+      assert.deepEqual(readCachedEncoderProbe(bin), { nvenc: true, qsv: false, amf: true });
+      write(encoderProbeKey(bin).replace(/"nvidiactl=\d"|"[^"]*"\]$/, '"other-driver"]'));
+      assert.equal(readCachedEncoderProbe(bin), null, 'a different driver must re-probe');
+      write(encoderProbeKey(bin));
+      process.env.SEEK2MP4_ENCODER_PROBE_CACHE = '0';
+      assert.equal(readCachedEncoderProbe(bin), null, 'SEEK2MP4_ENCODER_PROBE_CACHE=0 must re-probe');
+    } finally {
+      if (prev.state === undefined) delete process.env.SEEK2MP4_SETUP_STATE; else process.env.SEEK2MP4_SETUP_STATE = prev.state;
+      if (prev.off === undefined) delete process.env.SEEK2MP4_ENCODER_PROBE_CACHE; else process.env.SEEK2MP4_ENCODER_PROBE_CACHE = prev.off;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

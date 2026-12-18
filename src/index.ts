@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultQpFor } from './qp.js';
-import { readValidatedSetupGpuCaps } from './setup.js';
+import { readCachedEncoderProbe, readValidatedSetupGpuCaps } from './setup.js';
 import {
   computePoolTelemetry,
   formatPoolTelemetryLines,
@@ -1439,11 +1439,15 @@ function resolveRuntimeConfig(opts: {
     if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
     return ffmpegBin;
   };
+  // Setup already trial-encoded with each hardware encoder; reuse that answer while the ffmpeg binary
+  // and GPU driver are unchanged instead of three sequential ffmpeg launches per render.
+  let cachedProbe: ReturnType<typeof readCachedEncoderProbe> | undefined;
+  const probeCache = () => (cachedProbe === undefined ? (cachedProbe = readCachedEncoderProbe(ensureFfmpeg())) : cachedProbe);
   const resolvedEnc = resolveEncoderChoice(encChoice, {
     hasNativeNvenc: () => hasNativeNvencFast(gpuCaps),
-    probeNvenc: () => probeNvenc(ensureFfmpeg()),
-    probeQsv: () => probeQsv(ensureFfmpeg()),
-    probeAmf: () => probeAmf(ensureFfmpeg())
+    probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
+    probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
+    probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg())
   });
   if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
   const encoder: ResolvedEncoder = resolvedEnc.encoder;

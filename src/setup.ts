@@ -211,6 +211,45 @@ interface SetupState {
   gpuKey?: string;
   /** Cached output of getGpuCapabilities() from setup (without SEEK2MP4_NVENC_ENGINES override). */
   gpuCaps?: GpuCapabilities;
+  /** ffmpeg hardware-encoder probes from setup, so each render skips ~3 trial encodes (~120 ms). */
+  encoderProbe?: EncoderProbeCache;
+}
+
+interface EncoderProbeCache {
+  key: string;
+  nvenc: boolean;
+  qsv: boolean;
+  amf: boolean;
+}
+
+/**
+ * Identifies what the hardware-encoder probes depend on: the ffmpeg binary itself and the GPU driver.
+ * Windows: the GPU fingerprint (adapter + driver version). Linux: whether the NVIDIA device node
+ * exists, so installing the driver later (e.g. a Colab GPU runtime) invalidates a cached "no NVENC".
+ */
+export function encoderProbeKey(ffmpegBin: string): string {
+  const st = fs.statSync(ffmpegBin);
+  const driver = process.platform === 'win32'
+    ? getGpuFingerprint()
+    : `nvidiactl=${fs.existsSync('/dev/nvidiactl') ? 1 : 0}`;
+  return JSON.stringify([path.resolve(ffmpegBin), st.size, Math.floor(st.mtimeMs), driver]);
+}
+
+/**
+ * Hardware-encoder availability recorded by the last successful setup for this exact ffmpeg binary
+ * and GPU driver, or null (probe live). SEEK2MP4_ENCODER_PROBE_CACHE=0 always probes live.
+ */
+export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean } | null {
+  if (process.env.SEEK2MP4_ENCODER_PROBE_CACHE === '0') return null;
+  try {
+    const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
+    if (state.v !== 1 || state.packageVersion !== packageVersion()) return null;
+    const c = state.encoderProbe;
+    if (!c || typeof c.key !== 'string' || c.key !== encoderProbeKey(ffmpegBin)) return null;
+    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true };
+  } catch {
+    return null;
+  }
 }
 
 function isValidCachedGpuCaps(c: unknown): c is GpuCapabilities {
@@ -445,6 +484,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
 
   // ffmpeg is only needed without Direct NVENC (or for --encoder qsv|amf|x264).
   let ffmpegBin: string | null = null;
+  let encoderProbe: EncoderProbeCache | undefined;
   const ffmpegFix: SetupFix = {
     ...installHint('ffmpeg'),
     consent: true,
@@ -458,6 +498,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     const qsv = qsvListed && probeQsv(bin);
     const amf = amfListed && probeAmf(bin);
     const nvenc = nvencListed && probeNvenc(bin);
+    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf }; } catch {}
     const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
     if (!x264 && !nvenc && !qsv && !amf) {
       checks.push({
@@ -496,7 +537,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       nvof: caps.nvofAvailable,
       ffmpeg: ffmpegBin,
       checkedAt: new Date().toISOString(),
-      ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {})
+      ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {}),
+      ...(encoderProbe ? { encoderProbe } : {})
     };
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });

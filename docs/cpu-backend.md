@@ -42,14 +42,32 @@ The CPU backend is not as fast as the Windows GPU path: Chromium composites on t
 
 1080x1920 at 60 fps, `examples/dom-motion.html`, 4-core cloud VM with no GPU, libx264 for both:
 
-| Clip | Playwright + ffmpeg (best browser count) | seek2mp4 CPU backend (default options) | Speed-up |
+| Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 CPU backend (default options) | Speed-up |
 | --- | --- | --- | --- |
-| 6 s, no blur | 7.29 s (6 browsers) | 5.01 s | 1.5x |
-| 6 s, no blur, `--segment-seconds auto` | 7.29 s | 4.6 s | 1.6x |
-| 2 s, 8-subframe blur | 16.96 s (6 browsers) | 7.04 s | 2.4x |
-| 6 s, no blur, 2 cores | 12.81 s (4 browsers) | 8.48 s | 1.5x |
+| 6 s, no blur | 7.61 s | 4.85 s | 1.57x |
+| 12 s, no blur | 14.08 s | 8.67 s | 1.62x |
+| 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
+| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 12.81 s (4 browsers) | 8.48 s | 1.5x |
+
+Wall clock including process start-up, mean of 3 runs each.
 
 Why no-blur clips gain less: about half of the CPU time per frame is libx264, which both pipelines pay. With blur, a frame costs `N` captures but only one encode, so the capture path (where seek2mp4 is faster) dominates.
+
+### Where the time goes
+
+Measured on the same 4-core VM, 1080x1920@60, `dom-motion`, 3 workers: the machine is CPU-bound (3.5 of 4 cores busy during capture), at about 48 ms of CPU per frame:
+
+| Stage | CPU per frame | Can seek2mp4 remove it? |
+| --- | --- | --- |
+| libx264 `veryfast` | ~14 ms | Only by trading quality or size (`--preset fast` uses `superfast`: 10 ms, files ~3x larger) |
+| Electron copying each frame twice into fresh 8 MB buffers (OSR backing store, then `toBitmap()`) | ~9-10 ms, most of it kernel page faults (~4,400 per frame) | No: both copies are inside Electron, and its API cannot fill an existing buffer. See the huge-pages tip below |
+| Chromium software compositor and page raster | ~10 ms | No |
+| seek2mp4's YUV conversion (WASM SIMD) and copy into WASM memory | ~3.5 ms | Compute-bound already; a rewrite would save under 1 ms |
+| Pipe to ffmpeg, V8 garbage collection | ~1.5 ms | Not worth it |
+
+Tried and rejected, with the measurement: cropping the frame into strips under the allocator's 1 MB threshold (slower: `crop()` copies too), glibc malloc tunables (Chromium uses PartitionAlloc), copying only Chromium's dirty rectangle (`toBitmap()` still copies the full frame; at most 0.7 ms saved), and a compact dither table (the kernel is not memory-bound).
+
+**Optional, machine-wide: transparent huge pages.** The page faults above shrink by half when the kernel backs large allocations with 2 MB pages. On a machine dedicated to rendering, `echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` made renders ~5% faster here (sys time 5.1 s -> 3.9 s, output unchanged). It affects every process on the machine (more memory use, occasional latency spikes), so seek2mp4 never changes it; `echo madvise | sudo tee ...` restores the usual default.
 
 ## What is different on the CPU backend
 
