@@ -18,9 +18,11 @@ Paste this into Claude Code, Codex, Cursor or any coding agent running on the ma
 
 ```text
 Install seek2mp4 for me: run `npx -y seek2mp4 setup --json`, explain each check to me,
-and before running any fix it lists, tell me what it changes and what I give up. Then run
-`npx -y seek2mp4 skill` so you know how to use seek2mp4 next time. If Node.js 22.12+ is missing,
-ask me before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
+and before running any fix it lists, tell me what it changes and what I give up. Then read
+the output of `npx -y seek2mp4 skill` (the usage guide; it writes nothing). To keep the guide for
+next time, ask me first, then run `npx -y seek2mp4 skill --install`, which lists the files it
+writes (--dir <folder> picks another agent's skills folder). If Node.js 22.12+ is missing, ask me
+before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
 
 ## Install by hand
@@ -100,12 +102,14 @@ Setup cannot change these, but they matter on laptops:
 
 ## The agent skill
 
-`seek2mp4 skill` installs [`skills/seek2mp4/SKILL.md`](../skills/seek2mp4/SKILL.md) through the [skills CLI](https://skills.sh) (`npx skills add`, needs Node.js `>= 22.20`). The skill teaches an agent to run setup, write pages, choose options and explain their trade-offs.
+[`skills/seek2mp4/SKILL.md`](../skills/seek2mp4/SKILL.md) teaches an agent to run setup, write pages, choose options and explain their trade-offs. It ships inside the package, so it always matches the installed version.
 
-- Without extra options, the skills CLI asks which agents to install for (Claude Code, Codex, Cursor, Antigravity, ...) and whether to install for the current project or globally.
-- An agent can pass the user's choice directly, for example `seek2mp4 skill -a claude-code -g -y`.
-- `seek2mp4 skill --path` prints the skill folder for a manual copy.
-- The skills CLI sends anonymous telemetry unless `DISABLE_TELEMETRY=1` is set.
+- `seek2mp4 skill` prints SKILL.md to stdout and writes nothing.
+- `seek2mp4 skill --install` copies the skill folder to `~/.claude/skills/seek2mp4/` (Claude Code's global skills folder). It prints every file it will create or replace before copying, and writes nothing else: no lock file, no files in the current folder. Remove the skill by deleting that folder.
+- `seek2mp4 skill --install --dir <skills folder>` copies to `<skills folder>/seek2mp4/` instead, for example `.claude/skills` for one project or another agent's skills folder.
+- `seek2mp4 skill --path` prints the skill folder of this install.
+
+Up to 0.2.0, `seek2mp4 skill` ran the third-party skills CLI (`npx -y skills add`), which wrote `.agents/`, `.claude/` and `skills-lock.json` into the current folder, with the lock pointing at the npx cache. If those files appeared in a repository, delete them.
 
 ## Requirements in detail
 

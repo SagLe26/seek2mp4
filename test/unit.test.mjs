@@ -2366,3 +2366,61 @@ describe('applyEntryQuery (--query)', () => {
     assert.equal(applyEntryQuery('file:///tmp/a%20b.html', ''), 'file:///tmp/a%20b.html');
   });
 });
+
+describe('seek2mp4 skill', () => {
+  const cliJs = path.resolve('dist', 'cli.js');
+  const skillMd = fs.readFileSync(path.resolve('skills', 'seek2mp4', 'SKILL.md'), 'utf8');
+  const run = (args, cwd, env = {}) => spawnSync(process.execPath, [cliJs, 'skill', ...args],
+    { cwd, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 30000 });
+  const listAll = (dir) => (fs.readdirSync(dir, { recursive: true })).sort();
+
+  it('prints SKILL.md to stdout and writes nothing, not even into the working folder', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-skill-'));
+    try {
+      const home = path.join(dir, 'home');
+      fs.mkdirSync(home);
+      const r = run([], dir, { HOME: home, USERPROFILE: home });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, skillMd);
+      assert.deepEqual(listAll(dir), ['home'], 'skill without --install must not write files');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('--install lists the files before copying them; no lock file, no npx, nothing in the working folder', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-skill-'));
+    try {
+      const home = path.join(dir, 'home');
+      const cwd = path.join(dir, 'repo');
+      fs.mkdirSync(home);
+      fs.mkdirSync(cwd);
+      const r = run(['--install'], cwd, { HOME: home, USERPROFILE: home });
+      assert.equal(r.status, 0, r.stderr);
+      const dest = path.join(home, '.claude', 'skills', 'seek2mp4', 'SKILL.md');
+      assert.ok(r.stdout.indexOf(`create  ${dest}`) >= 0 && r.stdout.indexOf(`create  ${dest}`) < r.stdout.indexOf('Done.'), r.stdout);
+      assert.doesNotMatch(r.stdout + r.stderr, /npx|skills add/);
+      assert.equal(fs.readFileSync(dest, 'utf8'), skillMd);
+      assert.deepEqual(listAll(cwd), [], 'the working folder must stay untouched');
+      assert.deepEqual(listAll(home).filter((f) => /lock/i.test(f)), []);
+
+      const custom = path.join(dir, 'proj', '.claude', 'skills');
+      const r2 = run(['--install', '--dir', custom], cwd);
+      assert.equal(r2.status, 0, r2.stderr);
+      assert.equal(fs.readFileSync(path.join(custom, 'seek2mp4', 'SKILL.md'), 'utf8'), skillMd);
+      const r3 = run(['--install', '--dir', custom], cwd);
+      assert.match(r3.stdout, /replace /);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects the old skills CLI options instead of passing them to npx', () => {
+    const r = run(['-a', 'claude-code', '-y'], os.tmpdir());
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /unknown skill option "-a"/);
+    const r2 = run(['--dir', 'x'], os.tmpdir());
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /--dir only goes with --install/);
+  });
+});

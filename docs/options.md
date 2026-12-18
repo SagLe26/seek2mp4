@@ -59,7 +59,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | --- | --- |
 | `seek2mp4 setup [--json] [--ffmpeg <path>] [--apply\|--revert gpu-preference]` | Download Electron, check the machine, self-test ([installation](installation.md#what-setup-does)) |
 | `seek2mp4 render <entry> -o <out> ...` | Render; exits with code 3 (`SETUP_REQUIRED`) until setup has passed |
-| `seek2mp4 skill [--path] [skills add options]` | Install the agent skill ([installation](installation.md#the-agent-skill)) |
+| `seek2mp4 skill [--path \| --install [--dir <folder>]]` | Print the agent skill; `--install` copies it ([installation](installation.md#the-agent-skill)) |
 | `seek2mp4 bench [options]` | Benchmark this machine ([benchmarks](benchmarks.md)) |
 | `seek2mp4 daemon start\|status\|stop [--idle-ms <ms>]` | Manage the warm background daemon |
 

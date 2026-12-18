@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   computePoolTelemetry,
@@ -33,7 +34,7 @@ function selfCommand(): string {
 function printUsage(): void {
   console.log(`Usage:
   seek2mp4 setup [--ffmpeg <path>] [--json] [--apply|--revert gpu-preference]
-  seek2mp4 skill [--path] [skills add options, e.g. -a claude-code -g -y]
+  seek2mp4 skill [--path | --install [--dir <skills folder>]]
   seek2mp4 bench [options]        (seek2mp4 bench --help)
   seek2mp4 render <entry> -o <output.mp4> --width <W> --height <H> [--fps <fps>] [--duration <sec>] [options]
   seek2mp4 daemon <start|status|stop> [--idle-ms <ms>]
@@ -45,9 +46,11 @@ Commands:
                               Run it once after installing; "render" refuses to start until it passes.
                               --json prints the checks for AI agents. Fixes that change the machine
                               are never applied on their own: each one lists its command and trade-off.
-  skill                       Install the seek2mp4 agent skill with the skills CLI (npx skills add):
-                              it asks which agents (Claude Code, Codex, Cursor, ...) and whether to
-                              install for this project or globally. --path prints the skill folder.
+  skill                       Print the seek2mp4 agent skill (SKILL.md) to stdout. Writes nothing.
+                              --path prints the skill folder of this install.
+                              --install copies it to <skills folder>/seek2mp4/ (default:
+                              ~/.claude/skills, Claude Code's global folder; --dir picks another,
+                              e.g. .claude/skills for one project). It lists each file first.
   bench                       Benchmark this machine on the bundled 15 s 1080p60 canvas motion reel.
   render                      Render an HTML page that defines window.seek(t) to MP4.
 
@@ -323,7 +326,7 @@ async function main(): Promise<void> {
       process.exit(report.ok ? 0 : 1);
     }
     if (opts.cmd === 'skill') {
-      process.exit(await installSkill(opts.args));
+      process.exit(skillCommand(opts.args));
     }
     if (opts.cmd === 'bench') {
       process.exit(await runChild(process.execPath, [path.join(packageRoot(), 'scripts', 'bench.mjs'), ...opts.args], false));
@@ -401,31 +404,52 @@ function runChild(cmd: string, args: string[], shell: boolean): Promise<number> 
   });
 }
 
-// The skills CLI (https://skills.sh, npm "skills") needs Node.js >= 22.20.
-const SKILLS_CLI_NODE = [22, 20] as const;
-
-async function installSkill(args: string[]): Promise<number> {
+// `skill` prints the skill and writes nothing. `skill --install` copies the skill folder itself:
+// no third-party installer runs, and no lock file records where the copy came from (under npx that
+// would be the npx cache, which npm may delete at any time).
+function skillCommand(args: string[]): number {
   const skillDir = path.join(packageRoot(), 'skills', 'seek2mp4');
   if (!fs.existsSync(path.join(skillDir, 'SKILL.md'))) {
     console.error(`Error: the skill is missing from this install (${skillDir}).`);
     return 1;
   }
-  if (args.includes('--path')) {
-    console.log(skillDir);
+  let install = false;
+  let dir: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--path') { console.log(skillDir); return 0; }
+    if (a === '-h' || a === '--help') {
+      console.log(`Usage: ${selfCommand()} skill [--path | --install [--dir <skills folder>]]`);
+      return 0;
+    }
+    if (a === '--install') install = true;
+    else if (a === '--dir') {
+      dir = args[++i];
+      if (!dir) { console.error('Error: --dir needs a folder.'); return 1; }
+    } else {
+      console.error(`Error: unknown skill option "${a}". Use --path, --install or --dir <skills folder>.`);
+      return 1;
+    }
+  }
+  if (!install) {
+    if (dir !== undefined) { console.error('Error: --dir only goes with --install.'); return 1; }
+    process.stdout.write(fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8'));
     return 0;
   }
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < SKILLS_CLI_NODE[0] || (major === SKILLS_CLI_NODE[0] && minor < SKILLS_CLI_NODE[1])) {
-    console.error(`Error: the skills CLI needs Node.js >= ${SKILLS_CLI_NODE.join('.')} (this is ${process.versions.node}).`);
-    console.error(`Upgrade Node.js, or copy the folder printed by "${selfCommand()} skill --path" into your agent's skills folder.`);
-    return 1;
+  const target = path.join(path.resolve(dir ?? path.join(os.homedir(), '.claude', 'skills')), 'seek2mp4');
+  const files = (fs.readdirSync(skillDir, { recursive: true }) as string[])
+    .filter((f) => fs.statSync(path.join(skillDir, f)).isFile()).sort();
+  console.log(`Installing the seek2mp4 ${packageVersion()} skill into ${target}:`);
+  for (const f of files) {
+    const dest = path.join(target, f);
+    console.log(`  ${fs.existsSync(dest) ? 'replace' : 'create '} ${dest}`);
   }
-  // Source is the skills/ folder of this install, so the skill always matches this seek2mp4 version.
-  // Without -a/-g/-y the skills CLI asks which agents to install for and whether to install globally.
-  const q = (a: string) => (/[\s"&|<>^%]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
-  const cmd = ['npx', '-y', 'skills', 'add', path.join(packageRoot(), 'skills'), '--skill', 'seek2mp4', ...args].map(q).join(' ');
-  console.log(`> ${cmd}`);
-  return runChild(cmd, [], true);
+  for (const f of files) {
+    fs.mkdirSync(path.dirname(path.join(target, f)), { recursive: true });
+    fs.copyFileSync(path.join(skillDir, f), path.join(target, f));
+  }
+  console.log(`Done. Nothing else was written. Remove the skill with: rm -r ${/\s/.test(target) ? `"${target}"` : target}`);
+  return 0;
 }
 
 void main();
