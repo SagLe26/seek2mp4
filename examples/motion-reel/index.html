@@ -664,6 +664,9 @@ function flashAmt(t){let s=0;for(const[ti,a]of FLS){const d=t-ti;if(d>=0&&d<0.3)
 
 function drawWorld(c,t){
   c.setTransform(1,0,0,1,0,0);c.globalAlpha=1;c.globalCompositeOperation='source-over';c.letterSpacing='0px';
+  // Start every instant from an opaque frame: the clipped halves of the 06→07 pan leave anti-aliased seams
+  // that would otherwise blend with whatever the previous seek drew (a worker jumping into the pan differs).
+  c.fillStyle=C.ink;c.fillRect(0,0,W,H);
   const sh=shake(t);c.translate(CX+sh.x,CY+sh.y);c.rotate(sh.r);c.translate(-CX,-CY);
   if(t<2.0)S1(c,t);
   else if(t<2.8)S2(c,t);
