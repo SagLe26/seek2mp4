@@ -49,7 +49,7 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Machine | Backend (picked automatically) | Speed |
 | --- | --- | --- |
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 5x Playwright without blur, 14.5x with 8-subframe blur |
-| Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF, else libx264) | Not measured yet: no Intel or AMD GPU has been available to test on, so treat this path as untested |
+| Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF, else libx264) | Intel HD Graphics 630 (a 2017 iGPU): 1.7x Playwright without blur, 2.8x with 8-subframe blur ([details](docs/benchmarks.md#current-numbers-windows-with-an-intel-igpu-no-nvidia)). Newer Intel GPUs and AMD not measured yet |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
 | macOS on Apple Silicon | CPU capture, WebGL on Metal, ffmpeg libx264 | Not measured yet. The full test suite passes on GitHub's macOS arm64 runners (a virtual machine); not yet tried on a physical Mac |
@@ -207,7 +207,7 @@ Usually not. Pages that animate with `requestAnimationFrame`, timers, CSS or `<v
 
 The timing always is: frame N shows the instant N / fps, whatever the load on the machine, because the page runs on a virtual clock. That is also what lets seek2mp4 split a render across workers.
 
-The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts on the same machine, and the test suite compares output hashes on every push and pull request. Two known exceptions, both still being investigated: on the Windows GPU path with `--subframes`, frames that a second worker renders to finish a slow segment can differ slightly between runs (RTX 5060: 46 dB on the worst frame; 1 or 3 workers gave the same bytes every time), and on the CPU backend canvas text whose variable-font weight changes every frame depends on the worker count (50 dB on the worst frame). Where exact pixels would cost speed and the difference cannot be seen, seek2mp4 takes the speed: `--nvof` synthesizes blur that matches real 8-subframe blur at 48 dB PSNR; heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB); `--graphite` (opt-in) rasterizes heavy canvas about 2.5x faster but is not byte-repeatable. Details: [determinism](docs/pages.md#determinism).
+The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts on the same machine, and the test suite compares output hashes on every push and pull request. Known exceptions, still being investigated: on the Windows GPU path with `--subframes`, frames that a second worker renders to finish a slow segment can differ slightly between runs (RTX 5060: 46 dB on the worst frame; 1 or 3 workers gave the same bytes every time); on the CPU backend, canvas text whose variable-font weight changes every frame depends on the worker count (50 dB on the worst frame); and on an Intel HD Graphics 630, GPU rasterization drew a small stray block in about 1 frame in 400, which `SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization` avoids. Where exact pixels would cost speed and the difference cannot be seen, seek2mp4 takes the speed: `--nvof` synthesizes blur that matches real 8-subframe blur at 48 dB PSNR; heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB); `--graphite` (opt-in) rasterizes heavy canvas about 2.5x faster but is not byte-repeatable. Details: [determinism](docs/pages.md#determinism).
 
 </details>
 
@@ -221,7 +221,7 @@ Yes, through the CPU backend, picked automatically on anything that is not Windo
 <details>
 <summary><strong>My video came out frozen, or the render failed with <code>STATIC_OUTPUT</code>.</strong></summary>
 
-The page's clock advanced but nothing on screen changed. This is typical of a player that waits for a play button. Pass `--click <selector>` for its play control, expose `window.seek(t)`, or pass `--allow-static` if a still video is what you want. seek2mp4 refuses to write a frozen file silently.
+The page's clock advanced but nothing on screen changed. This is typical of a player that waits for a play button. Pass `--click <selector>` for its play control, expose `window.seek(t)`, or pass `--allow-static` if a still video is what you want. seek2mp4 refuses to write a frozen file silently, except on Windows with an NVIDIA GPU: there frames go straight to NVENC and this check does not run yet, so a frozen page renders without an error. Watch the first render of a new page, or add `--encoder x264` to get the check.
 
 </details>
 

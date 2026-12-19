@@ -5,6 +5,7 @@
 - [Benchmark your machine](#benchmark-your-machine)
 - [Current numbers (RTX 3060 Laptop)](#current-numbers-rtx-3060-laptop)
 - [Current numbers (RTX 5060 desktop)](#current-numbers-rtx-5060-desktop)
+- [Current numbers: Windows with an Intel iGPU (no NVIDIA)](#current-numbers-windows-with-an-intel-igpu-no-nvidia)
 - [Current numbers: Linux and Colab (CPU backend)](#current-numbers-linux-and-colab-cpu-backend)
 - [History by version](#history-by-version)
 - [Reference GPU (RTX 5060, older version)](#reference-gpu-rtx-5060-older-version)
@@ -131,6 +132,37 @@ Other pages with motion blur (1920x1080 @ 60 fps, 15 s, Ganesh):
 | File size | 27.1 MiB | 14.7 MiB | 12.4 MiB | 10.8 MiB | 8.9 MiB | 4.0 MiB | 2.6 MiB |
 
 The QP default chosen on the RTX 3060 Laptop still holds on this Blackwell GPU: encoding is fastest at QP ≤ 13 and slows from QP 14. Files are larger than with 0.1.0 at the same QP (14.7 against 11.4 MiB at QP 11, table in [History](#history-by-version)); this run does not show why.
+
+## Current numbers: Windows with an Intel iGPU (no NVIDIA)
+
+Measured on December 20, 2026 with seek2mp4 0.2.3 installed the way a new user would (`npx -y seek2mp4 setup`, then `winget install --id Gyan.FFmpeg -e` as setup suggested): Intel Core i3-7100T (2 cores, 4 threads, 2017), Intel HD Graphics 630 (driver 31.0.101.2135), 12 GB RAM, Windows 11 Pro (build 26200), Balanced power plan, Node.js 24.21, ffmpeg 9.1 (gyan.dev full build). The machine was otherwise idle. Renders ran in the logged-on desktop session; over SSH they cannot reach the GPU ([below](#over-ssh-or-as-a-service)). This is one old, low-end iGPU; newer Intel GPUs and AMD GPUs have not been measured.
+
+Setup found QuickSync (`h264_qsv`) and picked it, rendered its self-test in 2.37 s, and chose 1 worker on this 2-core CPU (`--workers 2` was slower: 9.14 s against 8.23 s on `dom-motion` 6 s).
+
+Canvas reel (`seek2mp4 bench`, 15 s 1080p60), cold, 3 runs:
+
+| Mode | Wall time | Realtime |
+| --- | --- | --- |
+| Default (`h264_qsv`, 1 worker) | **34.9 s** (34.6–35.4 s) | 0.43x |
+| `--encoder x264` | 78.9 s (78.5–79.4 s) | 0.19x |
+| Default with `SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization` (2 runs) | **31.0 s** (31.0–31.0 s) | 0.48x |
+
+`dom-motion` at 1080x1920 @ 60 fps against [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (Playwright 1.66.1, Chromium 161, JPEG q90), `h264_qsv` at QP 14 on both sides, median of 3 runs. Playwright was fastest with 4 browsers here (2: 17.2 s, 6: 15.7 s; libx264 with 4 browsers: 15.0 s):
+
+| Clip | Playwright x4 + ffmpeg | seek2mp4 0.2.3 | Speed-up |
+| --- | --- | --- | --- |
+| 6 s | 13.65 s (13.53–13.69 s) | **8.23 s** (8.14–8.85 s) | **1.66x** |
+| 2 s, 8-subframe blur | 35.55 s (34.87–35.79 s) | **12.89 s** (12.89–13.63 s) | **2.76x** |
+
+- **Same picture:** the 6 s files match at 45.5 dB PSNR on average, 43.8 dB on the worst frame.
+- **Without GPU rasterization** (`SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization`), 6 s takes 6.76 s (2.02x Playwright) and the reel 31.0 s: faster than the default on this iGPU, and it removes the rare glitches described in [determinism](pages.md#determinism). Canvas 2D stays GPU-accelerated.
+- **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers) takes 10.95 s on 6 s and 18.12 s on the 2 s blur clip: slower than the GPU path, but byte-identical across 5 runs.
+- **`--encoder x264` is slower than Playwright here** (18.42 s on 6 s, against 15.0 s for Playwright with libx264), because on the Windows GPU path seek2mp4 runs x264 at preset `medium` with 2 threads, while the Playwright baseline uses `veryfast`.
+- The README's first example (3 s, 1080x1920, `--subframes 8`) rendered in 16.7 s, 17.8 s including `npx`.
+
+### Over SSH or as a service
+
+Windows runs SSH sessions and services in session 0, which has no desktop. There, Chromium could not create a WebGL2 context on this machine, and `setup` failed with `No usable hardware GPU in Electron: WebGL2 context unavailable`, although the same command in the logged-on desktop session found the GPU. To render on a Windows machine you reach over SSH, start the command in the user's desktop session (for example with a scheduled task set to run only when the user is logged on), or use `SEEK2MP4_BACKEND=cpu`. Not yet checked with an NVIDIA GPU.
 
 ## Current numbers: Linux and Colab (CPU backend)
 

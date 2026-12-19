@@ -23,6 +23,7 @@ cd seek2mp4
 npm ci
 npm run build
 node dist/cli.js setup        # downloads Electron and runs the self-test
+node bench/ai-pages/setup.mjs # once: pinned libraries that one render test needs
 npm test                      # builds, then runs test/*.test.mjs
 ```
 

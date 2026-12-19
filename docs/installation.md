@@ -119,14 +119,19 @@ Up to 0.2.0, `seek2mp4 skill` ran the third-party skills CLI (`npx -y skills add
 - **ffmpeg** is never bundled. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put it on `PATH`.
 - **Electron** is pinned to exactly `45.0.0`, because the offscreen `sharedTexture` API is experimental.
 
-Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060, on an RTX 3060 Laptop, and (CPU backend) on Ubuntu 24.04 x86_64 without a GPU, Node.js 22.23, ffmpeg 6.1.
+- **Over SSH or as a Windows service** (session 0, no desktop), Chromium may not reach the GPU: on an Intel HD Graphics 630, `setup` then failed with `No usable hardware GPU in Electron` although the GPU worked from the desktop session. Run setup and renders in the logged-on user's session, or use `SEEK2MP4_BACKEND=cpu`. See [benchmarks](benchmarks.md#over-ssh-or-as-a-service).
+
+Verified on a fresh Windows 11 machine with Node.js 22.24, ffmpeg 9.1 (gyan.dev essentials build) and an NVIDIA RTX 5060, on an RTX 3060 Laptop, on a Windows 11 machine with only an Intel HD Graphics 630 (Node.js 24.21, ffmpeg 9.1 from `winget`, QuickSync), and (CPU backend) on Ubuntu 24.04 x86_64 without a GPU, Node.js 22.23, ffmpeg 6.1.
 
 ## Running the tests
 
 From a clone:
 
 ```powershell
+npm ci
+node dist/cli.js setup               # after npm ci has built dist/
+node bench/ai-pages/setup.mjs        # once: pinned GSAP, Three.js, Lottie... for one render test
 npm test
 ```
 
-The tests need a hardware GPU and ffmpeg with `libx264`. The NVENC test is skipped when ffmpeg has no `h264_nvenc`. A full run takes a few minutes.
+Without `bench/ai-pages/setup.mjs`, the test `warm multi-wave VT renders` fails and says to run it. The tests need ffmpeg with `libx264`; on Windows they also need a hardware GPU. Tests for Direct NVENC, NVIDIA Optical Flow or the CPU backend skip themselves on other machines and say why. A full run took 5–7 minutes on CI, about 5 minutes on an RTX 3060 Laptop and about 8 minutes on an Intel i3-7100T with HD Graphics 630.
