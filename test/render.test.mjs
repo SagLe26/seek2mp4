@@ -2828,7 +2828,9 @@ describe('virtual time: a render whose frames never change fails instead of writ
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-still-'));
     try {
       const out = path.join(dir, 'still.mp4');
-      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out);
+      // The still check hashes frames on the ffmpeg encode path; Direct NVENC (Windows + NVIDIA) does
+      // not run it yet, so force libx264 there too (src/pool.ts stillVirtualTimeError).
+      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out, ['--encoder', 'x264']);
       assert.notEqual(r.status, 0, `expected a failure, got exit ${r.status}: ${r.stdout}`);
       assert.match(r.stderr, /virtual time advanced but the page did not change: all 60 frames are identical/);
       assert.match(r.stderr, /--allow-static/);
@@ -2885,9 +2887,12 @@ describe('window.__fx bridge: --seek auto renders a player page without an adapt
     try {
       const o1 = path.join(dir, 'w1.mp4');
       const o2 = path.join(dir, 'w2.mp4');
-      const base = { entry: fxPage, width: 640, height: 360, fps: 30, duration: 2, query: 'render=1' };
+      // The same 1 s segments for both, so the comparison is across worker counts only. The default
+      // segment length differs by backend (2 s on the Windows GPU path, 1 s on the CPU backend for this
+      // clip), and segments that start at different frames give different encoder bytes (GOP).
+      const base = { entry: fxPage, width: 640, height: 360, fps: 30, duration: 2, query: 'render=1', segmentSeconds: 1 };
       const r1 = await render({ ...base, output: o1, workers: 1 });
-      await render({ ...base, output: o2, workers: 2, segmentSeconds: 1 });
+      await render({ ...base, output: o2, workers: 2 });
       assert.ok(r1.segmentStats.every((s) => s.seekDriver === 'fx-bridge'), `driver: ${JSON.stringify(r1.segmentStats.map((s) => s.seekDriver))}`);
       assert.equal(sha256File(o1), sha256File(o2), 'fx-bridge render must be byte-identical w1 == w2');
       const { buf, count } = decodeRgbFrames(o1, 640, 360);
@@ -2963,7 +2968,8 @@ describe('player pages: --element renders one element, and --seek auto presses a
     try {
       const o1 = path.join(dir, 'w1.mp4');
       const o2 = path.join(dir, 'w2.mp4');
-      const r1 = cliRun(base(o1, ['--workers', '1']));
+      // Same segment length on both sides (see the __fx test): only the worker count differs.
+      const r1 = cliRun(base(o1, ['--workers', '1', '--segment-seconds', '1']));
       assert.equal(r1.status, 0, r1.stderr);
       assert.match(r1.stderr, /size 320x180 from <canvas> #stage/);
       assert.match(r1.stderr, /the page looks like a paused player: clicked "▶ Play" \(#play\) at time 0/);
@@ -2995,7 +3001,8 @@ describe('player pages: --element renders one element, and --seek auto presses a
       assert.equal(sha256File(explicit), sha256File(auto));
 
       const none = path.join(dir, 'none.mp4');
-      const r2 = cliRun(base(none, ['--click', 'none']));
+      // libx264: the still check does not run with Direct NVENC yet (see the virtual-time still test).
+      const r2 = cliRun(base(none, ['--click', 'none', '--encoder', 'x264']));
       assert.notEqual(r2.status, 0);
       assert.match(r2.stderr, /did not change: all 60 frames are identical/);
       assert.equal(fs.existsSync(none), false);
@@ -3007,7 +3014,7 @@ describe('player pages: --element renders one element, and --seek auto presses a
   it('two play buttons: nothing is clicked (the render fails as a still); a missing --element fails with its selector', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-player-'));
     try {
-      const r = cliRun(base(path.join(dir, 'two.mp4'), ['--query', 'two=1']));
+      const r = cliRun(base(path.join(dir, 'two.mp4'), ['--query', 'two=1', '--encoder', 'x264']));
       assert.notEqual(r.status, 0);
       assert.doesNotMatch(r.stderr, /clicked/);
       assert.match(r.stderr, /did not change/);
