@@ -88,6 +88,7 @@ Without Windows and Direct3D 11, seek2mp4 uses the [CPU backend](cpu-backend.md)
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output | Playwright + ffmpeg, same machine |
 | --- | --- | --- | --- | --- | --- | --- |
 | Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU | 3 | libx264 | **21.9 s** (20.9–22.9 s, 6 runs) | 0.68x | 35.3 MB | 32.7 s with 6 browsers (32.0–33.0 s, 3 runs; 4 browsers: 35.0 s): seek2mp4 **1.49x** faster |
+| Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU (0.2.2, `b2db578`) | 3 | libx264 | **35.6 s** (35.4–40.7 s, 3 runs) | 0.42x | 35.2 MB | 62.7 s with 6 browsers (61.6–63.3 s, 3 runs): seek2mp4 **1.76x** faster |
 | Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB | not run on the reel (on `dom-motion`: 1.7x, below) |
 | Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB | not run on the reel (on `dom-motion`: 2.2x, below) |
 | For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | | |
@@ -177,6 +178,9 @@ On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#spe
 | Cloud VM, 4 vCPU, no GPU | 6 s | 7.61 s (6 browsers) | 4.85 s | 1.57x |
 | | 12 s | 14.08 s | 8.67 s | 1.62x |
 | | 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
+| Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU | 6 s | 13.9–16.6 s (6 browsers; 4 browsers: 14.7–15.1 s) | 9.1–10.3 s | 1.46x |
+| | 12 s | 26.8–27.6 s | 15.3–16.5 s (`bench`) | 1.72x |
+| | 2 s, 8-subframe blur | 31.7–32.8 s | 13.1–14.2 s | 2.40x |
 | Colab CPU runtime | 6 s | 45–49 s (4 browsers) | 24–31 s | 1.7x |
 | | 2 s, 8-subframe blur | 100 s | 35–38 s | 2.7x |
 | Colab T4 runtime | 6 s | 34–36 s | 15–17 s | 2.2x |
