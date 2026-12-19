@@ -1,11 +1,11 @@
 name: CI
 
-# Linux runners have no GPU, so this covers the portable CPU backend and everything that does
-# not need Direct3D 11. Tests of the Windows GPU path skip here with a reason; run them on a
+# Linux runners have no GPU and macOS runners have only Apple's paravirtual one, so this covers the
+# portable CPU backend and everything that does not need Direct3D 11. Tests of the Windows GPU path skip here with a reason; run them on a
 # Windows machine with an NVIDIA GPU (npm test).
 on:
   push:
-    branches: [main, claude/intelligent-heisenberg-p86fv0]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:

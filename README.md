@@ -27,7 +27,7 @@
 - **Same output every time.** The page is driven by a virtual clock, not by the wall clock, so a slow machine or a busy CPU never drops or repeats a frame. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts ([what that covers](docs/pages.md)).
 - **Faster than a screenshot loop.** Compared with Playwright taking screenshots into ffmpeg on the same machine: 4x faster on an RTX 5060, 12x with motion blur, and 1.5–2.7x on a CPU-only Linux VM or Colab ([benchmarks](#benchmarks)).
 - **Works with the pages you already have.** `window.seek(t)` gives the most control, but GSAP, Three.js, Lottie, PixiJS, CSS animations, `<video>`, Remotion bundles and player pages with a ▶ button render without changes.
-- **Runs where you render.** Windows with an NVIDIA GPU gets a zero-copy GPU path. Linux, macOS, Docker, CI and Google Colab get a portable CPU path. Same commands, same output format.
+- **Runs where you render.** Windows with an NVIDIA GPU gets a zero-copy GPU path. Linux, Docker, CI, Google Colab and macOS on Apple Silicon get a portable CPU path. Same commands, same output format.
 - **Real motion blur.** Average N subframes per frame (`--subframes 8`), or synthesize blur from one capture with NVIDIA optical flow (`--nvof`).
 - **Made for AI agents.** `setup --json` explains every check and proposes fixes without applying them, and `seek2mp4 skill` prints a usage guide that coding agents can follow.
 
@@ -50,10 +50,11 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | --- | --- | --- |
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 4x Playwright without blur, 12x with 8-subframe blur |
 | Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF) | Several times slower than NVIDIA |
-| Linux, macOS, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
+| Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
+| macOS on Apple Silicon | CPU capture, WebGL on Metal, ffmpeg libx264 | Not measured yet. The full test suite passes on GitHub's macOS arm64 runners (a virtual machine); not yet tried on a physical Mac |
 
-The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. macOS takes the CPU path but has not been tested on a real Mac yet.
+The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. Intel Macs have not been tested.
 
 ## Quick start
 
@@ -106,6 +107,18 @@ A notebook cell, about 30–60 s. The runtime already has Node.js 22 and ffmpeg,
 ```bash
 !apt-get install -y -qq libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2 > /dev/null
 !npx -y seek2mp4 setup
+```
+
+</details>
+
+<details>
+<summary><strong>macOS (Apple Silicon)</strong></summary>
+
+Checked on GitHub's macOS arm64 runners only (see [where it runs](#where-it-runs)).
+
+```bash
+brew install ffmpeg        # and Node.js 22.12+ if you don't have it: brew install node
+npx -y seek2mp4 setup
 ```
 
 </details>

@@ -7,9 +7,11 @@ seek2mp4 picks its backend when it starts:
 | Machine | Backend | How frames travel |
 | --- | --- | --- |
 | Windows 10/11 with a hardware GPU | **GPU** (default) | Chromium texture → D3D11 shared texture → native motion blur → NVENC, never leaving the GPU |
-| Linux, macOS, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion → ffmpeg |
+| Linux, macOS, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion → ffmpeg. WebGL runs on SwiftShader, on the GPU through Metal on macOS, or on an NVIDIA GPU on Linux when setup verified one |
 
-Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU). macOS takes the same code path but has not been tested yet.
+Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. On macOS, CI runs the full test suite on GitHub's arm64 runners (virtual machines with Apple's paravirtual GPU), where it passes; seek2mp4 has not been tried on a physical Mac or an Intel Mac yet, and there are no macOS speed numbers.
+
+On macOS, WebGL runs on Metal: SwiftShader cannot start there (ANGLE's Vulkan initialization fails and the GPU process exits, so WebGL pages came out blank in 0.2.2 and earlier). Chromium still composites in software, as on Linux. `SEEK2MP4_CPU_WEBGL=swiftshader` forces SwiftShader.
 
 You do not choose anything: `setup` and `render` work the same everywhere. `setup` reports the CPU backend as a warning, not a failure, so you know which path you are on:
 
