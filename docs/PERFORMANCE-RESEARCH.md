@@ -1416,6 +1416,8 @@ Reel là ca khó nhất cho CPU: `seek avg` (thời gian trang tự vẽ một f
 **Lỗi tìm ra: `scripts/bench.mjs` tự tính số worker bằng công thức GPU** (không truyền `backend`, `subframes`, và lấy encoder từ `caps.nvencAvailable`, vốn chỉ đúng với Direct NVENC trên Windows). Hậu quả: bench chạy ít worker hơn `render`: VM 2 thay vì 3, T4 1 thay vì 2. A/B xen kẽ trên VM: w=2 trung bình 23.0 s, w=3 trung bình 21.5 s (3/3 cặp w=3 nhanh hơn, ~6%). Trên T4: w=1 84.8 s (8 lần), w=2 84.2 s (3 lần), trong nhiễu.
 Sửa: bench không tự tính nữa, để `render()`/`createRenderer()` chọn (chúng biết encoder thật sau khi probe ffmpeg); dòng `Result` in số worker đã dùng. Test mới trong `test/cpu-backend.test.mjs` so số worker của `bench` với `render` cùng clip: fail trên code cũ (2 vs 3), pass sau khi sửa.
 
+**Baseline Playwright trên reel (VM):** `baseline-playwright.mjs` 1920x1080@60 15 s, libx264 QP 14: 6 browser 32.0/33.0/33.0 s (4 browser: 35.0 s) so với seek2mp4 21.9 s → 1.49x. Playwright tốn 55 ms seek + 88 ms screenshot mỗi frame. Chưa chạy baseline reel trên Colab.
+
 **Phụ:** file NVENC lớn hơn nhiều ở QP 11 mặc định (118 MB so với 35 MB của x264 CRF 16 trên reel này).
 
 ## 5. Các giả thuyết đã bị bác bỏ

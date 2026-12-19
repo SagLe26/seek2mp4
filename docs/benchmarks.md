@@ -85,12 +85,14 @@ The QP default chosen on the RTX 3060 Laptop holds on this Blackwell GPU: encodi
 
 Without Windows and Direct3D 11, seek2mp4 uses the [CPU backend](cpu-backend.md): Chromium composites on the CPU, each frame is copied out of it and encoded by libx264, or by `h264_nvenc` through ffmpeg when an NVIDIA GPU is reachable. Measured in December 2026 on `main` after 0.2.1 (commit `11814c6`), cold runs of `seek2mp4 bench` with default options, installed the way a user would (`npm i` from GitHub, `seek2mp4 setup`):
 
-| Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output |
-| --- | --- | --- | --- | --- | --- |
-| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU | 3 | libx264 | **21.9 s** (20.9–22.9 s, 6 runs) | 0.68x | 35.3 MB |
-| Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB |
-| Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB |
-| For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | |
+| Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output | Playwright + ffmpeg, same machine |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU | 3 | libx264 | **21.9 s** (20.9–22.9 s, 6 runs) | 0.68x | 35.3 MB | 32.7 s with 6 browsers (32.0–33.0 s, 3 runs; 4 browsers: 35.0 s): seek2mp4 **1.49x** faster |
+| Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB | not run on the reel (on `dom-motion`: 1.7x, below) |
+| Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB | not run on the reel (on `dom-motion`: 2.2x, below) |
+| For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | | |
+
+The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (`window.seek(t)`, two animation frames, JPEG q90 screenshot, libx264 `veryfast` QP 14 per browser, then concat). It spends 55 ms per frame in `seek` and 88 ms in `page.screenshot()` on the VM, and writes a 104 MB file. The gain on the reel (1.5x) is smaller than on `dom-motion` (1.6x) because the reel's own drawing, which both pipelines pay, is a larger share of each frame.
 
 - **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 4.85 s on the VM.
 - **Colab is one physical core** with two hyperthreads, whatever the runtime. The T4 removes libx264 from that core (127 s to 84 s) but cannot take the page drawing or the frame copies: capture stays on the CPU on Linux. A second worker on the T4 is within run-to-run noise of one (1 worker: 82.9–87.3 s, 8 runs).

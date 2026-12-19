@@ -2,6 +2,17 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.2 - 2026-12-19
+
+Player pages, and benchmark numbers for Linux and Colab.
+
+- **Player pages render as they are.** Many generated "video" pages are players: a `<canvas>` inside a frame of play, scrub and export buttons, with a `requestAnimationFrame` loop whose clock only moves while playing. Under virtual time they rendered as a still video (`STATIC_OUTPUT` since 0.2.1).
+  - **`--element <selector>`** renders one element alone: it fills the frame and the rest of the page is hidden. Its ancestors lose the properties that would trap or restyle it (`transform`, `backdrop-filter`, `opacity`, ...), and a `<canvas>`, `<video>` or `<img>` keeps its aspect ratio. Without `--width`/`--height`, the CLI takes the element's own size, such as a canvas's `width`/`height` attributes.
+  - **Automatic play click.** With `--seek auto`, when a page with no seek API runs on virtual time, seek2mp4 clicks a lone play control (a label starting with ▶, or "Play", "Start", "Phát", "Bắt đầu") at time 0, before the first frame, and says so on stderr. Pause, replay, record and export buttons are never pressed; when two controls match, none is.
+  - **`--click <selector>`** (repeatable) chooses the controls to click instead; `--click none` turns the automatic click off. API: `element` and `click` options.
+- **`seek2mp4 bench` runs the worker count a render would.** It computed its own default with the Windows GPU inputs, so on Linux it ran fewer workers than `render`: 2 instead of 3 on a 4-vCPU VM (about 6% slower), 1 instead of 2 on a Colab T4. It now leaves the choice to the renderer.
+- **Docs:** `seek2mp4 bench` numbers for a 4-vCPU Linux VM (21.9 s, 1.49x faster than Playwright screenshots into ffmpeg on the same VM), Colab CPU (127 s) and Colab T4 (84 s); Colab images from December 17, 2026 need Chromium's libraries installed first (`apt-get install` line in the README).
+
 ## 0.2.1 - 2026-12-19
 
 Fixes from testing 0.2.0 on a Linux container without a GPU.
