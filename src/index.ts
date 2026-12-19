@@ -18,6 +18,7 @@ import {
 } from './stats.js';
 import {
   CPU_BACKEND_ARGS,
+  cpuBackendArgs,
   CPU_BACKEND_NVIDIA_WEBGL_ARGS,
   findNvidiaWebgl,
   type NvidiaWebglPlan,
@@ -522,7 +523,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
     W: opts.width ?? 640,
     H: opts.height ?? 360,
     sub: 1,
-    chromiumArgs: backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS,
+    chromiumArgs: backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS,
     userDataDir,
     parentPid: process.pid
   }));
@@ -1623,7 +1624,8 @@ function resolveRuntimeConfig(opts: {
 
 /**
  * Chromium switches for a render: GPU raster (plus Skia Graphite when asked for) on the Windows GPU
- * backend, software compositing with SwiftShader WebGL on the CPU backend.
+ * backend, software compositing on the CPU backend with WebGL on SwiftShader (Linux), Metal (macOS)
+ * or a verified NVIDIA GPU (Linux).
  */
 const WEBGL_HINT = /\bwebgl2?\b|experimental-webgl|WebGL2?RenderingContext|\bTHREE\.|three(?:\.module)?(?:\.min)?\.js|\bPIXI\b|pixi(?:\.min)?\.js|babylon|regl|twgl/i;
 const SCRIPT_REF = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']|\bimport\s*(?:[^'"]*?\bfrom\s*)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gi;
@@ -1680,8 +1682,8 @@ export function cpuWebglPlan(options: { entry?: string } = {}, backend = resolve
   return isCpuWebglVerified(plan.key) && pageUsesWebgl(options.entry) ? plan : null;
 }
 
-export function chromiumArgsFor(options: { graphite?: boolean; entry?: string }, backend = resolveBackend()): string[] {
-  if (backend === 'cpu') return cpuWebglPlan(options, backend) ? CPU_BACKEND_NVIDIA_WEBGL_ARGS : CPU_BACKEND_ARGS;
+export function chromiumArgsFor(options: { graphite?: boolean; entry?: string }, backend = resolveBackend(), platform: NodeJS.Platform = process.platform): string[] {
+  if (backend === 'cpu') return cpuWebglPlan(options, backend) ? CPU_BACKEND_NVIDIA_WEBGL_ARGS : cpuBackendArgs(platform);
   return options.graphite ? [...GPU_RASTER_ARGS, '--enable-skia-graphite'] : GPU_RASTER_ARGS;
 }
 

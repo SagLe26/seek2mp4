@@ -270,11 +270,25 @@ describe('chromiumArgsFor', () => {
   });
 
   it('uses software compositing with SwiftShader WebGL on the CPU backend', () => {
-    const c = chromiumArgsFor({ graphite: true }, 'cpu');
+    const c = chromiumArgsFor({ graphite: true }, 'cpu', 'linux');
     assert.ok(c.includes('--use-angle=swiftshader-webgl'));
     assert.ok(c.includes('--enable-unsafe-swiftshader'));
     assert.ok(!c.includes('--enable-skia-graphite'));
     assert.ok(!c.includes('--enable-gpu-rasterization'));
+  });
+
+  it('runs WebGL on Metal with software compositing on the macOS CPU backend', () => {
+    const c = chromiumArgsFor({}, 'cpu', 'darwin');
+    assert.ok(c.includes('--use-angle=metal'));
+    assert.ok(c.includes('--disable-gpu-compositing'));
+    assert.ok(!c.includes('--use-angle=swiftshader-webgl'));
+    const prev = process.env.SEEK2MP4_CPU_WEBGL;
+    process.env.SEEK2MP4_CPU_WEBGL = 'swiftshader';
+    try {
+      assert.ok(chromiumArgsFor({}, 'cpu', 'darwin').includes('--use-angle=swiftshader-webgl'));
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_CPU_WEBGL; else process.env.SEEK2MP4_CPU_WEBGL = prev;
+    }
   });
 });
 

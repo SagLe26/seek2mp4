@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  CPU_BACKEND_ARGS,
+  cpuBackendArgs,
   CPU_BACKEND_NVIDIA_WEBGL_ARGS,
   findNvidiaWebgl,
   electronDir,
@@ -108,7 +108,7 @@ function probeGpu(electronBin: string, backend = resolveBackend(), override?: { 
     W: 16,
     H: 16,
     sub: 1,
-    chromiumArgs: override?.args ?? (backend === 'cpu' ? CPU_BACKEND_ARGS : GPU_RASTER_ARGS),
+    chromiumArgs: override?.args ?? (backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS),
     userDataDir,
     parentPid: process.pid
   }));
@@ -436,6 +436,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const nvidiaWebgl = backend === 'cpu' ? findNvidiaWebgl() : null;
   let cpuWebglKey: string | undefined;
   let nvidiaWebglNote = '';
+  let metalWebgl = false;
   if (electronBin && nvidiaWebgl) {
     try {
       const r = await probeGpu(electronBin, backend, { args: CPU_BACKEND_NVIDIA_WEBGL_ARGS, env: nvidiaWebgl.env });
@@ -448,13 +449,16 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   if (electronBin) {
     try {
       if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
+      metalWebgl = backend === 'cpu' && !cpuWebglKey && /\bMetal\b/i.test(renderer);
       checks.push(backend === 'cpu'
         ? {
             id: 'gpu', status: 'warn',
-            summary: `Portable CPU backend: CPU compositing, WebGL on ${cpuWebglKey ? renderer : 'SwiftShader (software)'}`,
+            summary: `Portable CPU backend: CPU compositing, WebGL on ${cpuWebglKey || metalWebgl ? renderer : 'SwiftShader (software)'}`,
             detail: process.platform === 'win32'
               ? 'SEEK2MP4_BACKEND=cpu is set. Unset it to use the Direct3D 11 GPU path, which is several times faster.'
-              : (cpuWebglKey
+              : (metalWebgl
+                ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the GPU through Metal. `
+                : cpuWebglKey
                 ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the NVIDIA GPU (${nvidiaWebgl?.libDir}). `
                 : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `)
                 + 'Renders work everywhere but are several times slower than the Windows GPU path; --nvof and --atlas are unavailable.'

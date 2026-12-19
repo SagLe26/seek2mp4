@@ -223,7 +223,7 @@ describe('CPU backend: NVIDIA WebGL on Linux', async () => {
     assert.equal(findNvidiaWebgl({ SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux'), null);
     if (!fs.existsSync('/dev/nvidiactl')) {
       assert.equal(findNvidiaWebgl({}, 'linux'), null);
-      assert.deepEqual(chromiumArgsFor({ entry: 'x.html' }, 'cpu'), CPU_BACKEND_ARGS);
+      assert.deepEqual(chromiumArgsFor({ entry: 'x.html' }, 'cpu', 'linux'), CPU_BACKEND_ARGS);
     }
   });
 });

@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
-import { CPU_BACKEND_ARGS, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
+import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
 
 // The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
 // HLSL accumulator and no NVOF. Tests of those GPU-only paths skip there with this reason.
@@ -18,7 +18,7 @@ const GPU_ONLY = 'needs the Windows Direct3D 11 GPU backend (running on the port
 
 // Standalone Electron harnesses: on the CPU backend (no GPU) WebGL needs SwiftShader, and Linux needs
 // the headless Ozone platform; the same switches seek2mp4's own workers get.
-const harnessElectronArgs = () => (resolveBackend() === 'cpu' ? [...electronLaunchArgs('cpu'), ...CPU_BACKEND_ARGS] : []);
+const harnessElectronArgs = () => (resolveBackend() === 'cpu' ? [...electronLaunchArgs('cpu'), ...cpuBackendArgs()] : []);
 import { packageVersion } from '../dist/setup.js';
 
 const W = 540;

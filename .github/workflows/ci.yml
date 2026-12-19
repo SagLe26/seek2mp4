@@ -82,31 +82,3 @@ jobs:
         if: failure()
         run: node scripts/ci-annotate.mjs test-results.tap
 
-  mac-webgl-probe:
-    # Temporary diagnostic, removed before merge.
-    name: Diag (macOS WebGL switches)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: node dist/cli.js setup --json || true
-      - name: Probe
-        run: |
-          set +e
-          find node_modules/electron/dist/Electron.app/Contents/Frameworks -iname "*swiftshader*" -o -iname "*vk_*" -o -iname "libEGL*" -o -iname "libGLESv2*" | head -20
-          E=node_modules/electron/dist/Electron.app/Contents/MacOS/Electron
-          P=.github/diag/mac-webgl-probe.cjs
-          R="--force-color-profile=srgb --disable-lcd-text --disable-features=StatefulMemoryPressure"
-          $E $P current $R --use-gl=angle --use-angle=swiftshader-webgl --enable-unsafe-swiftshader 2>err1.txt | grep RESULT || tail -5 err1.txt
-          $E $P swiftshader $R --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader 2>err2.txt | grep RESULT || tail -5 err2.txt
-          $E $P metal-swcomp $R --use-gl=angle --use-angle=metal --enable-gpu --ignore-gpu-blocklist --disable-gpu-compositing 2>err3.txt | grep RESULT || tail -5 err3.txt
-          $E $P metal $R --use-gl=angle --use-angle=metal --enable-gpu --ignore-gpu-blocklist 2>err4.txt | grep RESULT || tail -5 err4.txt
-          $E $P default-swcomp $R --disable-gpu-compositing 2>err5.txt | grep RESULT || tail -5 err5.txt
-          $E $P default $R 2>err6.txt | grep RESULT || tail -5 err6.txt
-          echo '--- stderr current'; head -c 3000 err1.txt

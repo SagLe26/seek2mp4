@@ -49,6 +49,30 @@ export const CPU_BACKEND_NVIDIA_WEBGL_ARGS = [
   '--disable-features=StatefulMemoryPressure'
 ];
 
+/**
+ * CPU backend on macOS: SwiftShader cannot start there (ANGLE's Vulkan loader fails, "Internal
+ * Vulkan error", and the GPU process exits, so WebGL pages render blank), while every Mac has Metal.
+ * WebGL runs on Metal through ANGLE and Chromium still composites in software, as with NVIDIA on
+ * Linux. Checked on GitHub's macOS arm64 runners (Apple paravirtual GPU).
+ */
+export const CPU_BACKEND_METAL_WEBGL_ARGS = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=metal',
+  '--enable-gpu',
+  '--ignore-gpu-blocklist',
+  '--disable-gpu-compositing',
+  '--disable-features=StatefulMemoryPressure'
+];
+
+/**
+ * Chromium switches of the CPU backend when WebGL is not moved to an NVIDIA GPU: Metal WebGL on
+ * macOS (SEEK2MP4_CPU_WEBGL=swiftshader forces SwiftShader), SwiftShader everywhere else.
+ */
+export function cpuBackendArgs(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] {
+  return platform === 'darwin' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader' ? CPU_BACKEND_METAL_WEBGL_ARGS : CPU_BACKEND_ARGS;
+}
+
 const NVIDIA_EGL = 'libEGL_nvidia.so.0';
 // Where NVIDIA's user-space driver lives: Colab mounts it in /usr/lib64-nvidia, the NVIDIA container
 // runtime in /usr/local/nvidia/lib64, distribution packages in the multiarch directory.
