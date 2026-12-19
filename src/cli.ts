@@ -59,8 +59,8 @@ Render options:
   --format <fmt>              mp4 (+faststart, default) | fmp4 (fragmented live streaming MP4)
   --chunk-frames <n>          CMAF live fMP4 chunk size in frames for -o - (default: 15; 0=per-segment)
   --daemon                    Render via the persistent auto-idle warm background daemon
-  --width <px>                Frame width, even integer (required)
-  --height <px>               Frame height, even integer (required)
+  --width <px>                Frame width, even integer (required unless --element gives it)
+  --height <px>               Frame height, even integer (required unless --element gives it)
   --fps <n>                   Frames per second (required unless the page's window.__fx gives fps)
   --duration <sec>            Duration in seconds (required unless the page's window.__fx gives duration)
   --query <k=v[&k=v]>         Add a query string to the entry URL, local files included (repeatable)
@@ -74,6 +74,12 @@ Render options:
                               auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
+  --element <selector>        Render only this element (a player's canvas): it fills the frame and the
+                              rest of the page is hidden. Without --width/--height, the frame takes
+                              the element's own size (a canvas's width/height attributes)
+  --click <selector|none>     Click this element at time 0, before the first frame (repeatable, in
+                              order). --seek auto already clicks a lone "play" button when the page
+                              only runs on virtual time; --click none turns that off
   --composition <id>          Remotion bundle: composition to render (needed if it has more than one)
   --props <json|file.json>    Remotion bundle: input props, like remotion render --props
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
@@ -168,6 +174,8 @@ function parseArgs(argv: string[]) {
   let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
   let allowStatic: boolean | undefined;
+  let element: string | undefined;
+  const clickParts: string[] = [];
   let composition: string | undefined;
   let props: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
@@ -208,6 +216,8 @@ function parseArgs(argv: string[]) {
     else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--allow-static') { allowStatic = true; }
+    else if (a === '--element') { element = take(i++, a); }
+    else if (a === '--click') { clickParts.push(take(i++, a)); }
     else if (a === '--composition') { composition = take(i++, a); }
     else if (a === '--props') { props = parseProps(take(i++, a)); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
@@ -243,24 +253,46 @@ function parseArgs(argv: string[]) {
   }
 
   const query = queryParts.length > 0 ? queryParts.join('&') : undefined;
-  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic,
+  if (clickParts.includes('none') && clickParts.length > 1) throw new Error('--click none cannot be combined with other --click selectors.');
+  const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
+  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
 
-// --duration / --fps left out: take them from the page's window.__fx bridge (one extra page load).
-// Only when the flag was not passed at all; an invalid value still fails validation as before.
-async function fillTimingFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number }): Promise<void> {
-  const missing = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
-  if (missing.length === 0 || !opts.entry) return;
-  const info = await probePage({ entry: opts.entry, query: opts.query, width: opts.width, height: opts.height, loadTimeout: opts.loadTimeout });
-  if (Number.isNaN(opts.duration) && info.fx?.duration) opts.duration = info.fx.duration;
-  if (Number.isNaN(opts.fps) && info.fx?.fps) opts.fps = info.fx.fps;
-  const still = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
-  if (still.length > 0) {
-    throw new Error(`Missing ${still.join(' and ')}: ${info.fx ? 'the page\'s window.__fx does not give ' + (still.length > 1 ? 'them' : 'it') : 'the page has no window.__fx bridge to read ' + (still.length > 1 ? 'them' : 'it') + ' from'}; pass ${still.join(' and ')}.`);
+// --duration / --fps left out: take them from the page's window.__fx bridge. --width / --height left
+// out with --element: take the element's own size. One extra page load, only when something is missing;
+// an invalid value still fails validation as before.
+async function fillFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number; element?: string }): Promise<void> {
+  const timing = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
+  const size = opts.element !== undefined && (Number.isNaN(opts.width) || Number.isNaN(opts.height));
+  if ((timing.length === 0 && !size) || !opts.entry) return;
+  const info = await probePage({
+    entry: opts.entry, query: opts.query, loadTimeout: opts.loadTimeout, element: size ? opts.element : undefined, fx: timing.length > 0,
+    width: Number.isNaN(opts.width) ? undefined : opts.width, height: Number.isNaN(opts.height) ? undefined : opts.height
+  });
+  const notes: string[] = [];
+  if (timing.length > 0) {
+    if (Number.isNaN(opts.duration) && info.fx?.duration) opts.duration = info.fx.duration;
+    if (Number.isNaN(opts.fps) && info.fx?.fps) opts.fps = info.fx.fps;
+    const still = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
+    if (still.length > 0) {
+      throw new Error(`Missing ${still.join(' and ')}: ${info.fx ? 'the page\'s window.__fx does not give ' + (still.length > 1 ? 'them' : 'it') : 'the page has no window.__fx bridge to read ' + (still.length > 1 ? 'them' : 'it') + ' from'}; pass ${still.join(' and ')}.`);
+    }
+    notes.push(`${timing.map((m) => (m === '--duration' ? `duration ${opts.duration}s` : `fps ${opts.fps}`)).join(', ')} from window.__fx`);
   }
-  process.stderr.write(`seek2mp4: ${missing.map((m) => (m === '--duration' ? `duration ${opts.duration}s` : `fps ${opts.fps}`)).join(', ')} from window.__fx\n`);
+  if (size) {
+    const el = info.element;
+    // Frame sizes must be even (yuv420): round the element's size up; the extra pixel is letterbox.
+    const even = (v: number) => Math.max(2, Math.ceil(v / 2) * 2);
+    if (!el || !(el.width > 0) || !(el.height > 0)) {
+      throw new Error(`Missing --width/--height: --element "${opts.element}" has no size on the page; pass --width and --height.`);
+    }
+    if (Number.isNaN(opts.width)) opts.width = even(el.width);
+    if (Number.isNaN(opts.height)) opts.height = even(el.height);
+    notes.push(`size ${opts.width}x${opts.height} from <${el.tag}> ${opts.element}`);
+  }
+  process.stderr.write(`seek2mp4: ${notes.join('; ')}\n`);
 }
 
 function printStats(res: RenderResult): void {
@@ -353,7 +385,7 @@ async function main(): Promise<void> {
       return;
     }
     checkSetup({ gpu: !opts.daemon });
-    await fillTimingFromPage(opts);
+    await fillFromPage(opts);
     if (opts.output === '-') {
       if (opts.format === 'mp4') {
         throw new Error('Streaming to stdout ("-o -") requires --format fmp4 (omit --format or pass --format fmp4).');

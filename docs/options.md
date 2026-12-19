@@ -10,8 +10,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | --- | --- | --- | --- |
 | `entry` | `<entry>` | *(required)* | Local HTML file path or `http(s)://` URL |
 | `output` | `-o, --output` | *(required)* | Output `.mp4` path, or `-` (CLI) to stream live fMP4 to stdout |
-| `width` | `--width` | *(required)* | Frame width in pixels (even integer) |
-| `height` | `--height` | *(required)* | Frame height in pixels (even integer) |
+| `width` | `--width` | *(required)* | Frame width in pixels (even integer). With `--element`, the CLI takes the element's own size when left out |
+| `height` | `--height` | *(required)* | Frame height in pixels (even integer). With `--element`, the CLI takes the element's own size when left out |
 | `fps` | `--fps` | *(required)* | Frames per second (`> 0`). The CLI reads it from `window.__fx` when left out |
 | `duration` | `--duration` | *(required)* | Duration in seconds (`> 0`). The CLI reads it from the page's `window.__fx` when the flag is left out; the library API needs it, or call `probePage()` |
 | `format` | `--format` | `'mp4'` | `'mp4'` (`+faststart`) or `'fmp4'` (fragmented MP4) |
@@ -28,6 +28,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `query` | `--query` | none | Query string added to the entry URL (`render=1`), local files included; repeat `--query` to add more |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, `'hyperframes'`, `'fx-bridge'` or `'virtual-time'` ([pages](pages.md#pages-without-windowseek)) |
 | `allowStatic` | `--allow-static` | `false` | Render a static page even when no `window.seek`, rAF, timer, WAAPI, or `<video>` driver is detected, or when virtual time produces identical frames throughout |
+| `element` | `--element` | none | CSS selector of one element to render on its own (a player's `<canvas>`): it fills the frame, the rest of the page is hidden, and a `<canvas>`/`<video>`/`<img>` keeps its aspect ratio on black ([pages](pages.md#player-pages-without-a-seek-api)) |
+| `click` | `--click` (repeatable) | automatic | CSS selectors clicked in order at time 0, before the first frame. When left out, `--seek auto` on virtual time clicks a lone play button (`▶`, "Play", "Phát"); `'none'` turns that off |
 | `remotion` | `--composition`, `--props` | — | Remotion bundles: `{ composition, props }`. `--props` takes JSON or a `.json` file ([pages](pages.md#remotion)) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'`, `'amf'` or `'x264'` |
 | `preset` | `--preset` | `'balanced'` | `'fast'` (NVENC P1, OFA fast / QSV `veryfast` / AMF `speed`), `'balanced'` (P2 + AQ / `medium` / `balanced`), `'quality'` (P6 + AQ / `veryslow` / `quality`) |

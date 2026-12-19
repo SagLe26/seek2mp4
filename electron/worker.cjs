@@ -256,8 +256,9 @@ async function runProbeEnvOnly() {
   app.exit(0);
 }
 
-// Page probe: load the entry once and read the window.__fx bridge's duration and fps, for a render
-// that was started without --duration or --fps. Waits for __fx.ready like a render does.
+// Page probe: load the entry once and read the window.__fx bridge's duration and fps (for a render
+// started without --duration or --fps; waits for __fx.ready like a render does) and the own size of
+// the --element element (for a render started without --width or --height).
 async function runProbePage() {
   const p = cfg.probePage || {};
   const timeoutMs = Math.max(1000, Number(p.loadTimeoutMs) || 30000);
@@ -276,8 +277,9 @@ async function runProbePage() {
     if (!f || typeof f !== 'object' || f.bridge !== 1) return null;
     return { ready: f.ready === true, duration: Number(f.duration), fps: Number(f.fps) };
   })()`);
-  // __fx is normally published while the page's scripts run; allow a short grace for a late one.
-  const absentDeadline = Date.now() + 1000;
+  // __fx is normally published while the page's scripts run; allow a short grace for a late one
+  // (none when only the --element size is asked for).
+  const absentDeadline = Date.now() + (p.fx === false ? 0 : 1000);
   let fx = await read();
   let last = fx;
   while ((!fx || !fx.ready) && Date.now() < (fx ? deadline : Math.min(deadline, absentDeadline))) {
@@ -289,8 +291,10 @@ async function runProbePage() {
     throw new Error(`window.__fx.ready did not become true within ${timeoutMs} ms on ${p.url} (use --load-timeout <ms> to wait longer).`);
   }
   const num = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+  const element = p.element ? await w.webContents.executeJavaScript(require('./page-prep.cjs').elementSizeScript(String(p.element))) : null;
+  if (element && element.error) throw new Error(element.error);
   globalClosing = true;
-  emitRaw({ type: 'page-info', fx: last ? { duration: num(last.duration), fps: num(last.fps) } : null });
+  emitRaw({ type: 'page-info', fx: last ? { duration: num(last.duration), fps: num(last.fps) } : null, element });
   try { if (!w.isDestroyed()) w.destroy(); } catch {}
   app.exit(0);
 }
@@ -992,7 +996,13 @@ async function runWorkerSlot(slotId) {
     }`;
     await loadUrlWithTimeout(targetUrl, currentLoadTimeoutMs);
     const cssPromise = wc.insertCSS(css);
-    const fxWait = ['auto', 'fx-bridge'].includes(require('./page-hosts.cjs').parseSeekMode(currentSeekMode || 'auto').mode);
+    const parsedSeek = require('./page-hosts.cjs').parseSeekMode(currentSeekMode || 'auto');
+    const fxWait = ['auto', 'fx-bridge'].includes(parsedSeek.mode);
+    // --element / --click (and the automatic play click): applied once the driver is known, at
+    // virtual time 0, before fonts settle and before the first frame.
+    const prepOpts = JSON.stringify({ element: parsedSeek.element, click: parsedSeek.click, mode: parsedSeek.mode });
+    const prepJs = (driverExpr) => `(typeof window.__seek2mp4PreparePage === 'function'
+      ? window.__seek2mp4PreparePage(Object.assign(${prepOpts}, { driver: ${driverExpr} })) : null)`;
     let adapter = await wc.executeJavaScript(`(async () => {
       let __readyP = (window.ready && typeof window.ready.then === 'function') ? window.ready : null;
       let __fxReady = false;
@@ -1036,6 +1046,7 @@ async function runWorkerSlot(slotId) {
       const res = await window.__seek2mp4InstallAdapter(${adapterOpts});
       if (res) res._netIdle = __netIdleRes;
       if (res && res.installed) {
+        res._prep = ${prepJs('res.driver')};
         ${awaitFontsReadyJs}
         ${eagerImagesJs}
         const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
@@ -1094,6 +1105,7 @@ async function runWorkerSlot(slotId) {
       await Promise.all([
         cssPromise,
         wc.executeJavaScript(`(async () => {
+          window.__seek2mp4LastPrep = ${prepJs(JSON.stringify(adapter.driver || null))};
           ${awaitFontsReadyJs}
           ${eagerImagesJs}
           const d = document.createElement('div'); d.id = '__mk'; document.documentElement.appendChild(d); window.__mk = d;
@@ -1102,8 +1114,12 @@ async function runWorkerSlot(slotId) {
           return 1;
         })()`)
       ]);
+      adapter._prep = await wc.executeJavaScript('window.__seek2mp4LastPrep || null');
     } else {
       await cssPromise;
+    }
+    if (adapter._prep && adapter._prep.autoClicked) {
+      addPageLoadWarning(`seek2mp4: the page looks like a paused player: clicked ${adapter._prep.autoClicked} at time 0 (pass --click <selector> to choose another control, or --click none to turn this off).`);
     }
     }
     const needFlush = idlePumpUsedInPrepare;

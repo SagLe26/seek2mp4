@@ -85,12 +85,29 @@ function validateRemotionOptions(remotion: RemotionOptions | undefined, seek: Se
   }
 }
 
-function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean): string {
+/** Page preparation before frame 0: which element to keep, which controls to click. */
+export interface PageOptions {
+  /**
+   * CSS selector of the element to render on its own (a player's <canvas>, say): it fills the
+   * frame and everything else on the page is hidden. A <canvas>, <video> or <img> keeps its
+   * aspect ratio (letterboxed on black).
+   */
+  element?: string;
+  /**
+   * CSS selectors clicked in order at virtual time 0, before the first frame (a player's play
+   * button). 'none' turns off the automatic play click of --seek auto.
+   */
+  click?: string[] | 'none';
+}
+
+function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean, page?: PageOptions): string {
   const mode = seek ?? 'auto';
   const payload: Record<string, unknown> = {};
   if (remotion && remotion.composition !== undefined) payload.composition = remotion.composition;
   if (remotion && remotion.props !== undefined) payload.props = remotion.props;
   if (allowStatic) payload.allowStatic = true;
+  if (page?.element) payload.element = page.element;
+  if (page?.click === 'none' || (Array.isArray(page?.click) && page.click.length > 0)) payload.click = page.click;
   if (Object.keys(payload).length === 0) return mode;
   return `${mode}:${JSON.stringify(payload)}`;
 }
@@ -184,6 +201,10 @@ export interface RenderOptions {
   seek?: SeekMode;
   /** Allow rendering a static page with no seek(), rAF, timers, WAAPI, or <video>. */
   allowStatic?: boolean;
+  /** See PageOptions.element. */
+  element?: string;
+  /** See PageOptions.click. */
+  click?: string[] | 'none';
   /** Remotion bundle options: which composition to render and its input props. */
   remotion?: RemotionOptions;
   /**
@@ -276,6 +297,8 @@ export interface RendererOptions {
   workers?: number;
   seek?: SeekMode;
   allowStatic?: boolean;
+  element?: string;
+  click?: string[] | 'none';
   remotion?: RemotionOptions;
   graphite?: boolean;
   compositeTransforms?: boolean;
@@ -299,6 +322,8 @@ export interface RendererJobOptions {
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
   allowStatic?: boolean;
+  element?: string;
+  click?: string[] | 'none';
   remotion?: RemotionOptions;
   audio?: AudioOption;
   loadTimeout?: number;
@@ -329,6 +354,19 @@ export interface Renderer {
   close(): Promise<void>;
 }
 
+function validatePageOptions(opts: PageOptions & { atlas?: boolean }): void {
+  if (opts.element !== undefined && (typeof opts.element !== 'string' || !opts.element.trim())) {
+    throw new Error('Invalid element: give a CSS selector.');
+  }
+  if (opts.click !== undefined && opts.click !== 'none'
+    && !(Array.isArray(opts.click) && opts.click.every((c) => typeof c === 'string' && c.trim() !== ''))) {
+    throw new Error('Invalid click: give CSS selectors, or "none".');
+  }
+  if (opts.atlas && (opts.element || Array.isArray(opts.click))) {
+    throw new Error('--element and --click do not work with --atlas.');
+  }
+}
+
 function validateOptions(opts: RenderOptions): void {
   if (!opts.entry || typeof opts.entry !== 'string') {
     throw new Error('Missing required option: entry (file path or http(s) URL).');
@@ -336,6 +374,7 @@ function validateOptions(opts: RenderOptions): void {
   if (!opts.output || typeof opts.output !== 'string') {
     throw new Error('Missing required option: output (path to output .mp4 file).');
   }
+  validatePageOptions(opts);
   if (!Number.isInteger(opts.width) || opts.width <= 0 || opts.width % 2 !== 0) {
     throw new Error(`Invalid width (${opts.width}): width must be a positive even integer for yuv420p.`);
   }
@@ -460,13 +499,15 @@ function resolveEntryUrl(entry: string, query?: string): string {
 export interface PageInfo {
   /** The page's window.__fx bridge ({ bridge: 1, ready: true, duration, fps, seek }), or null. */
   fx: { duration: number | null; fps: number | null } | null;
+  /** With probePage({ element }): that element's tag and own size (a canvas's width/height attributes). */
+  element?: { tag: string; width: number; height: number } | null;
 }
 
 /**
  * Loads the entry once in Electron and reads its window.__fx bridge (after waiting for
  * __fx.ready), so a render can take duration and fps from the page. Costs one page load.
  */
-export async function probePage(opts: { entry: string; query?: string; width?: number; height?: number; loadTimeout?: number }): Promise<PageInfo> {
+export async function probePage(opts: { entry: string; query?: string; width?: number; height?: number; loadTimeout?: number; element?: string; fx?: boolean }): Promise<PageInfo> {
   const url = resolveEntryUrl(opts.entry, opts.query);
   await ensureElectronRuntime();
   const backend = resolveBackend();
@@ -476,7 +517,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
   const userDataDir = path.join(tmpDir, 'ud');
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(cfgPath, JSON.stringify({
-    probePage: { url, loadTimeoutMs },
+    probePage: { url, loadTimeoutMs, element: opts.element ?? null, fx: opts.fx ?? true },
     backend,
     W: opts.width ?? 640,
     H: opts.height ?? 360,
@@ -514,7 +555,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
         if (!line.startsWith(prefix)) continue;
         try {
           const ev = JSON.parse(line.slice(prefix.length));
-          if (ev.type === 'page-info') finish(null, { fx: ev.fx ?? null });
+          if (ev.type === 'page-info') finish(null, { fx: ev.fx ?? null, element: ev.element ?? null });
           else if (ev.type === 'error') finish(new Error(String(ev.message)));
         } catch {}
       }
@@ -1767,7 +1808,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       try {
         poolResult = await runWorkerPool({
           electronBin, url, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
@@ -1892,7 +1933,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
@@ -1912,7 +1953,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, segments,
+          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -1984,7 +2025,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
@@ -2001,7 +2042,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       try {
         pool = await createPersistentPool({
           electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
@@ -2102,7 +2143,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           };
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
+          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
@@ -2202,7 +2243,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
+              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),

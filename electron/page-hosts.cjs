@@ -15,14 +15,16 @@ const { fileURLToPath } = require('url');
 function parseSeekMode(raw) {
   const s = String(raw || 'auto');
   const i = s.indexOf(':');
-  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false };
+  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false, element: null, click: null };
   let extra = null;
   try { extra = JSON.parse(s.slice(i + 1)); } catch {}
   const allowStatic = Boolean(extra && extra.allowStatic);
   const remotion = extra && (extra.composition !== undefined || extra.props !== undefined)
     ? { composition: extra.composition, props: extra.props }
     : null;
-  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic };
+  const element = extra && typeof extra.element === 'string' && extra.element ? extra.element : null;
+  const click = extra && (extra.click === 'none' || Array.isArray(extra.click)) ? extra.click : null;
+  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic, element, click };
 }
 
 function entryFilePath(href) {

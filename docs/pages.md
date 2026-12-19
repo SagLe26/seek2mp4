@@ -43,6 +43,19 @@ window.__fx = { bridge: 1, ready: true, duration: 24, fps: 60, seek: setT, play,
 
 With `--seek auto` (or `--seek fx-bridge`), seek2mp4 waits until `__fx.ready === true`, like it waits for `window.ready` (timers run, the page clock stays at 0, bounded by `--load-timeout`), then renders each frame through `__fx.seek(t)`. `seek` must be a pure function of `t`, as for `window.seek`. The CLI takes `--duration` and `--fps` from `__fx` when they are left out (one extra page load). `--query render=1` adds a query string to the entry URL, local files included, for pages that hide their dev UI in render mode.
 
+### Player pages without a seek API
+
+Many generated "video" pages are players: a `<canvas>` inside a frame with ▶ / scrubber / export buttons, and a `requestAnimationFrame` loop that only moves its clock while playing. Two options render them as they are:
+
+```bash
+seek2mp4 render player.html -o out.mp4 --element "#stage" --fps 60 --duration 60
+```
+
+- **`--element <selector>`** renders that element alone. It is pinned over the whole frame and everything else on the page is hidden. Its ancestors lose the properties that would trap or restyle it (`transform`, `filter`, `backdrop-filter`, `opacity`, `clip-path`, ...). A `<canvas>`, `<video>` or `<img>` keeps its aspect ratio (letterboxed on black). Without `--width`/`--height`, the CLI takes the element's own size: the `width`/`height` attributes of a canvas, the intrinsic size of a video or image, or the laid-out box of anything else (one extra page load).
+- **The play button.** With `--seek auto`, when the page has no seek API and runs on virtual time, seek2mp4 clicks a lone play control (a button whose label starts with `▶`, or reads "Play", "Start", "Phát", "Bắt đầu") at time 0, before the first frame, and says so on stderr. Pause, replay, record and export buttons are never pressed, and nothing is pressed when two controls match. `--click <selector>` (repeatable, clicked in order) chooses the controls instead; `--click none` turns the automatic click off.
+
+The page's clock then runs on virtual time, so the render is deterministic and byte-identical across worker counts. A player that measures its first `dt` from the frame after the click (`if (!lastTs) lastTs = ts`) starts one frame late, as it does in a browser. Sound the page makes with Web Audio is not recorded.
+
 ### Pages without `window.seek` (virtual time)
 
 Ordinary web animation pages that do not define `window.seek(t)` are driven by a deterministic preload virtual-time shim (`electron/virtual-time.cjs`), installed before any page script executes so libraries that bind `Date.now` or `performance.now` at import time use the virtual clock.
@@ -78,7 +91,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 **Fail-loud and `--allow-static`:**
 - Uncaught JS errors and unhandled promise rejections are captured from line 1. If a page throws before starting any animation, render fails immediately (< 2 s) with the error message and source location.
 - If a page has no `window.seek`, no rAF/timers, no WAAPI, and no `<video>`, render fails loudly with the detected signals. Pass `--allow-static` (or `allowStatic: true`) to render a static page intentionally.
-- If virtual time drives the page but every frame comes out identical (for example a player that waits for play), the render fails with `STATIC_OUTPUT` and writes no file: expose `window.seek(t)` or a `window.__fx` bridge, or pass `--allow-static` if a still video is intended. The check hashes every source frame before encoding, so a page that starts moving late is not affected. It runs on the ffmpeg encode path (CPU backend, QSV, AMF, libx264), not yet on Windows Direct NVENC.
+- If virtual time drives the page but every frame comes out identical (for example a player that waits for play and has no single play button to click), the render fails with `STATIC_OUTPUT` and writes no file: pass `--click <selector>` for its play control, expose `window.seek(t)` or a `window.__fx` bridge, or pass `--allow-static` if a still video is intended. The check hashes every source frame before encoding, so a page that starts moving late is not affected. It runs on the ffmpeg encode path (CPU backend, QSV, AMF, libx264), not yet on Windows Direct NVENC.
 
 ### Remotion
 

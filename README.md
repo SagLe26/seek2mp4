@@ -98,6 +98,7 @@ Benchmark your machine with `npx -y seek2mp4 bench`. In PowerShell, type `npx.cm
 - `window.seek(t)` is preferred for exact control and fastest parallel rendering: it draws the frame at `t` and depends **only on `t`**. It may return a `Promise`.
 - Optional `window.ready` (a promise) is awaited before rendering, and so is `document.fonts.ready`.
 - Pages without `window.seek` also work automatically: Remotion, HyperFrames, `<video>` elements, pure CSS/WAAPI animations, or ordinary `requestAnimationFrame` / `setTimeout` / `setInterval` / GSAP / Framer Motion / Three.js / Lottie / PixiJS / Anime.js pages (via virtual time).
+- Player pages (a canvas with ▶ and export buttons around it) render as they are: `--element "#canvas"` keeps only the canvas, and a lone ▶/Play button is clicked at time 0.
 
 More in [writing pages](docs/pages.md), including determinism, fonts and the `100vh` caveat.
 
@@ -106,6 +107,7 @@ More in [writing pages](docs/pages.md), including determinism, fonts and the `10
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--preset fast\|balanced\|quality` | `balanced` | Encoder speed and quality (on the CPU backend: x264 `superfast` / `veryfast` / `medium`) |
+| `--element <selector>` | whole page | Render one element alone, such as a player's canvas, at its own size ([player pages](docs/pages.md#player-pages-without-a-seek-api)) |
 | `--subframes N` / `--nvof` | off | Motion blur: N real subframes, or hardware optical flow (`--nvof`: NVIDIA on Windows only) |
 | `--audio` | off | Copy the audio of the page's local video into the MP4 |
 | `--qp N` | `11` | Quality and size. Higher means smaller files |

@@ -594,7 +594,8 @@ export function stillVirtualTimeError(stats: Array<SegmentStats | undefined>, se
   if (frames < 2) return null;
   return new StillOutputError(
     `virtual time advanced but the page did not change: all ${frames} frames are identical. `
-    + 'The page may be a player that waits for play() or for input; expose window.seek(t) (or window.__fx with seek), '
+    + 'The page may be a player that waits for play() or for input: pass --click <selector> for its play control, '
+    + 'or expose window.seek(t) (or window.__fx with seek), '
     + 'or pass --allow-static if a still video is intended.'
   );
 }

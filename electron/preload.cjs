@@ -717,6 +717,7 @@ if (typeof window !== 'undefined') {
     if (res && res.installed) activeSeekAdapter = res;
     return { installed: Boolean(res && res.installed), driver: res ? res.driver : null };
   };
+  window.__seek2mp4PreparePage = (opts) => require('./page-prep.cjs').preparePage(window, opts);
   window.__seek2mp4CleanupAdapter = () => {
     if (activeSeekAdapter) {
       try { activeSeekAdapter.destroy(); } catch {}

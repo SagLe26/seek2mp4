@@ -1,0 +1,50 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 640px; height: 360px; overflow: hidden; background: #0f172a; font: 14px sans-serif; }
+#title { height: 40px; background: #00ff00; }
+/* The wrapper scales the canvas down and blurs what is behind it: both would trap a fixed child. */
+.shell { width: 400px; padding: 10px; transform: scale(0.8); transform-origin: 0 0; backdrop-filter: blur(4px); opacity: 0.9; }
+canvas { width: 100%; display: block; }
+.controls { display: flex; gap: 6px; padding: 6px; background: #00ff00; }
+</style></head><body>
+<div id="title"></div>
+<div class="shell">
+  <canvas id="stage" width="320" height="180"></canvas>
+  <div class="controls">
+    <button id="play">&#9654; Play</button>
+    <button id="replay">&#8634; Replay</button>
+    <button id="export">&#9210; Export video</button>
+  </div>
+</div>
+<script>
+// A canvas "player" made for watching, not for rendering: its clock only moves while playing, and
+// nothing starts it. The box moves 280 px over the 2 s clip.
+// ?two=1 adds a second play button (an ambiguous page: seek2mp4 must not guess).
+const DURATION = 2;
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const playBtn = document.getElementById('play');
+if (new URLSearchParams(location.search).get('two') === '1') {
+  const b = document.createElement('button'); b.textContent = '\u25B6 Play'; document.querySelector('.controls').appendChild(b);
+  b.addEventListener('click', () => { playing = true; lastTs = 0; });
+}
+let playing = false, T = 0, lastTs = 0;
+function draw() {
+  ctx.fillStyle = '#102030'; ctx.fillRect(0, 0, 320, 180);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(Math.round(T / DURATION * 280), 70, 40, 40);
+}
+function tick(ts) {
+  if (!lastTs) lastTs = ts;
+  const dt = Math.min(0.1, (ts - lastTs) / 1000);
+  lastTs = ts;
+  if (playing) T = Math.min(DURATION, T + dt);
+  draw();
+  requestAnimationFrame(tick);
+}
+playBtn.addEventListener('click', () => {
+  playing = !playing; lastTs = 0;
+  playBtn.textContent = playing ? '\u23F8 Pause' : '\u25B6 Play';
+});
+draw();
+requestAnimationFrame(tick);
+</script></body></html>

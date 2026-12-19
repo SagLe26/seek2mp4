@@ -2882,3 +2882,101 @@ describe('window.__fx bridge: --seek auto renders a player page without an adapt
     }
   });
 });
+
+describe('player pages: --element renders one element, and --seek auto presses a lone play button', () => {
+  const page = path.resolve('test', 'fixtures', 'canvas-player.html');
+  const cliRun = (args) => spawnSync(process.execPath, [path.resolve('dist', 'cli.js'), 'render', ...args],
+    { encoding: 'utf8', timeout: 180000, windowsHide: true });
+  const base = (out, extra = []) => [page, '-o', out, '--fps', '30', '--duration', '2', '--element', '#stage', ...extra];
+  // Left edge of the white box on row 90 of the 320x180 canvas (x = T / 2 s * 280).
+  const boxLeft = (buf, frameIdx) => {
+    const row = frameIdx * 320 * 180 * 3 + 90 * 320 * 3;
+    for (let x = 0; x < 320; x++) if (buf[row + x * 3] > 200 && buf[row + x * 3 + 2] > 200) return x;
+    return -1;
+  };
+  const greenPixels = (buf) => {
+    let n = 0;
+    for (let i = 0; i < buf.length; i += 3) if (buf[i + 1] > 200 && buf[i] < 100 && buf[i + 2] < 100) n++;
+    return n;
+  };
+
+  it('takes the canvas size, clicks "▶ Play" at time 0, hides the page around it, and is byte-identical w1 == w2', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-player-'));
+    try {
+      const o1 = path.join(dir, 'w1.mp4');
+      const o2 = path.join(dir, 'w2.mp4');
+      const r1 = cliRun(base(o1, ['--workers', '1']));
+      assert.equal(r1.status, 0, r1.stderr);
+      assert.match(r1.stderr, /size 320x180 from <canvas> #stage/);
+      assert.match(r1.stderr, /the page looks like a paused player: clicked "▶ Play" \(#play\) at time 0/);
+      const r2 = cliRun(base(o2, ['--workers', '2', '--segment-seconds', '1']));
+      assert.equal(r2.status, 0, r2.stderr);
+      assert.equal(sha256File(o1), sha256File(o2), 'player render must be byte-identical w1 == w2');
+      const { buf, count } = decodeRgbFrames(o1, 320, 180);
+      assert.equal(count, 60);
+      // The page measures dt from its first tick after the click (dt = 0 there), so its clock runs one
+      // frame behind the video's, as it does in a browser: frame n shows T = (n - 1) / 30.
+      const xs = [0, 30, 59].map((f) => boxLeft(buf, f));
+      const want = [0, Math.round((29 / 30) / 2 * 280), Math.round((58 / 30) / 2 * 280)];
+      for (let i = 0; i < 3; i++) assert.ok(Math.abs(xs[i] - want[i]) <= 2, `box x at frames 0/30/59: got ${xs}, want ${want}`);
+      assert.equal(greenPixels(buf), 0, 'the green title and controls around the canvas must be hidden');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('--click #play gives the same video; --click none renders a still and fails', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-player-'));
+    try {
+      const auto = path.join(dir, 'auto.mp4');
+      const explicit = path.join(dir, 'explicit.mp4');
+      assert.equal(cliRun(base(auto)).status, 0);
+      const r = cliRun(base(explicit, ['--click', '#play']));
+      assert.equal(r.status, 0, r.stderr);
+      assert.doesNotMatch(r.stderr, /looks like a paused player/);
+      assert.equal(sha256File(explicit), sha256File(auto));
+
+      const none = path.join(dir, 'none.mp4');
+      const r2 = cliRun(base(none, ['--click', 'none']));
+      assert.notEqual(r2.status, 0);
+      assert.match(r2.stderr, /did not change: all 60 frames are identical/);
+      assert.equal(fs.existsSync(none), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('two play buttons: nothing is clicked (the render fails as a still); a missing --element fails with its selector', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-player-'));
+    try {
+      const r = cliRun(base(path.join(dir, 'two.mp4'), ['--query', 'two=1']));
+      assert.notEqual(r.status, 0);
+      assert.doesNotMatch(r.stderr, /clicked/);
+      assert.match(r.stderr, /did not change/);
+
+      const r2 = cliRun([page, '-o', path.join(dir, 'x.mp4'), '--fps', '30', '--duration', '1', '--element', '#nope']);
+      assert.notEqual(r2.status, 0);
+      assert.match(r2.stderr, /--element "#nope" matched no element on the page/);
+
+      const r3 = cliRun([page, '-o', path.join(dir, 'y.mp4'), '--width', '320', '--height', '180', '--fps', '30', '--duration', '1', '--click', '#nope']);
+      assert.notEqual(r3.status, 0);
+      assert.match(r3.stderr, /--click "#nope" matched no element on the page/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('without --element the whole page renders and the play click still applies', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-player-'));
+    try {
+      const out = path.join(dir, 'page.mp4');
+      const r = cliRun([page, '-o', out, '--width', '640', '--height', '360', '--fps', '30', '--duration', '2']);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /clicked "▶ Play"/);
+      const { buf } = decodeRgbFrames(out, 640, 360);
+      assert.ok(greenPixels(buf) > 0, 'the page chrome stays when --element is not given');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

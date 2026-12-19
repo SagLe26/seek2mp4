@@ -2424,3 +2424,18 @@ describe('seek2mp4 skill', () => {
     assert.match(r2.stderr, /--dir only goes with --install/);
   });
 });
+
+describe('page-prep: which controls count as a play button', () => {
+  const { isPlayLabel } = createRequire(import.meta.url)('../electron/page-prep.cjs');
+  it('accepts a play glyph or a bare "play" word, in English or Vietnamese', () => {
+    for (const label of ['▶ Phát', '▶', '► Play', '⏵', 'Play', 'play video', 'Start', 'Bắt đầu', '  ▶  Play  ']) {
+      assert.equal(isPlayLabel(label), true, label);
+    }
+  });
+  it('rejects pause, replay, record, export and anything else', () => {
+    for (const label of ['⏸ Tạm dừng', 'Play/Pause', '↺ Xem lại', 'Replay', '▶ Phát lại', '⏺ Xuất video (.webm)',
+      '▶ Export', '🔊 Âm thanh: Bật', '1. Giới thiệu', 'Play the full documentary about the history of film', '']) {
+      assert.equal(isPlayLabel(label), false, label);
+    }
+  });
+});
