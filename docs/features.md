@@ -78,7 +78,7 @@ Both keep RAM and VRAM in use while alive. Output is byte-identical to cold rend
 ## Encoders and multiple NVENC engines
 
 - `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync → AMD AMF → `libx264`. Direct NVENC encodes in VRAM and writes the MP4 itself; the others pipe through ffmpeg.
-- GPUs with several NVENC engines (for example 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090) are detected automatically, and the default worker count uses all of them. `SEEK2MP4_NVENC_ENGINES=<n>` overrides the detection.
+- GPUs with several NVENC engines (for example 2 on RTX 4080/4090/5070 Ti/5080, 3 on RTX 5090) are detected automatically, and the default worker count uses all of them. `SEEK2MP4_NVENC_ENGINES=<n>` overrides the detection. Not yet measured on a GPU with more than one NVENC engine: every benchmark so far ran on single-engine cards (RTX 3060 Laptop, RTX 5060).
 - Each worker opens one NVENC session. Consumer GPUs limit concurrent sessions, so if encoding fails to start with many workers or while another app records, lower `--workers`.
 
 ## Limitations

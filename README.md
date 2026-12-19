@@ -49,7 +49,7 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Machine | Backend (picked automatically) | Speed |
 | --- | --- | --- |
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 5x Playwright without blur, 14.5x with 8-subframe blur |
-| Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF) | Several times slower than NVIDIA |
+| Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF, else libx264) | Not measured yet: no Intel or AMD GPU has been available to test on, so treat this path as untested |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
 | macOS on Apple Silicon | CPU capture, WebGL on Metal, ffmpeg libx264 | Not measured yet. The full test suite passes on GitHub's macOS arm64 runners (a virtual machine); not yet tried on a physical Mac |
