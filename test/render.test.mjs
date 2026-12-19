@@ -43,6 +43,25 @@ function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+// For a failed byte-identity check: which decoded frames differ, and what each render's segments
+// went through (stale paints, rewinds, compositor kicks). Rare CI-only mismatches cannot be rerun
+// with a debugger, so the assertion message has to carry this.
+function explainMismatch(fileA, resA, fileB, resB) {
+  let frames;
+  try {
+    const md5 = (f) => execFileSync(ffmpegBin, ['-v', 'error', '-i', f, '-f', 'framemd5', '-'], { encoding: 'utf8', windowsHide: true })
+      .split(/\r?\n/).filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').pop().trim());
+    const a = md5(fileA), b = md5(fileB), n = Math.max(a.length, b.length), diff = [];
+    for (let i = 0; i < n; i++) if (a[i] !== b[i]) diff.push(i);
+    frames = `decoded frames that differ: ${diff.length}/${n} [${diff.slice(0, 24).join(',')}${diff.length > 24 ? ',...' : ''}]`;
+  } catch (err) {
+    frames = `framemd5 failed: ${err.message}`;
+  }
+  const segs = (res) => (res?.segmentStats || []).slice().sort((x, y) => x.segIndex - y.segIndex)
+    .map((st) => `s${st.segIndex}@w${st.worker} stale=${st.staleCaptures} rewinds=${st.rewinds} gaps=${st.captureGaps} kicks=${st.compositorKicks}`).join('; ');
+  return `${frames}\n  ${path.basename(fileA)}: ${segs(resA)}\n  ${path.basename(fileB)}: ${segs(resB)}`;
+}
+
 function probeVideoStream(filePath) {
   const res = spawnSync(ffmpegBin, ['-i', filePath], { encoding: 'utf8', windowsHide: true });
   const stderr = res.stderr || '';
@@ -1424,11 +1443,11 @@ window.seek(0);
     const outNoCt1 = path.join(tmpDir, 'sched-dom-noct-w1.mp4');
     const outNoCt2 = path.join(tmpDir, 'sched-dom-noct-w2.mp4');
     const resW1 = await render({ entry: domHtml, output: outW1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1 });
-    await render({ entry: domHtml, output: outW2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2 });
+    const resW2 = await render({ entry: domHtml, output: outW2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2 });
     const resW4 = await render({ entry: domHtml, output: outW4, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 4 });
     const h1 = sha256File(outW1);
-    assert.equal(sha256File(outW2), h1, 'dom-motion w=2 must match w=1 byte-for-byte');
-    assert.equal(sha256File(outW4), h1, 'dom-motion w=4 must match w=1 byte-for-byte');
+    if (sha256File(outW2) !== h1) assert.fail('dom-motion w=2 must match w=1 byte-for-byte\n' + explainMismatch(outW1, resW1, outW2, resW2));
+    if (sha256File(outW4) !== h1) assert.fail('dom-motion w=4 must match w=1 byte-for-byte\n' + explainMismatch(outW1, resW1, outW4, resW4));
 
     // Verify RenderResult poolStats + per-segment Gantt/frameMs telemetry shape
     assert.ok(resW4.poolStats, 'RenderResult must include poolStats');
@@ -1437,11 +1456,39 @@ window.seek(0);
     assert.ok(resW4.poolStats.slowestFrames.length === 5);
     assert.ok(resW1.segmentStats.every((s) => s.frameMs.length === s.frames && s.captureEndMs >= s.startMs && s.endMs >= s.captureEndMs));
 
-    await render({ entry: domHtml, output: outNoCt1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1, compositeTransforms: false });
-    await render({ entry: domHtml, output: outNoCt2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2, compositeTransforms: false });
+    const resNoCt1 = await render({ entry: domHtml, output: outNoCt1, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 1, compositeTransforms: false });
+    const resNoCt2 = await render({ entry: domHtml, output: outNoCt2, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2, compositeTransforms: false });
     const hNoCt = sha256File(outNoCt1);
-    assert.equal(sha256File(outNoCt2), hNoCt, 'compositeTransforms:false w=2 must match w=1 byte-for-byte on dom-motion');
+    if (sha256File(outNoCt2) !== hNoCt) {
+      assert.fail('compositeTransforms:false w=2 must match w=1 byte-for-byte on dom-motion\n' + explainMismatch(outNoCt1, resNoCt1, outNoCt2, resNoCt2));
+    }
     assert.notEqual(hNoCt, h1, 'default compositeTransforms:true must differ from compositeTransforms:false on animated DOM transforms');
+  });
+
+  it('a compositor kick at a segment reset leaves the output byte-identical even when the page sees the restored size late', async () => {
+    // The kick (1 px resize, see electron/worker.cjs) restarts a page compositor that stopped
+    // producing frames. dom-motion lays out from clientHeight inside window.seek(t), so a seek that
+    // runs before the renderer has applied the restored size draws a different frame that still
+    // carries a valid marker. SEEK2MP4_TEST_KICK_COMPOSITOR=late kicks at every reset and restores
+    // the size 120 ms later without waiting; before the fix this gave different bytes on every run.
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
+    const opts = { entry: domHtml, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 1, workers: 2, compositeTransforms: false };
+    const outPlain = path.join(tmpDir, 'kick-plain.mp4');
+    const outKicked = path.join(tmpDir, 'kick-late.mp4');
+    const resPlain = await render({ ...opts, output: outPlain });
+    process.env.SEEK2MP4_TEST_KICK_COMPOSITOR = 'late';
+    let resKicked;
+    try {
+      resKicked = await render({ ...opts, output: outKicked });
+    } finally {
+      delete process.env.SEEK2MP4_TEST_KICK_COMPOSITOR;
+    }
+    assert.ok(resPlain.segmentStats.every((st) => st.compositorKicks === 0), 'a plain render must not kick');
+    assert.ok(resKicked.segmentStats.every((st) => st.compositorKicks >= 1), 'the test hook must kick at every segment reset');
+    if (sha256File(outKicked) !== sha256File(outPlain)) {
+      assert.fail('a late compositor kick changed the output\n' + explainMismatch(outPlain, resPlain, outKicked, resKicked));
+    }
   });
 
   it('cooperative straggler rendering keeps byte-identical output across repeat runs and worker counts', async () => {

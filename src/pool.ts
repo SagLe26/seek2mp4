@@ -34,6 +34,8 @@ export interface SegmentStats {
   staleCaptures: number;
   /** Paints whose embedded frame marker disagreed with the expected subframe (then re-checked). */
   markerDisagreements: number;
+  /** Times the worker resized its window to restart a page compositor that stopped producing frames. */
+  compositorKicks: number;
   /** Capture loop time, from the first seek to the last subframe accumulated. */
   runMs: number;
   /** Mean time the page's window.seek(t) call took per subframe. */
@@ -1464,6 +1466,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             captureGaps: num(ev.captureGaps),
             staleCaptures: num(ev.rejectedStale),
             markerDisagreements: num(ev.markerDisagreements),
+            compositorKicks: num(ev.compositorKicks),
             runMs: num(ev.runMs),
             seekAvgMs: num(ev.seekAvgMs),
             accumMs: num(ev.accumMs),

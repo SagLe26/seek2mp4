@@ -1372,24 +1372,64 @@ async function runWorkerSlot(slotId) {
   // 30 renders of a <video> page with 2 workers on a busy 4-core machine) neither callback ever
   // runs. invalidate(), setFrameRate() and stopPainting()/startPainting() do not bring frames back;
   // resizing the offscreen window by 1 px and back does, within ~150 ms (it allocates a new
-  // compositor surface). Output stays byte-identical: the reset rebuilds the layers anyway and
-  // capture starts only after the size is restored. Only a reset waiting for frames (not one
-  // still in window.seek or a virtual-time fast-forward) for COMPOSITOR_KICK_AFTER_MS is kicked.
+  // compositor surface). Only a reset waiting for frames (not one still in window.seek or a
+  // virtual-time fast-forward) for COMPOSITOR_KICK_AFTER_MS is kicked.
+  //
+  // The renderer applies the restored size asynchronously, so a kick is not done when setSize()
+  // returns: until the page sees its own size again, window.seek(t) can lay out from the wrong
+  // viewport (examples/dom-motion.html reads clientHeight) and the paint still carries a valid
+  // marker, and the reset may have rebuilt the layers at the wrong size. So after a kick the worker
+  // waits for innerWidth/innerHeight to match the window again and then runs the reset once more
+  // from t0, the same state an unkicked reset leaves; output stays byte-identical.
+  // SEEK2MP4_TEST_KICK_COMPOSITOR=late (tests only) kicks once at every reset and restores the size
+  // 120 ms later without waiting for it, which is how a slow renderer looks from here.
+  let compositorKicks = 0;
   const COMPOSITOR_KICK_AFTER_MS = 2000;
   const COMPOSITOR_KICK_MAX = 3;
+  const testKick = process.env.SEEK2MP4_TEST_KICK_COMPOSITOR === 'late';
+  let ownViewport = null; // [innerWidth, innerHeight] the page sees at the window's real size
   const kickCompositor = async () => {
+    if (!ownViewport) ownViewport = await wc.executeJavaScript('[innerWidth, innerHeight]');
+    compositorKicks++;
     const [w, h] = src.getSize();
     src.setSize(w, h + 1);
+    if (testKick) {
+      setTimeout(() => { if (!src.isDestroyed()) src.setSize(w, h); }, 120);
+      return;
+    }
     await new Promise((r) => setTimeout(r, 150));
     if (!src.isDestroyed()) src.setSize(w, h);
   };
+  const waitForOwnViewport = async () => {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      if (slotClosing || globalClosing || wc.isDestroyed()) return;
+      const [vw, vh] = ownViewport;
+      const ok = await wc.executeJavaScript(`innerWidth === ${vw} && innerHeight === ${vh}`);
+      if (ok) return;
+      if (Date.now() > deadline) {
+        throw new Error(`seek2mp4: the page did not return to ${vw}x${vh} after a compositor kick`);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
   const resetCompositorForNextSegment = async (t0) => {
+    if (atlas) return resetCompositorInner(t0);
+    const kicks = await resetCompositorWithKicks(t0);
+    if (kicks === 0) return;
+    await waitForOwnViewport();
+    await resetCompositorInner(t0);
+  };
+  const resetCompositorWithKicks = async (t0) => {
     const work = resetCompositorInner(t0);
-    if (atlas) return work;
     let settled = false;
     work.then(() => { settled = true; }, () => { settled = true; });
     let kicks = 0;
     let waitingSince = 0;
+    if (testKick) {
+      kicks++;
+      await kickCompositor();
+    }
     while (!settled && kicks < COMPOSITOR_KICK_MAX) {
       await Promise.race([work.catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
       if (settled || slotClosing || globalClosing || wc.isDestroyed()) break;
@@ -1403,7 +1443,8 @@ async function runWorkerSlot(slotId) {
       await kickCompositor();
       waitingSince = Date.now();
     }
-    return work;
+    await work;
+    return kicks;
   };
   const resetCompositorInner = async (t0) => {
     const hasT0 = t0 !== undefined;
@@ -1807,6 +1848,7 @@ async function runWorkerSlot(slotId) {
     inSegment = true;
     setPaintRateFast(computePaintRate());
     const segStarted = performance.now();
+    const kicksAtSegStart = compositorKicks;
     activeSegIndex = cmd.segIndex;
     activeReportProgress = Boolean(cmd.reportProgress);
     activeSegFrames = Number(cmd.frames) || 0;
@@ -1998,6 +2040,7 @@ async function runWorkerSlot(slotId) {
       rewinds: fin.rewinds,
       captureGaps: fin.captureGaps || 0,
       markerDisagreements: fin.markerDisagreements || 0,
+      compositorKicks: compositorKicks - kicksAtSegStart,
       syncsCreated: fin.syncsCreated || 0,
       syncsDeleted: fin.syncsDeleted || 0,
       leakedTextures: leakedAfterSeg,
