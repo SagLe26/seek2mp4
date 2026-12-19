@@ -150,6 +150,6 @@ Google Fonts can make renders differ. For the same CSS URL, Google sometimes ret
 `examples/` ships with seek2mp4:
 
 - `motion-reel/index.html`: a 15 s 1080p60 motion reel drawn on canvas 2D by `window.seek(t)` (kinetic type, 9,000 particles, a 3D mesh, charts), with embedded fonts. `--audio` takes its soundtrack from `soundtrack.m4a`. It is the default `seek2mp4 bench` workload. Add `--subframes 8` or `--nvof` for motion blur.
-- `intro/index.html`: the 17 s 1080p60 explainer at the top of the README, drawn on canvas 2D by `window.seek(t)` with the same fonts and toolkit as the reel. Scene 07 draws one half from the frame time and the other from the subframe time, so `--subframes 8` blurs only the right half. Render it with `--width 1920 --height 1080 --fps 60 --duration 17 --subframes 8`.
+- `intro/index.html`: the 37 s 1080p60 explainer at the top of the README, drawn on canvas 2D by `window.seek(t)` with the same fonts and toolkit as the reel. The scenes are choreographed on a 17 s scene clock, and a smoothed time map plays that clock slower where there is text to read; shake and flashes decay in real time, so they keep their snap. Scene 07 draws one half from the frame time and the other from the subframe time, so `--subframes 8` blurs only the right half. Render it with `--width 1920 --height 1080 --fps 60 --duration 37 --subframes 8`.
 - `dom-motion.html`: synthetic DOM/CSS motion, good for testing motion blur.
 - `canvas.html`: synthetic Canvas 2D drawing.
