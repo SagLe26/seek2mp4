@@ -1,6 +1,6 @@
 ---
 name: seek2mp4
-description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hyperframes) to deterministic MP4 with the seek2mp4 CLI (Windows GPU fast path; portable CPU backend on Linux, macOS, containers and Colab). Use when the user wants to install or set up seek2mp4, turn a web page or animation into a video, pick render options (speed, quality, file size, motion blur), stream fMP4, or benchmark their machine.
+description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hyperframes) to MP4 with the seek2mp4 CLI, faster than a screenshot loop and with real motion blur (Windows GPU fast path; portable CPU backend on Linux, macOS, containers and Colab). Use when the user wants to install or set up seek2mp4, turn a web page or animation into a video, pick render options (speed, quality, file size, motion blur), stream fMP4, or benchmark their machine.
 ---
 
 # seek2mp4

@@ -2,9 +2,9 @@
 
 # seek2mp4
 
-### Render any HTML animation to a deterministic MP4
+### HTML animation to MP4, faster than a screenshot loop, with real motion blur
 
-**Give it a page, get back an H.264 video: the same bytes every run, on a GPU or without one.**
+**Give it a page, get back an H.264 video. On an NVIDIA GPU the frame never leaves the GPU: 4x faster than Playwright screenshots, 12x when both render 8-subframe motion blur, 23x with optical-flow blur. Without a GPU it still beats the screenshot loop on the same machine.**
 
 [![npm version](https://img.shields.io/npm/v/seek2mp4?color=257de0&label=npm)](https://www.npmjs.com/package/seek2mp4)
 [![npm downloads](https://img.shields.io/npm/dm/seek2mp4?color=257de0)](https://www.npmjs.com/package/seek2mp4)
@@ -24,11 +24,11 @@
 
 ## Why seek2mp4?
 
-- **Same output every time.** The page is driven by a virtual clock, not by the wall clock, so a slow machine or a busy CPU never drops or repeats a frame. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts ([what that covers](docs/pages.md)).
-- **Faster than a screenshot loop.** Compared with Playwright taking screenshots into ffmpeg on the same machine: 4x faster on an RTX 5060, 12x with motion blur, and 1.5–2.7x on a CPU-only Linux VM or Colab ([benchmarks](#benchmarks)).
+- **Faster than a screenshot loop.** A screenshot loop encodes every frame to JPEG or PNG, ships it out of the browser and decodes it again for ffmpeg. seek2mp4 hands the frame straight to the encoder; on Windows with an NVIDIA GPU it goes from Chromium's D3D11 texture to NVENC without leaving the GPU. Against Playwright screenshots into ffmpeg on the same machine: 4.2x on an RTX 5060, 12x with 8-subframe motion blur, 23x with `--nvof`, and 1.5–2.7x on a CPU-only Linux VM or Colab ([benchmarks](#benchmarks)).
+- **Real motion blur, the part you can see.** `--subframes 8` renders 8 instants inside each frame's shutter and averages them, the way a camera shutter integrates motion: a fast object leaves a streak instead of jumping from frame to frame. `--nvof` gets close to that from one capture per frame with NVIDIA's Optical Flow Accelerator (48 dB PSNR against real 8-subframe blur) and is the fastest mode.
+- **Uses the hardware you have.** Windows with an NVIDIA GPU: zero-copy capture, Direct NVENC and the Optical Flow Accelerator. Linux with an NVIDIA GPU (Colab T4/L4): NVENC through ffmpeg and WebGL on the GPU. Everywhere else, including Docker, CI, Colab CPU and macOS on Apple Silicon: a portable CPU path with WebAssembly SIMD. Same commands, same output format.
+- **Frame-accurate, then as fast as possible.** The page runs on a virtual clock, so frame N always shows the instant N / fps: a busy machine never drops or repeats a frame, and the timeline can be cut into segments that workers render in parallel. Exact pixels are kept where they cost nothing (light DOM, WebGL and `<video>` pages give the same bytes across runs and worker counts) and traded for speed where the difference is below what the eye can see: `--nvof` approximates real blur, heavy DOM pages may differ by one grey level at edges, `--graphite` gives up repeatability for faster raster ([what that covers](docs/pages.md#determinism)).
 - **Works with the pages you already have.** `window.seek(t)` gives the most control, but GSAP, Three.js, Lottie, PixiJS, CSS animations, `<video>`, Remotion bundles and player pages with a ▶ button render without changes.
-- **Runs where you render.** Windows with an NVIDIA GPU gets a zero-copy GPU path. Linux, Docker, CI, Google Colab and macOS on Apple Silicon get a portable CPU path. Same commands, same output format.
-- **Real motion blur.** Average N subframes per frame (`--subframes 8`), or synthesize blur from one capture with NVIDIA optical flow (`--nvof`).
 - **Made for AI agents.** `setup --json` explains every check and proposes fixes without applying them, and `seek2mp4 skill` prints a usage guide that coding agents can follow.
 
 ## Works with
@@ -201,9 +201,11 @@ Usually not. Pages that animate with `requestAnimationFrame`, timers, CSS or `<v
 </details>
 
 <details>
-<summary><strong>Is the output really byte-identical?</strong></summary>
+<summary><strong>Is the output the same every run?</strong></summary>
 
-For light DOM, WebGL and `<video>` pages, yes: across runs and across worker counts on the same machine. Heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB, not visible). The test suite compares output hashes on every push and pull request.
+The timing always is: frame N shows the instant N / fps, whatever the load on the machine, because the page runs on a virtual clock. That is also what lets seek2mp4 split a render across workers.
+
+The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts on the same machine, and the test suite compares output hashes on every push and pull request. Where exact pixels would cost speed and the difference cannot be seen, seek2mp4 takes the speed: `--nvof` synthesizes blur that matches real 8-subframe blur at 48 dB PSNR; heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB); `--graphite` (opt-in) rasterizes heavy canvas about 2.5x faster but is not byte-repeatable. Details: [determinism](docs/pages.md#determinism).
 
 </details>
 

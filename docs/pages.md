@@ -119,6 +119,8 @@ Checked against `hyperframes render` (0.10.46) on its scaffold with tweens and a
 
 ## Determinism
 
+seek2mp4 guarantees timing and keeps exact pixels only where they are free. Timing: frame N always shows the instant N / fps, because the page runs on a virtual clock; no frame is dropped or repeated however busy the machine is, and that is what lets a render be cut into segments for parallel workers. Pixels: where exact bytes would cost speed and the difference is below what the eye can see (about 47 dB PSNR and up), the faster path wins. `--nvof` is the clearest case: it synthesizes blur from one capture per frame and matches real 8-subframe blur at 48 dB, at about twice the speed of `--subframes 8`.
+
 Output is split into fixed-length segments starting from frame 0, independent of `--workers`. Fixed Chromium raster flags, seeded dithering, per-segment Skia GPU text-atlas purging (when large > 160 px Canvas 2D text is drawn) and fixed encoder threading give **byte-identical MP4s across runs and across worker counts** for light DOM, GPU Canvas 2D, WebGL and `<video>` pages.
 
 Limits (measured on Electron 45 / Chromium 156):
