@@ -12,6 +12,7 @@
 [![Node.js](https://img.shields.io/node/v/seek2mp4?color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Platforms](https://img.shields.io/badge/runs_on-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Colab-555)](#where-it-runs)
 [![License](https://img.shields.io/badge/license-Apache--2.0-555)](LICENSE)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/TongDucThanhNam/seek2mp4)
 
 [Quick start](#quick-start) · [Why seek2mp4](#why-seek2mp4) · [Benchmarks](#benchmarks) · [FAQ](#faq) · [Docs](#documentation)
 
