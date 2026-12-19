@@ -51,9 +51,10 @@ sudo apt-get install -y ffmpeg libnss3 libgtk-3-0 libgbm1 libasound2 libxkbcommo
 npx -y seek2mp4 setup
 ```
 
-Google Colab (a notebook cell; the runtime already has Node.js 22, ffmpeg and Chromium's libraries, so this is all, about 30 s):
+Google Colab (a notebook cell, about 30-60 s; the runtime has Node.js 22 and ffmpeg, but images from December 17, 2026 on lack Chromium's GTK libraries; ignore the `debconf` warnings):
 
 ```bash
+!apt-get install -y -qq libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2 > /dev/null
 !npx -y seek2mp4 setup
 ```
 

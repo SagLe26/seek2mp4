@@ -1377,6 +1377,28 @@ Giờ chỉ chừa nhân khi `encoder === 'x264'` và không blur. Trên VM 4 nh
 - **Một thay đổi đã gỡ lại:** x264 1 luồng khi máy có ≤ 2 nhân vật lý. Lần đo xen kẽ đầu cho 25,7 s so với 30,8 s, nhưng A/B sạch trên cùng code bằng `SEEK2MP4_X264_THREADS` không cho khác biệt: con số đầu là nhiễu. Đã revert trước khi commit.
 - **Kết luận:** trên Colab tốc độ do một nhân vật lý quyết định. T4 giúp ở hai chỗ: NVENC thay x264, và WebGL chạy trên GPU (3,5–16× so với SwiftShader). Capture vẫn bằng CPU vì đường zero-copy dựa trên D3D11.
 
+### Vòng 52 — Đo theo tầng trên 0.2.1: VM Linux 4 nhân, Colab CPU, Colab T4
+
+- **Câu hỏi:** đường Linux/CPU và Colab đã hết bottleneck chưa? Mỗi kết luận phải có số đo ở nhiều tầng, không chỉ wall-time.
+- **Công cụ:** `tmon.py` lấy mẫu `/proc` 20 lần/giây cho cả cây tiến trình, cộng CPU theo loại tiến trình và theo tên thread. Kết quả được đối chiếu với delta `/proc/stat` của cả máy. Trên máy 2 vCPU, chính bộ đo tốn 20–38 ms/frame. Vì vậy trên Colab chỉ dùng tỉ lệ giữa các tiến trình, còn quyết định scaling dựa trên lần chạy không có monitor. Một lần đo `sysdelta.py` cho thấy không có tiến trình nào có sẵn trên máy tiêu CPU trong lúc render.
+- **Các tầng trên VM 4 nhân** (`dom-motion` 6 s 1080×1920@60, mặc định 3 worker):
+  - L1: máy bận 92%; trừ 0,6 s khởi động và mux thì gần kín 4 nhân.
+  - L5: 1/2/3/4 worker cho 6,7/5,1/4,9/5,2 s, md5 giống nhau. Đây là giới hạn thông lượng: 52 ms CPU/frame × 360 / 4 nhân = 4,7 s.
+  - L2: x264 19,9 ms; browser Electron 19,3 ms (56% sys, 4.619 fault/frame, là hai bản copy 8 MB); Viz 5,3 ms; renderer 4,3 ms. Không thread nào vượt 37% wall.
+  - L4: encode riêng **đúng các frame nguồn** (chặn bằng `tee` trong wrapper `--ffmpeg`, output vẫn trùng md5) tốn 20,5 ms/frame, bằng con số trong lúc render. Đường ffmpeg không có overhead ẩn. Encode lại frame đã decode chỉ tốn 15 ms vì mất nhiễu dither: so sánh như vậy là sai.
+  - CRC32 thêm ở 0.2.1: 0,25 ms cho 3,1 MB (12,6 GB/s trong Node của Electron), và chỉ chạy cho 2 frame đầu mỗi segment có chuyển động.
+- **Dither:** cổng đo tạm `SEEK2MP4_DITHER=0` (không commit).
+  - `dom-motion`: wall −12%, file 1,81 → 1,00 MB.
+  - Film SVG thật: wall −7%, file −20%.
+  - Gradient tối 1920 px: dải phẳng dài nhất 28 px khi có dither, **110 px** khi không, thấy rõ sọc. Đây là đánh đổi chất lượng, giữ mặc định.
+- **Grain feTurbulence của trang** (`mix-blend-mode: multiply`, phủ toàn khung): bị raster lại mỗi frame, tốn 13,5 ms/frame (19% CPU). Bỏ grain thì wall 6,85 → 5,56 s. `will-change: transform` chậm hơn (8,07 s): blend chuyển sang Viz phần mềm, thêm 22 ms và 4.600 fault/frame. Đây là chi phí của trang, tool không xử lý chung được.
+- **Colab** (image `20261217`):
+  - Image mới thiếu thư viện GTK của Chromium. `setup` báo `libatk-1.0.so.0` thiếu kèm lệnh `apt-get` (khoảng 20 s, tên gói `t64`). Docs đã cập nhật.
+  - CPU runtime (1 nhân EPYC có HT): bận 97%. 1 và 2 worker 14,97 và 14,75 s. x264 34,7 ms, browser 21 ms, Viz 8,5 ms, renderer 4,8 ms mỗi frame.
+  - T4: browser 30 ms (copy), Viz 12 ms, ffmpeg `h264_nvenc` 12 ms (66% sys), renderer 6 ms. Khi NVENC đã gỡ x264, hai bản copy của Electron thành khâu lớn nhất (khoảng một nửa CPU của cây tiến trình). Vá Electron (mục 8) là đòn bẩy lớn nhất còn lại trên T4.
+  - WebGL trên T4: browser 51 ms (8.913 fault/frame, thêm một copy đọc từ GPU về), Viz 46 ms.
+- **Kết luận:** trên ba máy, tool không còn overhead gỡ được mà không đánh đổi. Phần còn lại là: x264 (preset), dither (banding), hai bản copy trong Electron (cần vá Electron), và chi phí do chính trang gây ra.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1453,6 +1475,10 @@ Giờ chỉ chừa nhân khi `encoder === 'x264'` và không blur. Trên VM 4 nh
 | Tunable malloc của glibc làm ffmpeg/x264 bớt fault | Không đổi CPU-giây hay wall | 51 |
 | `hwupload_cuda` trước `h264_nvenc` nhanh hơn | Chậm hơn đưa frame thẳng vào `h264_nvenc` | 51 |
 | x264 1 luồng nhanh hơn trên máy 1 nhân vật lý | Giảm CPU-giây của ffmpeg nhưng wall không đổi trong A/B sạch | 51 |
+| Trên Colab T4, 2 worker (mặc định khi có NVENC) chậm hơn 1 worker | Một lần đo 14,6 so với 16,2 s; A/B xen kẽ 4 lần: 14,95 so với 15,25 s, nhiễu ±10% | 52 |
+| ffmpeg tốn thêm overhead ẩn trong lúc render | Encode riêng đúng frame nguồn tốn 20,5 ms/frame, bằng trong lúc render (19,9 ms) | 52 |
+| CRC32 kiểm frame tĩnh (0.2.1) làm chậm | 0,25 ms/frame, và chỉ chạy cho 2 frame đầu mỗi segment có chuyển động | 52 |
+| Tách lớp grain thành layer riêng (`will-change`) sẽ rẻ hơn | Chậm hơn 18%: blend multiply chuyển sang Viz phần mềm | 52 |
 | Frame WebGL trống trong chế độ GL đầy đủ là do `paintRate` / `preserveDrawingBuffer` / số frame in-flight | Vẫn còn ở paintRate 360/240/120, với `preserveDrawingBuffer`, và với `MAX_IN_FLIGHT=1` (còn 1–2 frame) | 51 |
 | Có GPU NVIDIA thì compositor GPU luôn có lợi | Nhanh hơn nhưng mất tất định; compositor phần mềm + WebGL GPU chậm hơn SwiftShader ở trang không WebGL | 51 |
 
