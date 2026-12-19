@@ -1434,13 +1434,33 @@ Sửa: bench không tự tính nữa, để `render()`/`createRenderer()` chọn
 
 **Nguyên nhân** (từ log: `Rendered 360 frames (3 segments, 2 workers, ...)`): Vòng 38 thêm giới hạn worker cho render một lần (`<= 4 s → 1`, `<= 8 s → 2`) vì mỗi worker thêm tốn 150–200 ms khởi tạo D3D11/NVENC tuần tự. Vòng 38 chỉ A/B ở `sub=1`. Với `--subframes 8`, clip 6 s là 2.880 lần capture; giới hạn 2 worker (thay vì 3 như 0.1.1) làm chậm đi ≈ 3/2 lần phần capture, khớp với 2,25 → 3,04 s.
 
-**Sửa (`src/index.ts`, `computeDefaultWorkers`):** giới hạn tính theo khối lượng capture, `duration × subframes` (`--nvof` đến đây với `subframes = 1`): clip 6 s `sub=8` = 48 s capture → giữ mặc định phần cứng. `sub=1` không đổi nên các số của Vòng 38 giữ nguyên. Không đổi byte đầu ra (segment vẫn 2 s; byte không phụ thuộc số worker). Test đơn vị mới fail trên code cũ (trả 2), pass sau khi sửa. **Chưa đo lại trên GPU** — máy cloud không có GPU NVIDIA; cần chạy lại 3 dòng cold ở trên với `main`.
+**Sửa (`src/index.ts`, `computeDefaultWorkers`):** giới hạn tính theo khối lượng capture, `duration × subframes` (`--nvof` đến đây với `subframes = 1`): clip 6 s `sub=8` = 48 s capture → giữ mặc định phần cứng. `sub=1` không đổi nên các số của Vòng 38 giữ nguyên. Segment vẫn 2 s. Test đơn vị mới fail trên code cũ (trả 2), pass sau khi sửa.
+
+**Đo lại trên RTX 5060** (người dùng cài `main` ở `68ee119` từ GitHub, `dom-motion` 6 s 1080x1920@60 QP 14, 3 lần mỗi chế độ, thời gian renderer tự báo):
+
+| Chế độ | Worker | 3 lần | Median | So với Playwright (JPEG 4,52 s, blur 27,77 s) |
+| --- | --- | --- | --- | --- |
+| Không blur | 2 | 0,90 / 0,90 / 0,88 s | 0,90 s | 5,0× |
+| `--subframes 8` | **3** | 1,96 / 1,92 / 1,92 s | **1,92 s** | 14,5× (0.2.2: 9,1×; 0.1.1: 12,2×) |
+| `--nvof` | 2 | 0,90 / 0,90 / 0,91 s | 0,90 s | 31× |
+
+Không blur và `--nvof` cho cùng SHA-256 với 0.2.2. README, biểu đồ và video intro đổi sang 5× / 14,5× / 31×.
+
+**Sửa lại một câu sai của chính vòng này:** bản đầu ghi "không đổi byte đầu ra" cho `--subframes 8`. Sai: trên đường GPU, `--subframes 8` chưa bao giờ lặp lại được byte trên trang này. Ba lần chạy 0.2.2 cùng cấu hình cho ba file khác nhau (2.616.737–2.619.588 byte); file của `main` (3 worker) so với một file 0.2.2 (2 worker): PSNR trung bình 56,85 dB, frame tệ nhất 46,14 dB. Không blur và `--nvof` thì lặp lại đúng byte. Phép tích lũy subframe trên GPU (`kAccumCsHlsl`) cộng số nguyên nên không phụ thuộc thứ tự; vậy khác biệt nằm ở chính các capture subframe. Hai giả thuyết, chưa kiểm chứng: (a) bộ nhớ đệm raster của Ganesh mang lịch sử từ segment trước của cùng worker, mà segment nào vào worker nào thì tùy thời điểm (3 segment, 2 worker; điểm yếu: không blur cũng 3 segment, 2 worker mà vẫn trùng byte); (b) thỉnh thoảng một subframe nhận nhầm một paint cũ. Phân biệt bằng: chạy `--subframes 8 --workers 1` nhiều lần (nếu trùng byte thì nghiêng về (a)), và PSNR theo từng frame giữa hai file khác nhau (khác biệt rải đều thì nghiêng về (a), dồn vào vài frame thì nghiêng về (b)). Cần máy Windows có GPU NVIDIA.
 
 **Phát hiện khác từ bench, chưa hành động:**
 - `canvas-reel` w6/w8 nhanh hơn w4 tự động (3,00 / 2,81 s so với 3,58 s); `dom-motion` 24 s `sub=8` tốt nhất ở w6 (4,88 s so với 5,17 s). Trần 4 worker mỗi NVENC engine đặt trên RTX 3060 Laptop; nâng trần cần đo trên nhiều máy.
 - `--nvof` trên reel chậm hơn không blur (4,34 so với 3,58 s); `--subframes 8 --atlas` chậm hơn `--subframes 8` (28,72 so với 23,86 s).
 - File QP 11 lớn hơn 0.1.0 khoảng 29% (14,7 so với 11,4 MiB) ở cùng phương pháp; chưa rõ vì sao.
 - `canvas-reel` Ganesh giờ trùng byte giữa w1/w2/w4 (trên 3060 ở `5c9b24f` thì không).
+
+### Vòng 55 — CPU backend: chữ canvas đổi weight của variable font theo frame phụ thuộc lịch sử worker
+
+**Phát hiện khi render lại intro** (chỉ đổi số trong cảnh tốc độ): 4 worker và 1 worker cho hai hash khác nhau (`9be4…` và `dfe5…`), trong khi bản 42,5 s trước đó trùng byte. PSNR cả video 71,1 dB, frame tệ nhất 50,0 dB. Frame nguồn đầu tiên khác là 1599, đúng lúc chữ `MP4` bắt đầu đổi weight (900 → 140 → 900, `Math.round` nên là số nguyên); phần còn lại của segment khác do x264 lan sai khác qua các P-frame.
+
+**Tái hiện nhỏ** (`seek(t + 26)`, 2 s, `--subframes 8`, 8 segment 0,25 s): `--workers 1` cho `57595…` 4/4 lần; `--workers 2` cho `0261…` hoặc `beaa…` tùy segment nào vào worker nào (`--stats`). Segment khác nhau từ chính frame đầu (I-frame) của nó, nên nguồn khác chứ không chỉ encode. `ctx.reset()` ở đầu mỗi lần vẽ không đổi gì (trang không rò state). Đặt weight cố định 900: 1 và 2 worker trùng byte. Trang tối giản chỉ đổi weight một chuỗi `MP4` (330 px, `expanded`, `--subframes 8`) thì **không** tái hiện được, và trong Chromium của Playwright, `getImageData` của chữ ở một weight không phụ thuộc lịch sử. Vậy cần thêm điều kiện chưa biết (nhiều weight khác nhau trong cùng frame, `measureText`, nhiều font khác cùng lúc). Nghi vấn đầu: bộ đệm font của Chromium (CanvasFontCache, FontCache, HarfBuzz/strike cache) bị đẩy ra theo LRU; chưa kiểm chứng.
+
+**Đã làm:** ghi giới hạn vào [determinism](pages.md#determinism) và FAQ của README, bỏ câu "the same bytes with 1 or 4 workers" khỏi chú thích video intro. **Chưa sửa.**
 
 ## 5. Các giả thuyết đã bị bác bỏ
 

@@ -85,7 +85,7 @@ const SPANS=[ // [scene time where the span starts, speed]
   [7.3,0.55],[8.45,0.25],[8.9,0.7],                       // same bytes
   [9.0,0.7],[9.3,0.4],[11.05,0.7],                       // two engines: the densest scene
   [11.2,0.5],[12.6,0.8],                                 // motion blur
-  [12.8,0.5],[13.6,0.02],[13.65,0.3],[14.28,0.06],        // speed: hold on the finished chart, then on 23x
+  [12.8,0.5],[13.6,0.02],[13.65,0.3],[14.28,0.06],        // speed: hold on the finished chart, then on 31x
   [14.4,0.85],                                            // rush
   [14.9,0.9],[15.5,0.65],[16.6,0],[16.7,0.8],             // sign-off: hold on the command
 ];
@@ -542,7 +542,7 @@ function S7(c,t){
 }
 
 // ============================================================ 08 SPEED — vs a Playwright screenshot loop
-const BARS=[['PLAYWRIGHT LOOP',1,'1×'],['DOM PAGE',4.2,'4.2×'],['8-SUBFRAME BLUR',12,'12×'],['BLUR VIA --nvof',23,'23×']];
+const BARS=[['PLAYWRIGHT LOOP',1,'1×'],['DOM PAGE',5.0,'5.0×'],['8-SUBFRAME BLUR',14.5,'14.5×'],['BLUR VIA --nvof',31,'31×']];
 function S8(c,t){
   if(t>=13.65)return S8b(c,t);
   fillBg(c,C.paper);dotGrid(c,C.ink,0.05);
@@ -554,14 +554,14 @@ function S8(c,t){
     const y=380+i*128,p=E.outExpo(seg(t,12.95+i*0.07,13.4+i*0.07)),la=seg(t,12.92+i*0.06,13.0+i*0.06);
     c.globalAlpha=la;txt(c,scramble(name,t,12.92+i*0.06,0.01,0.06),150,y+18,MONO(32,800),C.ink,'left',2);c.globalAlpha=1;
     c.fillStyle=al(C.ink,0.12);c.fillRect(x0,y-26,2,60);
-    const w=Math.max(6,maxW*v/23*p);c.fillStyle=i?C.orange:'#8B8B95';c.beginPath();c.roundRect(x0,y-22,w,52,[0,6,6,0]);c.fill();
-    if(p>0.02){const val=p>0.985?v:v*p;txt(c,i===0?'1×':(v<10?val.toFixed(1):Math.round(val))+'×',x0+w+20,y+22,F(900,52,'expanded'),C.ink,'left',-1);}
+    const w=Math.max(6,maxW*v/31*p);c.fillStyle=i?C.orange:'#8B8B95';c.beginPath();c.roundRect(x0,y-22,w,52,[0,6,6,0]);c.fill();
+    if(p>0.02){const val=p>0.985?v:v*p;txt(c,i===0?'1×':(v<20?val.toFixed(1):Math.round(val))+'×',x0+w+20,y+22,F(900,52,'expanded'),C.ink,'left',-1);}
   });
 }
 function S8b(c,t){
   fillBg(c,C.orange);
   const p=E.outExpo(seg(t,13.65,13.95)),sc=lerp(1.6,1,p);
-  c.save();c.translate(CX,CY);c.scale(sc,sc);txt(c,'23×',0,150,F(900,440,'expanded'),C.ink,'center',-14);c.restore();
+  c.save();c.translate(CX,CY);c.scale(sc,sc);txt(c,'31×',0,150,F(900,440,'expanded'),C.ink,'center',-14);c.restore();
   const sp=E.outExpo(seg(t,13.72,14.0));c.globalAlpha=sp;txt(c,'up to',CX,CY-240+(1-sp)*20,SERIF(86),C.ink,'center');c.globalAlpha=1;
   if(t>13.8){txt(c,scramble('MOTION BLUR VIA --nvof · RTX 5060',t,13.8,0.008,0.06),CX,CY+250,MONO(32,800),C.ink,'center',3);}
   if(t>13.92){txt(c,scramble('CPU-ONLY LINUX VM OR COLAB: 1.5–2.7×',t,13.92,0.008,0.06),CX,CY+300,MONO(32,800),al(C.ink,0.7),'center',3);}

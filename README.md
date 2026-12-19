@@ -4,7 +4,7 @@
 
 ### HTML animation to MP4, faster than a screenshot loop, with real motion blur
 
-**Give it a page, get back an H.264 video. On an NVIDIA GPU the frame never leaves the GPU: 4x faster than Playwright screenshots, 12x when both render 8-subframe motion blur, 23x with optical-flow blur. Without a GPU it still beats the screenshot loop on the same machine.**
+**Give it a page, get back an H.264 video. On an NVIDIA GPU the frame never leaves the GPU: 5x faster than Playwright screenshots, 14.5x when both render 8-subframe motion blur, 31x with optical-flow blur. Without a GPU it still beats the screenshot loop on the same machine.**
 
 [![npm version](https://img.shields.io/npm/v/seek2mp4?color=257de0&label=npm)](https://www.npmjs.com/package/seek2mp4)
 [![npm downloads](https://img.shields.io/npm/dm/seek2mp4?color=257de0)](https://www.npmjs.com/package/seek2mp4)
@@ -16,9 +16,9 @@
 
 [Quick start](#quick-start) · [Why seek2mp4](#why-seek2mp4) · [Benchmarks](#benchmarks) · [FAQ](#faq) · [Docs](#documentation)
 
-<img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/intro.webp" alt="A 42-second explainer: the speed-up over a Playwright screenshot loop (up to 23x), one sample per frame next to eight averaged subframes, the GPU and CPU pipelines, window.seek(t) jumping across a timeline, the page types seek2mp4 renders (CSS, canvas, SVG, WebGL, video), frames captured one at a time into out.mp4, and two runs with different worker counts giving the same sha256" width="720">
+<img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/intro.webp" alt="A 42-second explainer: the speed-up over a Playwright screenshot loop (up to 31x), one sample per frame next to eight averaged subframes, the GPU and CPU pipelines, window.seek(t) jumping across a timeline, the page types seek2mp4 renders (CSS, canvas, SVG, WebGL, video), frames captured one at a time into out.mp4, and two runs with different worker counts giving the same sha256" width="720">
 
-<sub>How seek2mp4 works, in 42 seconds. <a href="examples/intro/index.html"><code>examples/intro</code></a> is one canvas page with <code>window.seek(t)</code>; seek2mp4 rendered it with 8-subframe motion blur in about 175 s on a 4-vCPU Linux VM without a GPU (the same bytes with 1 or 4 workers), then it was cut down to a 20 fps WebP for this page.</sub>
+<sub>How seek2mp4 works, in 42 seconds. <a href="examples/intro/index.html"><code>examples/intro</code></a> is one canvas page with <code>window.seek(t)</code>; seek2mp4 rendered it with 8-subframe motion blur in about 160 s on a 4-vCPU Linux VM without a GPU, then it was cut down to a 20 fps WebP for this page.</sub>
 
 </div>
 
@@ -48,7 +48,7 @@ Nothing matches? The render fails with the signals it found instead of writing a
 
 | Machine | Backend (picked automatically) | Speed |
 | --- | --- | --- |
-| Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 4x Playwright without blur, 12x with 8-subframe blur |
+| Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 5x Playwright without blur, 14.5x with 8-subframe blur |
 | Windows 10/11, Intel or AMD GPU | GPU capture, encode through ffmpeg (QSV / AMF) | Several times slower than NVIDIA |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
@@ -177,7 +177,7 @@ The worker count is picked from the machine: physical cores, GPU memory and NVEN
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-dark.svg">
-  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 4.2x, 8-subframe blur 12x, blur with --nvof 23x. Linux VM 4 vCPU without GPU: canvas reel 1.5x, DOM page 1.6x, blur 2.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
+  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 5.0x, 8-subframe blur 14.5x, blur with --nvof 31x. Linux VM 4 vCPU without GPU: canvas reel 1.5x, DOM page 1.6x, blur 2.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
 </picture>
 
 The baseline is [`scripts/baseline-playwright.mjs`](scripts/baseline-playwright.mjs): 4–6 parallel headless browsers, each calling `window.seek(t)`, taking `page.screenshot()` and piping into its own ffmpeg. Wall times include start-up on both sides. The gap comes from where the frame travels: a screenshot is encoded to JPEG or PNG and sent over the DevTools protocol, while seek2mp4 hands the frame to the encoder directly (on Windows it never leaves the GPU).
@@ -205,7 +205,7 @@ Usually not. Pages that animate with `requestAnimationFrame`, timers, CSS or `<v
 
 The timing always is: frame N shows the instant N / fps, whatever the load on the machine, because the page runs on a virtual clock. That is also what lets seek2mp4 split a render across workers.
 
-The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts on the same machine, and the test suite compares output hashes on every push and pull request. Where exact pixels would cost speed and the difference cannot be seen, seek2mp4 takes the speed: `--nvof` synthesizes blur that matches real 8-subframe blur at 48 dB PSNR; heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB); `--graphite` (opt-in) rasterizes heavy canvas about 2.5x faster but is not byte-repeatable. Details: [determinism](docs/pages.md#determinism).
+The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages give byte-identical MP4s across runs and worker counts on the same machine, and the test suite compares output hashes on every push and pull request. Two known exceptions, both still being investigated: `--subframes` on the Windows GPU path gives slightly different bytes from run to run on pages with gradients and text (RTX 5060: 56.9 dB PSNR on average, 46.1 dB on the worst frame), and on the CPU backend canvas text whose variable-font weight changes every frame depends on the worker count (50 dB on the worst frame). Where exact pixels would cost speed and the difference cannot be seen, seek2mp4 takes the speed: `--nvof` synthesizes blur that matches real 8-subframe blur at 48 dB PSNR; heavy DOM/SVG, CSS filters and GPU canvas can differ by about one grey level at anti-aliased edges between worker counts (PSNR ≥ 50 dB); `--graphite` (opt-in) rasterizes heavy canvas about 2.5x faster but is not byte-repeatable. Details: [determinism](docs/pages.md#determinism).
 
 </details>
 

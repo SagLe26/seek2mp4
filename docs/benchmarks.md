@@ -217,17 +217,19 @@ RTX 5060 desktop, Playwright 1.66 (Chromium 161), `examples/dom-motion.html` at 
 | --- | --- | --- |
 | Playwright x6, JPEG q90 | 4.52 s | 27.77 s |
 | Playwright x6, PNG | 14.06 s | not run |
-| **seek2mp4 0.2.2, cold** (default workers) | **0.87 s** (5.2x faster than JPEG, 16x than PNG) | **3.04 s** with `--subframes 8` (9.1x faster) |
-| **seek2mp4 0.2.2, cold, `--nvof`** | — | **0.91 s** (31x faster) |
+| **seek2mp4 `main` (`68ee119`), cold** (default workers) | **0.90 s** (5.0x faster than JPEG, 16x than PNG) | **1.92 s** with `--subframes 8`, 3 workers (14.5x faster) |
+| **seek2mp4 `main` (`68ee119`), cold, `--nvof`** | — | **0.90 s** (31x faster) |
+| seek2mp4 0.2.2, cold (default workers) | 0.87 s (5.2x) | 3.04 s with `--subframes 8`, 2 workers (9.1x); `--nvof` 0.91 s (31x) |
 | seek2mp4 0.1.1, cold (Playwright 1.66 with Chromium 160 then: 4.50 s, 13.75 s, 27.56 s) | 1.07 s (4.2x) | 2.25 s (12.2x); `--nvof` 1.18 s (23x) |
 | seek2mp4 0.1.1, warm renderer (2 workers, QP 11) | 0.43 s | 0.44 s with `--nvof` |
 
-- **Why 8-subframe blur got slower in 0.2.2:** since 0.2.0 a one-shot render of a clip up to 8 s long starts at most 2 workers, because each extra worker costs 150–200 ms of driver start-up ([round 38](PERFORMANCE-RESEARCH.md), measured without blur). The cap did not count subframes, so this 6 s clip with 8 captures per frame ran on 2 workers instead of 3. The cap now counts capture work (duration × subframes; `--nvof` counts 1), on `main` and not yet re-measured on this machine.
+- **Why 8-subframe blur got slower in 0.2.2, and the fix:** since 0.2.0 a one-shot render of a clip up to 8 s long starts at most 2 workers, because each extra worker costs 150–200 ms of driver start-up ([round 38](PERFORMANCE-RESEARCH.md), measured without blur). The cap did not count subframes, so this 6 s clip with 8 captures per frame ran on 2 workers instead of 3. The cap now counts capture work (duration × subframes; `--nvof` counts 1). Re-measured on this machine with `main` at `68ee119`, installed from GitHub (3 runs each): `--subframes 8` starts 3 workers and takes 1.96, 1.92 and 1.92 s, faster than 0.1.1 (2.25 s); without blur and with `--nvof` it still starts 2 workers and takes 0.88–0.91 s, with the same bytes as 0.2.2.
+- **8-subframe blur is not byte-repeatable on the GPU path:** three 0.2.2 runs with the same settings gave three different files (2,616,737 to 2,619,588 bytes), and the `main` file differs from them as well. Against a kept 0.2.2 file (2 workers against 3), frame PSNR is 56.9 dB on average and 46.1 dB on the worst frame. Without blur and with `--nvof` the bytes are the same on every run. The cause is not known yet; see [determinism](pages.md#determinism).
 
 - **Where Playwright's time goes:** `page.screenshot()` costs 44 ms per capture as JPEG and 205 ms as PNG, against 10.6 ms for the seek and two animation frames. seek2mp4 never copies a frame off the GPU.
 - **Same picture:** without blur, the Playwright JPEG output matches seek2mp4 at 43.1 dB PSNR, and with blur at 43.9 dB (46.0 and 46.2 dB with 0.1.1 and Chromium 160; the two sides now rasterize with different Chromium versions). `--nvof` matches seek2mp4's own 8-subframe blur at 49.2 dB (48.3 dB with 0.1.1).
 - **The baseline is stable:** the same Playwright runs on this machine on December 14 took 4.42 s (JPEG), 13.89 s (PNG) and 27.87 s (blur), within 2% of these. In that older measurement seek2mp4 itself took 3.18 s and 6.18 s.
-- The warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` uses 2 workers by default while `render` uses 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Pass `--workers 4` to compare.
+- The 0.1.1 warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` then used 2 workers by default while `render` used 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Since 0.2.2 `bench` picks the worker count the way `render` does.
 - A simple sequential Playwright script (one browser) is several times slower again: on an RTX 3060 Laptop, 79 s with PNG for the same 6 s clip.
 
 ### On a machine without a GPU (portable CPU backend)
