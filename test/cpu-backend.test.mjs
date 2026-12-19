@@ -1,7 +1,11 @@
 // Unit tests for the portable CPU backend: backend selection, launch switches, worker and segment
 // defaults, and the YUV kernels (WASM SIMD must match the JS reference byte for byte).
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { computeDefaultWorkers, cpuCanonicalSegmentSeconds } from '../dist/index.js';
 import { CPU_BACKEND_ARGS, electronLaunchArgs, resolveBackend } from '../dist/env.js';
@@ -220,6 +224,28 @@ describe('CPU backend: NVIDIA WebGL on Linux', async () => {
     if (!fs.existsSync('/dev/nvidiactl')) {
       assert.equal(findNvidiaWebgl({}, 'linux'), null);
       assert.deepEqual(chromiumArgsFor({ entry: 'x.html' }, 'cpu'), CPU_BACKEND_ARGS);
+    }
+  });
+});
+
+describe('seek2mp4 bench', () => {
+  it('runs the worker count a render of the same clip would (it used the GPU formula on the CPU backend)', { skip: resolveBackend() !== 'cpu' ? 'CPU backend only' : false }, () => {
+    const page = path.resolve('examples', 'dom-motion.html');
+    const clip = ['--width', '160', '--height', '90', '--fps', '10', '--duration', '6'];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-benchw-'));
+    try {
+      const r = spawnSync(process.execPath, [path.resolve('dist', 'cli.js'), 'render', page, '-o', path.join(dir, 'r.mp4'), ...clip],
+        { encoding: 'utf8', timeout: 180000, windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      const b = spawnSync(process.execPath, [path.resolve('scripts', 'bench.mjs'), '--entry', page, ...clip],
+        { encoding: 'utf8', timeout: 180000, windowsHide: true });
+      assert.equal(b.status, 0, b.stderr);
+      const renderWorkers = Number(/(\d+) workers?, /.exec(r.stdout)?.[1]);
+      const benchWorkers = Number(/^Result: .*?(\d+) workers/m.exec(b.stdout)?.[1]);
+      assert.ok(renderWorkers > 0, r.stdout);
+      assert.equal(benchWorkers, renderWorkers, `bench ${benchWorkers} vs render ${renderWorkers} workers\n${b.stdout}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

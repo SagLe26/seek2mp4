@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeDefaultWorkers, createRenderer, getGpuCapabilities, render, renderStream } from '../dist/index.js';
+import { createRenderer, getGpuCapabilities, render, renderStream } from '../dist/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEntry = path.join(root, 'examples', 'motion-reel', 'index.html');
@@ -154,13 +154,10 @@ function printStatsTable(res) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const caps = getGpuCapabilities();
-  const effectiveWorkers = opts.workers ?? computeDefaultWorkers({
-    physicalCores: caps.physicalCores,
-    logicalCores: os.cpus().length,
-    vramMiB: caps.vramMiB,
-    nvencEngines: caps.nvencEngines,
-    encoder: opts.encoder === 'auto' ? (caps.nvencAvailable ? 'nvenc' : 'x264') : opts.encoder
-  });
+  // Without --workers, render() and createRenderer() pick the worker count themselves, from the
+  // encoder they actually resolve (an ffmpeg h264_nvenc on Linux, say), so the benchmark measures what
+  // a render would do. The Result line reports the count used.
+  const effectiveWorkers = opts.workers;
   const tmpDir = opts.output ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-bench-'));
   const outPath = opts.output || path.join(tmpDir, 'bench.mp4');
 
@@ -169,7 +166,7 @@ async function main() {
   const nvLabel = caps.nvencEngines > 0 ? `, nvencEngines=${caps.nvencEngines}` : '';
   console.log(
     `Benchmarking ${relEntry} (${opts.width}x${opts.height} @ ${opts.fps} fps, `
-    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers}${blurLabel}${opts.atlas ? ', atlas' : ''}${opts.graphite ? ', graphite' : ''}${!opts.compositeTransforms ? ', no-composite-transforms' : ''}${nvLabel})`
+    + `${opts.duration}s, subframes=${opts.subframes}, workers=${effectiveWorkers ?? 'auto'}${blurLabel}${opts.atlas ? ', atlas' : ''}${opts.graphite ? ', graphite' : ''}${!opts.compositeTransforms ? ', no-composite-transforms' : ''}${nvLabel})`
   );
 
   try {

@@ -5,6 +5,7 @@
 - [Benchmark your machine](#benchmark-your-machine)
 - [Current numbers (RTX 3060 Laptop)](#current-numbers-rtx-3060-laptop)
 - [Current numbers (RTX 5060 desktop)](#current-numbers-rtx-5060-desktop)
+- [Current numbers: Linux and Colab (CPU backend)](#current-numbers-linux-and-colab-cpu-backend)
 - [History by version](#history-by-version)
 - [Reference GPU (RTX 5060, older version)](#reference-gpu-rtx-5060-older-version)
 - [Tuning workers for long renders](#tuning-workers-for-long-renders)
@@ -80,6 +81,24 @@ QP on this GPU (`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 
 
 The QP default chosen on the RTX 3060 Laptop holds on this Blackwell GPU: encoding is fastest at QP ≤ 13, with the same slowdown from QP 14.
 
+## Current numbers: Linux and Colab (CPU backend)
+
+Without Windows and Direct3D 11, seek2mp4 uses the [CPU backend](cpu-backend.md): Chromium composites on the CPU, each frame is copied out of it and encoded by libx264, or by `h264_nvenc` through ffmpeg when an NVIDIA GPU is reachable. Measured in December 2026 on `main` after 0.2.1 (commit `11814c6`), cold runs of `seek2mp4 bench` with default options, installed the way a user would (`npm i` from GitHub, `seek2mp4 setup`):
+
+| Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output |
+| --- | --- | --- | --- | --- | --- |
+| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU | 3 | libx264 | **21.9 s** (20.9–22.9 s, 6 runs) | 0.68x | 35.3 MB |
+| Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB |
+| Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB |
+| For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | |
+
+- **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 4.85 s on the VM.
+- **Colab is one physical core** with two hyperthreads, whatever the runtime. The T4 removes libx264 from that core (127 s to 84 s) but cannot take the page drawing or the frame copies: capture stays on the CPU on Linux. A second worker on the T4 is within run-to-run noise of one (1 worker: 82.9–87.3 s, 8 runs).
+- **NVENC files are larger** at the default constant QP 11 (118 MB against 35 MB for libx264 CRF 16 on this reel). Pass `--qp` for smaller files.
+- Until this round `seek2mp4 bench` picked its worker count with the Windows GPU formula, so on Linux it ran fewer workers than `render` would (2 instead of 3 on the VM, ~5% slower; 1 instead of 2 on the T4). It now leaves the choice to `render()`.
+
+Against Playwright screenshots into ffmpeg on the same machines, see [On a machine without a GPU](#on-a-machine-without-a-gpu-portable-cpu-backend) below and [Colab: what to expect](cpu-backend.md#colab-what-to-expect).
+
 ## History by version
 
 These rows were measured on the same RTX 3060 Laptop under Core v3 to v4.2, at the old defaults (balanced = P4, QP 14). Each round's before/after is in the [performance research](PERFORMANCE-RESEARCH.md).
@@ -149,7 +168,19 @@ RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-
 
 ### On a machine without a GPU (portable CPU backend)
 
-On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). On a 4-core VM with no GPU, 1080x1920@60 `dom-motion`, libx264 for both: 6 s without blur 4.85 s vs 7.61 s for 6 Playwright browsers (1.57x); 12 s 8.67 s vs 14.08 s (1.62x); 2 s with 8 subframes 7.23 s vs 17.00 s (2.35x).
+On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). 1080x1920@60 `dom-motion`, the same Playwright script, libx264 for both (on the T4, `h264_nvenc` for both), wall time including start-up:
+
+| Machine | Clip | Playwright + ffmpeg | seek2mp4 | Speed-up |
+| --- | --- | --- | --- | --- |
+| Cloud VM, 4 vCPU, no GPU | 6 s | 7.61 s (6 browsers) | 4.85 s | 1.57x |
+| | 12 s | 14.08 s | 8.67 s | 1.62x |
+| | 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
+| Colab CPU runtime | 6 s | 45–49 s (4 browsers) | 24–31 s | 1.7x |
+| | 2 s, 8-subframe blur | 100 s | 35–38 s | 2.7x |
+| Colab T4 runtime | 6 s | 34–36 s | 15–17 s | 2.2x |
+| | `webgl.html` 4 s | 269 s | 18–19 s | 14x |
+
+On the T4 the WebGL page runs on the GPU in seek2mp4, while Playwright's headless Chromium falls back to SwiftShader. Details and the per-frame cost breakdown are in [CPU backend: speed](cpu-backend.md#speed).
 
 ## Compared with Remotion and HyperFrames' own renderers
 

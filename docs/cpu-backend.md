@@ -51,7 +51,7 @@ The CPU backend is not as fast as the Windows GPU path: Chromium composites on t
 | 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
 | 6 s, no blur, 2 cores (`taskset -c 0,1`) | 12.81 s (4 browsers) | 8.48 s | 1.5x |
 
-Wall clock including process start-up, mean of 3 runs each.
+Wall clock including process start-up, mean of 3 runs each. Numbers for `seek2mp4 bench` (the 15 s 1080p60 canvas reel) on this VM and on Colab are in [benchmarks](benchmarks.md#current-numbers-linux-and-colab-cpu-backend).
 
 Why no-blur clips gain less: about half of the CPU time per frame is libx264, which both pipelines pay. With blur, a frame costs `N` captures but only one encode, so the capture path (where seek2mp4 is faster) dominates.
 
