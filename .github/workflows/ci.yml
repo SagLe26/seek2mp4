@@ -54,9 +54,9 @@ jobs:
         run: node scripts/ci-annotate.mjs test-results.tap
 
   test-macos:
-    # The portable CPU backend on Apple Silicon (GitHub's macos-14 runners are arm64 VMs).
+    # The portable CPU backend on Apple Silicon (macos-latest runners are arm64 VMs).
     name: Test (macOS arm64, Node 22)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
