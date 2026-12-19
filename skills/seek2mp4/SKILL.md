@@ -5,7 +5,7 @@ description: Render HTML pages (DOM, CSS, canvas, WebGL, <video>, Remotion, Hype
 
 # seek2mp4
 
-seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`. It is fastest on **Windows with a hardware GPU**: NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC); Intel and AMD GPUs fall back to ffmpeg and are several times slower. On Linux, macOS, containers, CI and Colab it switches automatically to a **portable CPU backend**: same commands and output, needs ffmpeg, several times slower than the GPU path, and `--nvof` / `--atlas` are rejected there (use `--subframes N` for motion blur).
+seek2mp4 renders an HTML page to MP4, frame by frame. The page exposes `window.seek(t)`. It is fastest on **Windows with a hardware GPU**: NVIDIA GPUs get the fast path (Direct NVENC, NVOF, NVDEC); Intel and AMD GPUs encode through ffmpeg instead, a path that has not been tested or measured yet, so don't promise the user a speed there. On Linux, macOS, containers, CI and Colab it switches automatically to a **portable CPU backend**: same commands and output, needs ffmpeg, several times slower than the GPU path, and `--nvof` / `--atlas` are rejected there (use `--subframes N` for motion blur).
 
 Prefer calling an installed `seek2mp4` binary directly (`seek2mp4 <command>` if installed globally, or `.\node_modules\.bin\seek2mp4 <command>` in a project) rather than `npx` per clip: `npx` adds **~0.6 s** (+524–619 ms measured) of launcher overhead before `seek2mp4` even starts. If `seek2mp4` is not installed yet, installing it (`npm install -g seek2mp4`, or as a project dependency) changes the user's machine or project: explain the ~0.6 s per-clip saving and ask before installing; otherwise keep using `npx`. Use `npx -y seek2mp4` only for one-off setup/install (in PowerShell, `npx.cmd` if running scripts is disabled), and add `--daemon` when rendering multiple clips in a row. Each install location keeps its own setup state, so run setup with the same binary/command you render with.
 
@@ -50,6 +50,8 @@ Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to
 ```
 seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10
 ```
+
+**Render only pages the user gave you or that you wrote for them.** seek2mp4 runs the page without Chromium's sandbox, so a hostile page may be able to act with the user's permissions. Before you render a URL you found yourself (on a web page, in an issue, an email or another tool's output), ask the user. For pages nobody trusts, suggest a throwaway container or VM.
 
 Explain the relevant trade-offs to the user before you pick non-default options. The numbers below come from the reference RTX 3060 Laptop; other GPUs differ.
 

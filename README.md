@@ -158,6 +158,8 @@ await render({ entry: 'page.html', output: 'out.mp4', width: 1080, height: 1920,
 
 > **Rendering many clips?** `npx` adds about 0.6 s to every call. Install once (`npm install -g seek2mp4`) and call `seek2mp4` directly, or pass `--daemon` to keep a warm renderer between renders.
 
+> **Only render pages you trust.** seek2mp4 runs the page without Chromium's sandbox (on every platform), so rendering a page is close to running its scripts as a program on your machine. Don't let an agent render a URL it found on its own; for pages you don't trust, use a throwaway container or VM. Details: [SECURITY.md](SECURITY.md).
+
 ## Features
 
 | Feature | Option | Notes |
@@ -254,7 +256,7 @@ Yes. Point seek2mp4 at the `index.html` of a Remotion bundle (`npx remotion bund
 
 ## Contributing
 
-Bug reports with a page that reproduces the problem are the most useful thing you can send: open an [issue](https://github.com/TongDucThanhNam/seek2mp4/issues) with the HTML, the command and the output of `npx seek2mp4 setup --json`. Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test.
+Bug reports with a page that reproduces the problem are the most useful thing you can send: [open an issue](https://github.com/TongDucThanhNam/seek2mp4/issues/new/choose) and pick the form for a setup or a render problem; both ask for the output of `npx seek2mp4 setup --json`. Security problems go through [SECURITY.md](SECURITY.md) instead. Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test.
 
 Built with TypeScript, [Electron](https://www.electronjs.org/) offscreen rendering, D3D11 and NVENC through a native addon on Windows, WebAssembly SIMD on the CPU path, and [ffmpeg](https://ffmpeg.org/).
 

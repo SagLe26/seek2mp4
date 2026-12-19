@@ -36,7 +36,7 @@ npx -y seek2mp4 render page.html -o out.mp4 --width 1080 --height 1920 --fps 60 
 Linux, macOS and Colab need seek2mp4 0.2.0 or newer; 0.1.x installs on Windows only (`EBADPLATFORM`).
 
 - No display server is needed: Electron runs with Ozone's headless platform.
-- Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. The pages you render are your own content; do not point it at untrusted URLs as root.
+- Running as root (Colab, most containers) works: on Linux the CPU backend starts Chromium with `--no-sandbox`. Pages run without a sandbox on every platform, so render only pages you trust, and use a throwaway container or VM for anything else ([SECURITY.md](../SECURITY.md)).
 - Ubuntu 24.04 renamed some packages: use `libgtk-3-0t64 libasound2t64` there. If Electron cannot start because a `.so` is missing, `setup` prints the exact `apt-get` command.
 - On Colab, install Chromium's libraries first: `!apt-get install -y -qq libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2`, then `!npx -y seek2mp4 setup`. The image of December 16, 2026 had them; the image of December 17 (`20261217`) does not, and `setup` then fails with `libatk-1.0.so.0` missing and prints this command. The install takes about 20 s and needs no `apt-get update`. See [Colab: what to expect](#colab-what-to-expect).
 
