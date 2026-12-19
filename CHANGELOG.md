@@ -2,6 +2,15 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.3 - 2026-12-19
+
+Faster 8-subframe blur on short clips, WebGL on macOS, and a determinism fix.
+
+- **8-subframe motion blur on short clips is fast again.** Since 0.2.0 a one-shot render of a clip up to 8 s long started at most 2 workers, because each extra worker costs 150-200 ms of driver start-up. The cap counted only the clip's length, so a 6 s clip with `--subframes 8` (8 captures per frame) ran on 2 workers instead of 3. It now counts capture work, duration x subframes (`--nvof` counts 1). RTX 5060 desktop, `dom-motion` 6 s 1080x1920@60, `--subframes 8`: 3.04 s in 0.2.2, 1.92 s now (2.25 s in 0.1.1), 14.5x faster than Playwright screenshots with the same blur. Without blur and with `--nvof` nothing changes (0.90 s, same bytes).
+- **macOS: WebGL pages render.** SwiftShader cannot start on macOS, so WebGL pages came out blank. The CPU backend now runs WebGL through ANGLE's Metal backend there, with software compositing kept for repeatable output; `SEEK2MP4_CPU_WEBGL=swiftshader` forces SwiftShader. `setup` reports the Metal renderer. Checked with the full test suite on GitHub's macOS arm64 runners (virtual machines), not yet on a physical Mac or an Intel Mac.
+- **Compositor recovery no longer lets a wrong-size frame through.** When a page's compositor stops producing frames during a segment reset, the worker resizes its window by 1 px and back. It did not wait for the page to see the restored size, so a seek could lay out from the wrong viewport and its frame was accepted. It now waits until `innerWidth`/`innerHeight` are back, then resets the segment again. `--stats` and `SegmentStats` report `compositorKicks`.
+- **Docs:** the README leads with speed and motion blur, with a 42 s explainer rendered by seek2mp4 (`examples/intro`) and a benchmark chart; numbers for the RTX 5060 desktop, a 4-vCPU Linux VM and Colab; macOS installation, marked as checked only on GitHub's runners. Two known determinism limits: `--subframes` on the Windows GPU path is not byte-repeatable on pages with gradients and text (46 dB PSNR on the worst frame), and on the CPU backend canvas text whose variable-font weight changes every frame depends on the worker count (50 dB). LICENSE and NOTICE name the copyright holder.
+
 ## 0.2.2 - 2026-12-19
 
 Player pages, and benchmark numbers for Linux and Colab.
