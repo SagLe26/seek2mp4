@@ -1961,7 +1961,7 @@ app.whenReady().then(async () => {
     assert.match(data.errs[0].msg, /cb-boom/);
   });
 
-  it('idle-ready fixture (toBlob + convertToBlob + requestIdleCallback in window.ready) is fast, byte-identical across w=1/2/4, and honors opt-outs', () => {
+  it('idle-ready fixture (toBlob + convertToBlob + requestIdleCallback in window.ready) is fast, byte-identical across w=1/2/4, and honors opt-outs', (t) => {
     const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const cliPath = path.join(rootDir, 'dist', 'cli.js');
     const idleFixture = path.join(rootDir, 'test', 'fixtures', 'idle-ready.html');
@@ -1996,8 +1996,14 @@ app.whenReady().then(async () => {
     assert.equal(w1.sha, w2.sha, 'idle-ready output must be byte-identical w1 == w2');
     assert.equal(w1.sha, w4.sha, 'idle-ready output must be byte-identical w1 == w4');
     assert.equal(w1.sha, fastOff.sha, 'SEEK2MP4_TOBLOB_FAST=0 must produce byte-identical output');
-    assert.ok(w1.ms - plain.ms < 1500, `idle-ready cold w=1 (${Math.round(w1.ms)} ms) exceeded baseline (${Math.round(plain.ms)} ms) by >= 1.5 s`);
-    assert.ok(fastOff.ms - plain.ms < 1500, `idle-ready with SEEK2MP4_TOBLOB_FAST=0 (${Math.round(fastOff.ms)} ms) should still be fast via idle pump`);
+    // Wall-clock margins. Without the idle pump this fixture waits out Blink's idle timeouts (1,000 / 6,700 ms) and
+    // takes about 30 s more (31-32 s vs 1.3-1.4 s on a 4-vCPU Linux VM), so the margin only has to sit well below that.
+    // GitHub's macOS runners are shared VMs, and while the other test files run beside this one a single 2 s render
+    // there took 4.2-4.8 s where it takes about 2 s alone (measured on the runner: 1.9-3.0 s for every render here),
+    // so macOS gets a wider margin: still 6x below the cost of a broken pump.
+    const fastMargin = process.platform === 'darwin' ? 5000 : 1500;
+    assert.ok(w1.ms - plain.ms < fastMargin, `idle-ready cold w=1 (${Math.round(w1.ms)} ms) exceeded baseline (${Math.round(plain.ms)} ms) by >= ${fastMargin} ms`);
+    assert.ok(fastOff.ms - plain.ms < fastMargin, `idle-ready with SEEK2MP4_TOBLOB_FAST=0 (${Math.round(fastOff.ms)} ms) should still be fast via idle pump (baseline ${Math.round(plain.ms)} ms, margin ${fastMargin} ms)`);
 
     // Verify SEEK2MP4_IDLE_PUMP=0 opt-out: 1920x1080 OffscreenCanvas.convertToBlob cannot finish in
     // a 1 ms post-commit slice, so with IDLE_PUMP=0 it deterministically hits Blink's 1,000 ms or 6,700 ms timeout.
@@ -2023,7 +2029,12 @@ app.whenReady().then(async () => {
     const pumpOn = runOne(optOutHtml, 'idle-optout-on.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '1' });
     const pumpOff = runOne(optOutHtml, 'idle-optout-off.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '0' });
     assert.equal(pumpOn.sha, pumpOff.sha, 'idle pump on vs off must be byte-identical');
-    assert.ok(pumpOff.ms - pumpOn.ms >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(pumpOff.ms)} ms) must show idle stall vs pump on (${Math.round(pumpOn.ms)} ms)`);
+    // The stall is a Blink timer (>= 1,000 ms), but one render's run-to-run noise reaches 500 ms or more (on a macOS
+    // runner: pump on 1.9-2.9 s, so pump off 3.36 s once sat only 658 ms above it). Noise only ever adds time, so
+    // compare with the fastest of the four same-sized, same-length renders above rather than with one of them.
+    const fastestBase = Math.min(plain.ms, w1.ms, fastOff.ms, pumpOn.ms);
+    t.diagnostic(`ms: plain ${Math.round(plain.ms)}, w1 ${Math.round(w1.ms)}, fast0 ${Math.round(fastOff.ms)}, pump on ${Math.round(pumpOn.ms)}, pump off ${Math.round(pumpOff.ms)}`);
+    assert.ok(pumpOff.ms - fastestBase >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(pumpOff.ms)} ms) must show idle stall vs the fastest comparable render (${Math.round(fastestBase)} ms; pump on ${Math.round(pumpOn.ms)} ms)`);
   });
 });
 
