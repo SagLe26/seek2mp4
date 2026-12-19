@@ -1,0 +1,18 @@
+<!doctype html><html><body style="margin:0;width:1280px;height:720px;background:#111">
+      <div id="b" style="position:absolute;left:0;top:100px;width:80px;height:80px;background:#22c55e"></div>
+      <script>
+        const b = document.getElementById('b');
+        window.seek = (t) => { b.style.transform = 'translate3d(' + Math.round(t * 200) + 'px,0,0)'; };
+        window.ready = (async () => {
+          const oc = new OffscreenCanvas(1920, 1080);
+          const ctx = oc.getContext('2d');
+          const g = ctx.createLinearGradient(0, 0, 1920, 1080);
+          g.addColorStop(0, '#0f172a'); g.addColorStop(0.5, '#1d4ed8'); g.addColorStop(1, '#7c3aed');
+          ctx.fillStyle = g; ctx.fillRect(0, 0, 1920, 1080);
+          for (let i = 0; i < 120; i++) {
+            ctx.fillStyle = 'hsla(' + ((i * 29) % 360) + ', 80%, 60%, 0.3)';
+            ctx.fillRect((i * 73) % 1800, (i * 41) % 1000, 90, 60);
+          }
+          await oc.convertToBlob({ type: 'image/png' });
+        })();
+      </script></body></html>

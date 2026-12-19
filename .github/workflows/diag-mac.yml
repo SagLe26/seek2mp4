@@ -1,0 +1,22 @@
+name: diag-mac (temporary)
+on:
+  push:
+    branches: [claude/intelligent-heisenberg-p86fv0]
+    paths: ['.github/diag/**', '.github/workflows/diag-mac.yml']
+permissions:
+  contents: read
+jobs:
+  idle-timing:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - run: brew install ffmpeg
+      - run: npm ci
+      - run: npm run build
+      - run: node dist/cli.js setup
+      - run: node .github/diag/idle-timing.mjs
