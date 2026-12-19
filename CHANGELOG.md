@@ -2,9 +2,9 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
-## Unreleased
+## 0.2.1 - 2026-12-19
 
-Not on npm yet. Fixes from testing 0.2.0 on a Linux container without a GPU.
+Fixes from testing 0.2.0 on a Linux container without a GPU.
 
 - **A player page no longer renders as a still video with exit code 0.** Under virtual time, a page whose `requestAnimationFrame` loop only moves time while playing produced a full-length MP4 of frame 0. seek2mp4 now hashes every source frame before encoding and fails with `STATIC_OUTPUT` (no output file) when a virtual-time render never changes, unless `--allow-static` is passed. A page that starts moving late is not affected. The check runs on the ffmpeg encode path, not yet on Windows Direct NVENC.
 - **`window.__fx` bridge.** `--seek auto` (and the new `--seek fx-bridge`) recognises `window.__fx = { bridge: 1, ready, duration, fps, seek }`, waits for `ready === true` and renders through `__fx.seek(t)`: no adapter script or HTTP server needed. The CLI takes `--duration` and `--fps` from `__fx` when they are left out (`probePage()` in the API).
