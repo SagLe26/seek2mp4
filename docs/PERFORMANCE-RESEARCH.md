@@ -1420,6 +1420,28 @@ Sửa: bench không tự tính nữa, để `render()`/`createRenderer()` chọn
 
 **Phụ:** file NVENC lớn hơn nhiều ở QP 11 mặc định (118 MB so với 35 MB của x264 CRF 16 trên reel này).
 
+### Vòng 54 — Bench RTX 5060 với 0.2.2; giới hạn worker cho clip ngắn không tính subframe
+
+**Dữ liệu.** Người dùng đo lại toàn bộ trên RTX 5060 desktop (i5-12400F, driver 617.42) với bản npm 0.2.2: corpus 5 trang × w1/w2/w4 × Ganesh/Graphite, các chế độ của reel, QP, encoder, Playwright 1.66.1 (Chromium 161) cùng PSNR. Số đã đưa vào [benchmarks](benchmarks.md#current-numbers-rtx-5060-desktop).
+
+**Lệch so với 0.1.1 trên cùng máy, cùng trang (`dom-motion` 6 s 1080x1920@60, QP 14, cold, thời gian renderer tự báo):**
+
+| | 0.1.1 | 0.2.2 |
+| --- | --- | --- |
+| Không blur | 1,07 s | 0,87 s |
+| `--nvof` | 1,18 s | 0,91 s |
+| `--subframes 8` | 2,25 s | **3,04 s** (+35%) |
+
+**Nguyên nhân** (từ log: `Rendered 360 frames (3 segments, 2 workers, ...)`): Vòng 38 thêm giới hạn worker cho render một lần (`<= 4 s → 1`, `<= 8 s → 2`) vì mỗi worker thêm tốn 150–200 ms khởi tạo D3D11/NVENC tuần tự. Vòng 38 chỉ A/B ở `sub=1`. Với `--subframes 8`, clip 6 s là 2.880 lần capture; giới hạn 2 worker (thay vì 3 như 0.1.1) làm chậm đi ≈ 3/2 lần phần capture, khớp với 2,25 → 3,04 s.
+
+**Sửa (`src/index.ts`, `computeDefaultWorkers`):** giới hạn tính theo khối lượng capture, `duration × subframes` (`--nvof` đến đây với `subframes = 1`): clip 6 s `sub=8` = 48 s capture → giữ mặc định phần cứng. `sub=1` không đổi nên các số của Vòng 38 giữ nguyên. Không đổi byte đầu ra (segment vẫn 2 s; byte không phụ thuộc số worker). Test đơn vị mới fail trên code cũ (trả 2), pass sau khi sửa. **Chưa đo lại trên GPU** — máy cloud không có GPU NVIDIA; cần chạy lại 3 dòng cold ở trên với `main`.
+
+**Phát hiện khác từ bench, chưa hành động:**
+- `canvas-reel` w6/w8 nhanh hơn w4 tự động (3,00 / 2,81 s so với 3,58 s); `dom-motion` 24 s `sub=8` tốt nhất ở w6 (4,88 s so với 5,17 s). Trần 4 worker mỗi NVENC engine đặt trên RTX 3060 Laptop; nâng trần cần đo trên nhiều máy.
+- `--nvof` trên reel chậm hơn không blur (4,34 so với 3,58 s); `--subframes 8 --atlas` chậm hơn `--subframes 8` (28,72 so với 23,86 s).
+- File QP 11 lớn hơn 0.1.0 khoảng 29% (14,7 so với 11,4 MiB) ở cùng phương pháp; chưa rõ vì sao.
+- `canvas-reel` Ganesh giờ trùng byte giữa w1/w2/w4 (trên 3060 ở `5c9b24f` thì không).
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.

@@ -70,16 +70,67 @@ Output is byte-identical across `--workers 1` to `4`.
 
 ## Current numbers (RTX 5060 desktop)
 
-Measured on a fresh machine installed by an AI agent (December 2026, v0.1.0): NVIDIA GeForce RTX 5060 (driver 617.42, 1 NVENC engine), Intel Core i5-12400F, High performance power plan.
+Measured on December 19, 2026 with seek2mp4 0.2.2: NVIDIA GeForce RTX 5060 (driver 617.42, 8 GB, 1 NVENC engine), Intel Core i5-12400F (6 cores, 12 threads), 32 GB RAM, Windows 11 24H2, High performance power plan, Node.js 22.24. Warm median of 3 runs (`--warm 3`) unless a row says otherwise; the default worker count resolves to 4 on this machine. The desktop was not fully idle (a browser and an editor were open; the GPU sat near idle).
 
-QP on this GPU (`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 4 workers, median of 3; bytes identical across the 3 runs):
+### Five-page benchmark corpus (RTX 5060 desktop, 0.2.2)
+
+1920×1080 @ 60 fps, 15 s (900 frames), `balanced` (P2 + AQ, QP 11), `segmentSeconds=2`. `motion-dom`, `effects` and `webgl` are in `bench/pages/` of a clone, not in the npm package; from npm, pass them with `--entry`.
+
+| Page | Ganesh w=1 / w=2 / w=4 | Graphite w=1 / w=2 / w=4 | Same bytes across workers (Ganesh / Graphite)? |
+| --- | --- | --- | --- |
+| `motion-dom` (748 DOM/SVG nodes) | 4.47 / 2.46 / 1.67 s | 4.13 / 2.40 / 1.64 s | No / No |
+| `effects` (1080p blur/backdrop/mask/blend) | 3.75 / 2.49 / 1.76 s | 4.13 / 2.61 / 2.30 s | No / No |
+| `webgl` (WebGL2 FBM + 6,400 tris) | 1.76 / 1.46 / 1.41 s | 1.69 / 1.44 / 1.41 s | Yes / Yes |
+| `canvas-reel` (`examples/motion-reel`) | 9.77 / 5.36 / 3.58 s | 4.79 / 2.71 / 1.94 s | **Yes** / No |
+| `dom-motion` (light DOM reference) | 1.63 / 0.93 / 0.86 s | 1.75 / 0.94 / 0.87 s | Yes / Yes |
+
+- Bytes differ across workers on `motion-dom` and `effects`, as on the RTX 3060 Laptop, where the differences measured 50.8–51.0 dB at worst (invisible). This run did not measure PSNR.
+- `canvas-reel` with Ganesh is byte-identical across 1, 2 and 4 workers here; on the RTX 3060 Laptop at commit `5c9b24f` it was not (53.55 dB at worst). The reel has since been changed to paint an opaque background at the start of every frame, which removed one way the previous seek could blend into anti-aliased edges.
+- Graphite draws the canvas reel 1.85x faster, is slower on `effects` (2.30 s against 1.76 s at `w=4`) and makes no difference elsewhere.
+
+### Canvas reel modes (RTX 5060 desktop, 0.2.2)
+
+`seek2mp4 bench` page, 15 s 1080p60, warm median of 3 unless noted.
+
+| Mode | Median | Realtime |
+| --- | --- | --- |
+| Default (4 workers, Ganesh) | **3.58 s** | 4.2x |
+| `--graphite` | **1.94 s** | 7.7x |
+| `--workers 6` / `--workers 8` | 3.00 s / **2.81 s** | 5.0x / 5.3x |
+| `--preset fast`, `--segment-seconds auto`, `--no-composite-transforms` | 3.58–3.66 s | 4.1–4.2x |
+| `--preset quality` | 4.44 s | 3.4x |
+| `--nvof` | 4.34 s | 3.5x |
+| `--subframes 8` | 23.86 s | 0.63x |
+| `--subframes 8 --nvof` (2 runs) | 4.49 s | 3.3x |
+| `--subframes 8 --atlas` (2 runs) | 28.72 s | 0.52x |
+| `--encoder x264` (ffmpeg) | 14.75 s | 1.0x |
+| Cold `seek2mp4 bench` (no `--warm`, 3 runs) | 4.70 s | 3.2x |
+| `seek2mp4 bench --stream` (cold, 1 run) | 4.69 s, first bytes after 754 ms | 3.2x |
+
+- `--nvof` costs more than no blur on this page (4.34 s against 3.58 s); on the RTX 3060 Laptop the two were level. With `--nvof`, `--subframes 8` still captures one image per frame, so it costs the same as `--nvof` alone.
+- `--atlas` is slower than plain `--subframes 8` on this page.
+- 6 and 8 workers beat the automatic 4 here. The automatic count stops at 4 per NVENC engine, a cap set on the RTX 3060 Laptop; whether to raise it needs measurements on more machines.
+- Direct NVENC writes 118 MB for the reel, x264 37 MB. QSV and AMF could not be measured (no Intel iGPU on the i5-12400F, no AMD GPU).
+
+Other pages with motion blur (1920x1080 @ 60 fps, 15 s, Ganesh):
+
+| Page | No blur (`w=4`) | `--nvof` | `--subframes 8` (`w=4`) |
+| --- | --- | --- | --- |
+| `dom-motion` | 0.86 s | 0.90 s | 3.44 s |
+| `webgl` | 1.41 s | 1.40 s | 5.67 s |
+| `motion-dom` | 1.67 s | 1.77 s | 9.83 s (2 runs) |
+| `effects` | 1.76 s | not run | 12.41 s (2 runs) |
+
+### QP on this GPU (0.2.2)
+
+`dom-motion` 24 s 1080x1920 @ 60 fps, `--daemon --preset fast`, 4 workers, median of 3; bytes identical across the 3 runs at every QP. Times are the renderer's own; the whole `npx` process adds about 0.7 s.
 
 | QP | 8 | **11** (default) | 12 | 13 | 14 | 18 | 22 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Wall time | 1.46 s | **1.42 s** | 1.47 s | 1.48 s | 1.67 s | 1.94 s | 1.81 s |
-| File size | 23.4 MiB | 11.4 MiB | 9.4 MiB | 8.1 MiB | 6.5 MiB | 2.4 MiB | 1.6 MiB |
+| Wall time | 1.39 s | **1.36 s** | 1.36 s | 1.39 s | 1.58 s | 1.78 s | 1.63 s |
+| File size | 27.1 MiB | 14.7 MiB | 12.4 MiB | 10.8 MiB | 8.9 MiB | 4.0 MiB | 2.6 MiB |
 
-The QP default chosen on the RTX 3060 Laptop holds on this Blackwell GPU: encoding is fastest at QP ≤ 13, with the same slowdown from QP 14.
+The QP default chosen on the RTX 3060 Laptop still holds on this Blackwell GPU: encoding is fastest at QP ≤ 13 and slows from QP 14. Files are larger than with 0.1.0 at the same QP (14.7 against 11.4 MiB at QP 11, table in [History](#history-by-version)); this run does not show why.
 
 ## Current numbers: Linux and Colab (CPU backend)
 
@@ -103,6 +154,13 @@ The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseli
 Against Playwright screenshots into ffmpeg on the same machines, see [On a machine without a GPU](#on-a-machine-without-a-gpu-portable-cpu-backend) below and [Colab: what to expect](cpu-backend.md#colab-what-to-expect).
 
 ## History by version
+
+QP on the RTX 5060 desktop with 0.1.0 (same method as the 0.2.2 table above):
+
+| QP | 8 | **11** (default) | 12 | 13 | 14 | 18 | 22 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Wall time | 1.46 s | **1.42 s** | 1.47 s | 1.48 s | 1.67 s | 1.94 s | 1.81 s |
+| File size | 23.4 MiB | 11.4 MiB | 9.4 MiB | 8.1 MiB | 6.5 MiB | 2.4 MiB | 1.6 MiB |
 
 These rows were measured on the same RTX 3060 Laptop under Core v3 to v4.2, at the old defaults (balanced = P4, QP 14). Each round's before/after is in the [performance research](PERFORMANCE-RESEARCH.md).
 
@@ -134,13 +192,13 @@ Machine: Windows 11, NVIDIA GeForce RTX 5060 (driver 617.42), Intel Core i5-1240
 
 ## Tuning workers for long renders
 
-On a strong GPU, more workers and shorter segments go faster until the GPU saturates. This table is from an earlier version: 24 s of 1080x1920 @ 60 fps with 8 subframes and `--segment-seconds 1`.
+On a strong GPU, more workers and shorter segments go faster until the GPU saturates. `dom-motion`, 24 s of 1080x1920 @ 60 fps with 8 subframes and `--segment-seconds 1`, RTX 5060 desktop, seek2mp4 0.2.2, warm, 2 runs each:
 
-| `--workers` | 4 | 6 | 8 | 10 | 12 |
-| --- | --- | --- | --- | --- | --- |
-| Wall time | 27.0 s | 20.3 s | **18.0 s** | 19.8 s | failed (stalled) |
+| `--workers` | 4 | 6 | 8 | 10 |
+| --- | --- | --- | --- | --- |
+| Wall time | 5.17 s | **4.88 s** | 4.99 s | 5.36 s |
 
-With the defaults the same render took 25.1 s.
+An early version took 27.0 s at 4 workers and 18.0 s at its best (8 workers), and stalled at 12.
 
 - Past the GPU's limit, renders slow down or stall: 12 workers on the RTX 3060 Laptop took 72–129 s. Raise `--workers` step by step.
 - Output bytes do not depend on `--workers`, but they do depend on `--segment-seconds`.
@@ -153,18 +211,21 @@ The usual alternative drives headless Chromium with Playwright: for each frame i
 - motion blur takes 8 screenshots per frame, at the same subframe times seek2mp4 uses, averaged with ffmpeg `tmix`;
 - the wall time includes browser launches and the final concat, as seek2mp4's cold time includes Electron startup.
 
-RTX 5060 desktop, seek2mp4 0.1.1, Playwright 1.66 (Chromium 160), `examples/dom-motion.html` at 1080x1920 @ 60 fps, 6 s (360 frames), QP 14 on both sides, median of 3 runs (December 2026):
+RTX 5060 desktop, Playwright 1.66 (Chromium 161), `examples/dom-motion.html` at 1080x1920 @ 60 fps, 6 s (360 frames), QP 14 on both sides, median of 3 runs. seek2mp4 times are the renderer's own report, which includes Electron start-up; launching it through `npx` adds about 0.65 s.
 
 | Pipeline | No motion blur | 8-subframe motion blur |
 | --- | --- | --- |
-| Playwright x6, JPEG q90 | 4.50 s | 27.56 s |
-| Playwright x6, PNG | 13.75 s | not run |
-| **seek2mp4, cold** (default workers) | **1.07 s** (4.2x faster than JPEG, 12.9x than PNG) | **2.25 s** with `--subframes 8` (12.2x faster) |
-| **seek2mp4, cold, `--nvof`** | — | **1.18 s** (23x faster) |
-| seek2mp4, warm renderer (2 workers, QP 11) | 0.43 s | 0.44 s with `--nvof` |
+| Playwright x6, JPEG q90 | 4.52 s | 27.77 s |
+| Playwright x6, PNG | 14.06 s | not run |
+| **seek2mp4 0.2.2, cold** (default workers) | **0.87 s** (5.2x faster than JPEG, 16x than PNG) | **3.04 s** with `--subframes 8` (9.1x faster) |
+| **seek2mp4 0.2.2, cold, `--nvof`** | — | **0.91 s** (31x faster) |
+| seek2mp4 0.1.1, cold (Playwright 1.66 with Chromium 160 then: 4.50 s, 13.75 s, 27.56 s) | 1.07 s (4.2x) | 2.25 s (12.2x); `--nvof` 1.18 s (23x) |
+| seek2mp4 0.1.1, warm renderer (2 workers, QP 11) | 0.43 s | 0.44 s with `--nvof` |
 
-- **Where Playwright's time goes:** `page.screenshot()` costs 43 ms per capture as JPEG and 202 ms as PNG, against 7.5–11 ms for the seek and two animation frames. seek2mp4 never copies a frame off the GPU.
-- **Same picture:** without blur, the Playwright JPEG output matches seek2mp4 at 46.0 dB PSNR, and with blur at 46.2 dB. `--nvof` matches real 8-subframe blur at 48.3 dB.
+- **Why 8-subframe blur got slower in 0.2.2:** since 0.2.0 a one-shot render of a clip up to 8 s long starts at most 2 workers, because each extra worker costs 150–200 ms of driver start-up ([round 38](PERFORMANCE-RESEARCH.md), measured without blur). The cap did not count subframes, so this 6 s clip with 8 captures per frame ran on 2 workers instead of 3. The cap now counts capture work (duration × subframes; `--nvof` counts 1), on `main` and not yet re-measured on this machine.
+
+- **Where Playwright's time goes:** `page.screenshot()` costs 44 ms per capture as JPEG and 205 ms as PNG, against 10.6 ms for the seek and two animation frames. seek2mp4 never copies a frame off the GPU.
+- **Same picture:** without blur, the Playwright JPEG output matches seek2mp4 at 43.1 dB PSNR, and with blur at 43.9 dB (46.0 and 46.2 dB with 0.1.1 and Chromium 160; the two sides now rasterize with different Chromium versions). `--nvof` matches seek2mp4's own 8-subframe blur at 49.2 dB (48.3 dB with 0.1.1).
 - **The baseline is stable:** the same Playwright runs on this machine on December 14 took 4.42 s (JPEG), 13.89 s (PNG) and 27.87 s (blur), within 2% of these. In that older measurement seek2mp4 itself took 3.18 s and 6.18 s.
 - The warm row with 8-subframe blur is missing on purpose: `seek2mp4 bench` uses 2 workers by default while `render` uses 4 on this 12-thread CPU, and real blur scales with workers, so warm `bench --subframes 8` (2.88 s) was slower than the cold render. Pass `--workers 4` to compare.
 - A simple sequential Playwright script (one browser) is several times slower again: on an RTX 3060 Laptop, 79 s with PNG for the same 6 s clip.
