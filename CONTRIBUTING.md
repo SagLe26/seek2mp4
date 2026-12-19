@@ -1,0 +1,37 @@
+# Contributing to seek2mp4
+
+Thanks for helping. The most useful contribution is a bug report that someone else can reproduce.
+
+## Reporting a bug
+
+Open an [issue](https://github.com/TongDucThanhNam/seek2mp4/issues) with:
+
+1. the smallest HTML page that shows the problem (inline it, or attach it);
+2. the exact command or `render()` call;
+3. the output of `npx seek2mp4 setup --json` (it lists the OS, GPU, encoder and backend);
+4. what you expected and what you got. For wrong frames, say which time `t` and attach a frame if you can (`ffmpeg -ss <t> -i out.mp4 -frames:v 1 frame.png`).
+
+## Building and testing
+
+Needs Node.js `>= 22.12` and ffmpeg (on Windows with an NVIDIA GPU, ffmpeg is optional).
+
+```bash
+git clone https://github.com/TongDucThanhNam/seek2mp4.git
+cd seek2mp4
+npm ci
+npm run build
+node dist/cli.js setup        # downloads Electron and runs the self-test
+npm test                      # builds, then runs test/*.test.mjs
+```
+
+- Tests that need NVENC, NVIDIA optical flow or D3D11 skip themselves on other machines and say why. CI runs the suite on Ubuntu with Node.js 22.12.0 and the latest Node.js 22, on every push and pull request.
+- If you change the GPU path (D3D11, NVENC, NVOF), please run `npm test` on a Windows machine with an NVIDIA GPU and say so in the pull request: CI has no GPU.
+- Determinism is a feature. If your change can alter output bytes, check that two runs, and runs with different `--workers`, still give the same file (`sha256sum`), and mention it.
+- Performance claims need numbers: the command, the machine and the wall time before and after, ideally the median of 3 runs. `npx seek2mp4 bench` and `--stats` help.
+
+## Pull requests
+
+- Keep one change per pull request, with a test that fails without it.
+- Update the docs in `docs/` when behaviour visible to users changes. Leave `package.json`'s version and `CHANGELOG.md` to the maintainer: a version that is not on npm yet is published as soon as it reaches `main` ([releasing](docs/releasing.md)).
+
+By contributing you agree that your contribution is licensed under the Apache-2.0 license of this project.
