@@ -5,7 +5,7 @@ name: CI
 # Windows machine with an NVIDIA GPU (npm test).
 on:
   push:
-    branches: [main]
+    branches: [main, claude/intelligent-heisenberg-p86fv0]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -41,6 +41,35 @@ jobs:
       - run: npm run build
       - name: seek2mp4 setup
         run: node dist/cli.js setup
+      - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
+        run: node bench/ai-pages/setup.mjs
+      - name: Tests
+        run: >-
+          node --test
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=tap --test-reporter-destination=test-results.tap
+          "test/*.test.mjs"
+      - name: Annotate failed tests
+        if: failure()
+        run: node scripts/ci-annotate.mjs test-results.tap
+
+  test-macos:
+    # The portable CPU backend on Apple Silicon (GitHub's macos-14 runners are arm64 VMs).
+    name: Test (macOS arm64, Node 22)
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - name: ffmpeg
+        run: brew install ffmpeg
+      - run: npm ci
+      - run: npm run build
+      - name: seek2mp4 setup
+        run: node dist/cli.js setup --json
       - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
         run: node bench/ai-pages/setup.mjs
       - name: Tests
