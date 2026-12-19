@@ -16,9 +16,9 @@
 
 [Quick start](#quick-start) · [Why seek2mp4](#why-seek2mp4) · [Benchmarks](#benchmarks) · [FAQ](#faq) · [Docs](#documentation)
 
-<img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/intro.webp" alt="A 38-second explainer: the speed-up over a Playwright screenshot loop (up to 23x), one sample per frame next to eight averaged subframes, the GPU and CPU pipelines, window.seek(t) jumping across a timeline, the page types seek2mp4 renders (CSS, canvas, SVG, WebGL, video), frames captured one at a time into out.mp4, and two runs with different worker counts giving the same sha256" width="720">
+<img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/intro.webp" alt="A 42-second explainer: the speed-up over a Playwright screenshot loop (up to 23x), one sample per frame next to eight averaged subframes, the GPU and CPU pipelines, window.seek(t) jumping across a timeline, the page types seek2mp4 renders (CSS, canvas, SVG, WebGL, video), frames captured one at a time into out.mp4, and two runs with different worker counts giving the same sha256" width="720">
 
-<sub>How seek2mp4 works, in 38 seconds. <a href="examples/intro/index.html"><code>examples/intro</code></a> is one canvas page with <code>window.seek(t)</code>; seek2mp4 rendered it with 8-subframe motion blur in about 170 s on a 4-vCPU Linux VM without a GPU (the same bytes with 1 or 4 workers), then it was cut down to a 20 fps WebP for this page.</sub>
+<sub>How seek2mp4 works, in 42 seconds. <a href="examples/intro/index.html"><code>examples/intro</code></a> is one canvas page with <code>window.seek(t)</code>; seek2mp4 rendered it with 8-subframe motion blur in about 175 s on a 4-vCPU Linux VM without a GPU (the same bytes with 1 or 4 workers), then it was cut down to a 20 fps WebP for this page.</sub>
 
 </div>
 
