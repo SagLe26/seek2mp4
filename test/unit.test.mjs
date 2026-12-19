@@ -2291,7 +2291,12 @@ describe('round 44: net-idle, awaitReady clock pin, virtual <audio>, AudioContex
       const ogg = path.join(dir, 'tone.ogg');
       execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', wav], { windowsHide: true });
       execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-c:a', 'libmp3lame', mp3], { windowsHide: true });
-      execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-c:a', 'libvorbis', ogg], { windowsHide: true });
+      // Homebrew's ffmpeg has no libvorbis; ffmpeg's own Vorbis encoder (stereo only, experimental) makes the same kind of file.
+      try {
+        execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-c:a', 'libvorbis', ogg], { windowsHide: true, stdio: 'pipe' });
+      } catch {
+        execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-i', wav, '-ac', '2', '-c:a', 'vorbis', '-strict', '-2', ogg], { windowsHide: true });
+      }
 
       for (const f of [mp3, wav, ogg]) {
         const track = resolveAudioTrackForEntry(f, f, 1);

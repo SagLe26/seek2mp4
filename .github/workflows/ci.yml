@@ -94,11 +94,14 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - run: npm run build
+      - run: node dist/cli.js setup --json || true
       - name: Probe
         run: |
+          set +e
+          find node_modules/electron/dist/Electron.app/Contents/Frameworks -iname "*swiftshader*" -o -iname "*vk_*" -o -iname "libEGL*" -o -iname "libGLESv2*" | head -20
           E=node_modules/electron/dist/Electron.app/Contents/MacOS/Electron
           P=.github/diag/mac-webgl-probe.cjs
-          ls node_modules/electron/dist/Electron.app/Contents/Frameworks/"Electron Framework.framework"/Libraries/ || true
           R="--force-color-profile=srgb --disable-lcd-text --disable-features=StatefulMemoryPressure"
           $E $P current $R --use-gl=angle --use-angle=swiftshader-webgl --enable-unsafe-swiftshader 2>err1.txt | grep RESULT || tail -5 err1.txt
           $E $P swiftshader $R --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader 2>err2.txt | grep RESULT || tail -5 err2.txt
