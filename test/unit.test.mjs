@@ -1529,6 +1529,16 @@ describe('round 38: duration worker cap and GPU capabilities setup cache', () =>
       assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 6 }), 2);
       assert.equal(computeDefaultWorkers({ ...base16c, durationSec: 15 }), 8);
 
+      // The cap counts capture work, frames x subframes: a 6 s clip with --subframes 8 is 48 s of captures and keeps
+      // the hardware default (RTX 5060, 0.2.2: 2 workers took 3.04 s where 0.1.1's 3 took 2.25 s). Optical flow
+      // takes one capture per frame, and resolveRuntimeConfig passes it as subframes 1.
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 6, subframes: 8 }), 4);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 6, subframes: 8, segments: 3 }), 3);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 2, subframes: 8 }), 4);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 3, subframes: 2 }), 2);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 2, subframes: 2 }), 1);
+      assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 6, subframes: 1 }), 2);
+
       // Env opt-out restores full hardware default for short clips
       process.env.SEEK2MP4_DURATION_WORKER_CAP = '0';
       assert.equal(computeDefaultWorkers({ ...base6c, durationSec: 3 }), 4);

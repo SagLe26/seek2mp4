@@ -67,7 +67,7 @@ Explain the relevant trade-offs to the user before you pick non-default options.
 | Audio | `--audio` (uses the page's `<video>`/`<audio>` MP4 track) or `--audio file.m4a` | AAC pass-through, no re-encode. |
 | Live streaming | `-o - --chunk-frames 15` (fragmented MP4 to stdout) | Time to first byte of about 70–90 ms. |
 
-Other options: `--workers <n>` (default scales from physical CPU cores, dedicated VRAM, and NVENC engines, with a one-shot short-clip cap of `<= 4 s → 1`, `<= 8 s → 2` when omitted), `--encoder auto|nvenc|qsv|amf|x264`, `--stats` (per-segment table + pool Gantt, idle ratios, frame p50/p95/p99/max, slowest 5 frames). Run `seek2mp4 --help` for the full list.
+Other options: `--workers <n>` (default scales from physical CPU cores, dedicated VRAM, and NVENC engines, with a one-shot short-clip cap of `<= 4 s → 1`, `<= 8 s → 2` of duration × subframes when omitted), `--encoder auto|nvenc|qsv|amf|x264`, `--stats` (per-segment table + pool Gantt, idle ratios, frame p50/p95/p99/max, slowest 5 frames). Run `seek2mp4 --help` for the full list.
 
 ## 4. Benchmark
 

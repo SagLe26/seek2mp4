@@ -168,11 +168,11 @@ export interface DefaultWorkersInput {
   encoder: ResolvedEncoder;
   /** Optional segment count upper bound. */
   segments?: number;
-  /** Optional one-shot clip duration in seconds for short-clip worker cap (<=4s: 1, <=8s: 2). */
+  /** Optional one-shot clip duration in seconds for the short-clip worker cap: duration x subframes <= 4 s: 1, <= 8 s: 2. */
   durationSec?: number;
   /** Capture backend (default 'gpu'). */
   backend?: Backend;
-  /** Subframes per output frame (CPU backend sizing). */
+  /** Captures per output frame: --subframes, or 1 with optical flow (CPU backend sizing and the short-clip cap). */
   subframes?: number;
 }
 
@@ -737,8 +737,13 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     && process.env.SEEK2MP4_DURATION_WORKER_CAP !== '0'
     && !hasExplicitNvencOverride
   ) {
-    if (input.durationSec <= 4) workers = Math.min(workers, 1);
-    else if (input.durationSec <= 8) workers = Math.min(workers, 2);
+    // Short one-shot renders: each extra worker costs ~150-200 ms of serialized D3D11/NVENC start-up, which pays
+    // off only with enough captures to share (round 38, measured at subframes 1). The work is frames x subframes,
+    // so the cap counts capture-seconds: a 6 s clip with --subframes 8 is 48 s of captures and keeps the hardware
+    // default (RTX 5060: 2 workers took 3.04 s where 3 took 2.25 s). Optical flow arrives here as subframes 1.
+    const captureSec = input.durationSec * Math.max(1, Math.floor(Number(input.subframes) || 1));
+    if (captureSec <= 4) workers = Math.min(workers, 1);
+    else if (captureSec <= 8) workers = Math.min(workers, 2);
   }
 
   if (typeof input.segments === 'number' && input.segments > 0) {
