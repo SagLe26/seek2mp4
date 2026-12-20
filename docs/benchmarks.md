@@ -154,7 +154,7 @@ Canvas reel (`seek2mp4 bench`, 15 s 1080p60), 3 cold runs each:
 | --- | --- | --- | --- | --- |
 | 6 s | 13.65 s (13.53–13.69 s) | 8.23 s (8.14–8.85 s) | **3.49 s** (3.47–3.94 s, 5 runs, same bytes 5/5) | **3.91x** |
 | 2 s, 8-subframe blur | 35.55 s (34.87–35.79 s) | 12.89 s (12.89–13.63 s) | **7.95 s** (7.89–8.48 s) | **4.47x** |
-| 6 s, `--encoder x264` (Playwright with libx264) | 15.0 s | 18.42 s | **9.25 s** (9.01–9.91 s) | **1.62x** |
+| 6 s, `--encoder x264` (Playwright with libx264) | 15.0 s | 18.42 s | **9.25 s** (9.01–9.91 s); 0.2.7: 9.89 s | **1.62x**; 0.2.7: 1.52x |
 | 6 s, `SEEK2MP4_MF=0` (QuickSync through ffmpeg) | 13.65 s | | 6.73 s (6.72–7.08 s) | 2.03x |
 
 - **Shorter and smaller clips gain too.** 4 s at 1280x720, Direct QuickSync against QuickSync through ffmpeg: Lottie 1.34–1.35 s against 2.03–2.06 s, slides 1.26–1.27 s against 1.96 s, Three.js 1.86–2.12 s against 2.72 s. `dom-motion` 12 s: 6.38–6.90 s against 12.88–13.15 s.
@@ -163,6 +163,7 @@ Canvas reel (`seek2mp4 bench`, 15 s 1080p60), 3 cold runs each:
 - **What limits it now.** On `dom-motion` 12 s, no GPU engine is full (3D 59%, the encoder 56%); the 2-core CPU is (77% of its 4 threads: Chromium's GPU process and renderer about 80% of a thread each, seek2mp4 63%, the Windows kernel 48%). Most of the kernel time is Windows 11 rebuilding large memory pages after page faults in Chromium; on the canvas reel, Chromium's accelerated canvas 2D causes about 33,000 faults per second and the kernel uses close to a full thread. `--workers 2` stays slower on this CPU.
 - **Byte repeatability.** `dom-motion` 6 s gave the same bytes 5/5 and 12 s 2/3; the canvas reel gave three different files in three runs. Tracing the NV12 frames before the encoder showed 1 to 3 of its 900 frames differing between runs, with or without low power, so it comes from capture on this GPU ([determinism](pages.md#determinism)).
 - **x264 is faster than in 0.2.3** because the Windows GPU path now runs x264 at preset `veryfast` (`medium` before), as the Playwright baseline does; `--preset quality` keeps `medium`.
+- **0.2.7 gives up 8% of x264 speed for repeatable bytes.** libx264's lookahead thread made the same frames encode to different bytes now and then under load; 0.2.7 runs the lookahead in the encoding threads ([research round 59](PERFORMANCE-RESEARCH.md)). Interleaved A/B on this machine, 4 runs each: the 0.2.6 arguments took 9.17 s (9.09–9.24 s) and wrote three different files in four runs, 0.2.7 took 9.89 s (9.78–9.95 s) with the same bytes 4/4. Direct QuickSync, the default here, does not use libx264 (3.93 s in the same session).
 - **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers, 0.2.3) took 10.95 s on 6 s and 18.12 s on the 2 s blur clip.
 - **Checked:** all five AI-generated pages of `bench/ai-pages`, sizes from 640x360 to 1920x1080 (correct dimensions and frame counts, no decode errors), `renderStream()` and `-o -` (fMP4), CMAF chunks, the warm renderer and the daemon, `<video>` pages, and the frozen-page check (`STATIC_OUTPUT`). The Windows test suite runs these on Direct QuickSync.
 

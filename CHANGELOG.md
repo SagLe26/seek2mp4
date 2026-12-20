@@ -2,6 +2,15 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.7 - 2026-12-20
+
+Repeatable libx264 output, and Windows with an Intel iGPU in the README chart.
+
+- **libx264 writes the same bytes for the same frames.** x264's lookahead thread decides the frame types and QPs of the last frames of a segment depending on when it sees the end of input, so under CPU load the same frames now and then encoded to different bytes: 0–0.5% of encodes of a 30-frame segment on GitHub's Linux runners, and three different files in four renders of `dom-motion` 6 s with `--encoder x264` on an Intel i3-7100T. It broke byte-identical output across worker counts, and was the rare Linux CI failure of the `compositeTransforms:false` w=1/w=2 test (the frames handed to ffmpeg were identical; the encoder was not). seek2mp4 now runs libx264 with `-threads 3 -x264-params sync-lookahead=0`: 30,000 of 30,000 encodes under load gave the same bytes, and 4 of 4 renders on the i3-7100T. A unit test keeps the arguments.
+  - **Speed:** whole renders on the CPU backend (Linux, macOS, Colab) are unchanged, since libx264 is not their bottleneck. Where it is (Windows without a hardware encoder, `--encoder x264`), encoding is 5–11% slower; `dom-motion` 6 s on the i3-7100T 9.17 → 9.89 s. Direct NVENC and Direct QuickSync do not use libx264.
+  - **Output:** file sizes are unchanged, but libx264 output bytes differ from 0.2.6. Measurements and the rejected options (one thread: 25–30% slower; sliced threads; `weightp=0`) are in research round 59 of `docs/PERFORMANCE-RESEARCH.md`.
+- **README chart:** Windows with an Intel iGPU through Direct QuickSync (Core i3-7100T, HD 630): 3.9x Playwright without blur, 4.5x with 8-subframe blur.
+
 ## 0.2.6 - 2026-12-20
 
 The CPU backend on Windows machines with an NVIDIA GPU, and `bench` on the CPU backend.
