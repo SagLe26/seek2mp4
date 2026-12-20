@@ -180,7 +180,7 @@ The worker count is picked from the machine: physical cores, GPU memory and NVEN
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-dark.svg">
-  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 5.0x, 8-subframe blur 14.5x, blur with --nvof 31x. Linux VM 4 vCPU without GPU: canvas reel 1.5x, DOM page 1.6x, blur 2.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
+  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 5.0x, 8-subframe blur 14.5x, blur with --nvof 31x. Windows Intel Core i3-7100T with HD 630 iGPU (Direct QuickSync): DOM page 3.9x, 8-subframe blur 4.5x. Linux VM 4 vCPU without GPU: canvas reel 1.5x, DOM page 1.6x, blur 2.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
 </picture>
 
 The baseline is [`scripts/baseline-playwright.mjs`](scripts/baseline-playwright.mjs): 4–6 parallel headless browsers, each calling `window.seek(t)`, taking `page.screenshot()` and piping into its own ffmpeg. Wall times include start-up on both sides. The gap comes from where the frame travels: a screenshot is encoded to JPEG or PNG and sent over the DevTools protocol, while seek2mp4 hands the frame to the encoder directly (on Windows it never leaves the GPU).
