@@ -2,6 +2,13 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.6 - 2026-12-20
+
+The CPU backend on Windows machines with an NVIDIA GPU, and `bench` on the CPU backend.
+
+- **`SEEK2MP4_BACKEND=cpu` works on Windows with an NVIDIA GPU.** The CPU backend chose Direct NVENC whenever the native addon found an NVIDIA GPU, so no worker wrote the segment files and every render failed with `ENOENT ... seg-0000.mp4`. This is the fallback that `setup` and the docs suggest over SSH, where Chromium cannot reach the GPU. The CPU backend now encodes through ffmpeg there (`h264_nvenc`, or libx264), as on Linux. Intel and AMD machines were not affected. A unit test covers the choice.
+- **`seek2mp4 bench` runs the worker count a render would on the CPU backend.** It always cut 2 s segments, while `render` sizes CPU-backend segments to its workers, so on CPUs with more than 4 threads bench ran fewer workers than a render of the same clip (3 instead of 6 on a 12-thread CPU) and reported a slower time. The GPU path is unchanged.
+
 ## 0.2.5 - 2026-12-20
 
 Direct QuickSync on Intel GPUs, the frozen-page check on every encoder, and fixes from testing on a real Intel laptop.
