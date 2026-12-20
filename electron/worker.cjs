@@ -98,7 +98,8 @@ ipcMain.on('seek2mp4-page-config', (ev) => {
   ev.returnValue = {
     seekMode: pageSeekModes.get(ev.sender.id) || null,
     compositeTransforms: cfg.compositeTransforms !== false,
-    smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0'
+    smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0',
+    testSlowSeek: process.env.SEEK2MP4_TEST_SLOW_SEEK || null
   };
 });
 // On-demand OSR idle pump handlers keyed by webContents.id so sendSync never deadlocks

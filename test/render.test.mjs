@@ -2264,6 +2264,17 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
     await render({ entry: fix('r41-view-transitions.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
     await render({ entry: fix('r41-view-transitions.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
     assert.equal(sha256File(o1), sha256File(o2), 'View Transitions must be byte-identical w1 == w2');
+    // A late request for the frame after startViewTransition (a loaded machine: macOS CI, w=2)
+    // let Blink start the ::view-transition-* animations between two frames, and they were pinned
+    // to the previous frame's time: the whole transition ran one frame early.
+    const o3 = path.join(tmpDir, 'r41-vt-trans-slow.mp4');
+    process.env.SEEK2MP4_TEST_SLOW_SEEK = `${31 / 60}:400`;
+    try {
+      await render({ entry: fix('r41-view-transitions.html'), output: o3, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    } finally {
+      delete process.env.SEEK2MP4_TEST_SLOW_SEEK;
+    }
+    assert.equal(sha256File(o3), sha256File(o1), 'View Transitions must not depend on how fast the next frame is requested');
     const cleanPx = probeRgbAtTime(o1, 1.5, 640, 360, 70, 50);
     const endCardPx = probeRgbAtTime(o1, 1.5, 640, 360, 520, 190);
     assert.ok(cleanPx[1] > 160 && cleanPx[0] < 100, `document.getAnimations() leaked internal #__mk pseudo: indicator rgb(${cleanPx.join(',')})`);
