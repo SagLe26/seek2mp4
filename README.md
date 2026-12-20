@@ -49,7 +49,7 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Machine | Backend (picked automatically) | Speed |
 | --- | --- | --- |
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 5x Playwright without blur, 14.5x with 8-subframe blur |
-| Windows 10/11, Intel GPU | GPU: D3D11 → Direct QuickSync (the driver's Media Foundation encoder), frames never leave the GPU | Intel HD Graphics 630 (a 2017 iGPU): 3.3x Playwright without blur, 4.2x with 8-subframe blur ([details](docs/benchmarks.md#current-numbers-windows-with-an-intel-igpu-no-nvidia)). Newer Intel GPUs not measured yet |
+| Windows 10/11, Intel GPU | GPU: D3D11 → Direct QuickSync (the driver's Media Foundation encoder), frames never leave the GPU | Intel HD Graphics 630 (a 2017 iGPU): 3.9x Playwright without blur, 4.5x with 8-subframe blur ([details](docs/benchmarks.md#current-numbers-windows-with-an-intel-igpu-no-nvidia)). Newer Intel GPUs not measured yet |
 | Windows 10/11, AMD GPU | GPU capture, encode through ffmpeg (AMF, else libx264); `SEEK2MP4_MF=1` tries the direct path | Not measured yet |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
