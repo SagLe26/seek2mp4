@@ -2,6 +2,14 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.4 - 2026-12-20
+
+Faster QuickSync encoding, first numbers for an Intel iGPU, and a trust warning for agents.
+
+- **QuickSync (Intel) renders faster.** Each `h264_qsv` ffmpeg process takes about 375 ms to start, and at every segment boundary capture waited for the previous segment's ffmpeg to take its last frames. The next segment's ffmpeg now starts while the previous one finishes. Intel HD Graphics 630 (i3-7100T), 1 worker: `dom-motion` 1080x1920@60 12 s 12.4 → 11.3 s, 6 s 6.5 → 5.9 s; canvas reel 15 s 29.5 → 28.5 s. Same bytes as 0.2.3. While two processes overlap, frame data waiting for ffmpeg is capped at 256 MB (`SEEK2MP4_YUV_BACKLOG_MB`): peak memory 772 MB, against 831 MB in 0.2.3. `SEEK2MP4_FF_OVERLAP=0` restores the old behaviour; libx264, AMF and NVENC through ffmpeg are unchanged unless that variable is set.
+- **Skill (`seek2mp4 skill`):** Intel and AMD are no longer described as "several times slower": it gives the HD 630 numbers and says AMD is untested. It also notes that over SSH (Windows session 0) Chromium may not reach the GPU, that the frozen-frame check does not run yet with Direct NVENC, and that agents should render only pages the user gave them or wrote for them, because pages run without Chromium's sandbox.
+- **Docs:** `SECURITY.md`; issue forms that ask for `seek2mp4 setup --json`; a README warning about untrusted pages; numbers for Windows with an Intel iGPU (HD 630: 1.7x faster than Playwright screenshots without blur, 2.8x with 8-subframe blur) and its byte repeatability; paths that are not measured yet (Intel/AMD before this release, GPUs with several NVENC engines) are marked as such.
+
 ## 0.2.3 - 2026-12-19
 
 Faster 8-subframe blur on short clips, WebGL on macOS, and a determinism fix.
