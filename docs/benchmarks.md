@@ -137,6 +137,8 @@ The QP default chosen on the RTX 3060 Laptop still holds on this Blackwell GPU: 
 
 Measured on December 20, 2026 with seek2mp4 0.2.3 installed the way a new user would (`npx -y seek2mp4 setup`, then `winget install --id Gyan.FFmpeg -e` as setup suggested): Intel Core i3-7100T (2 cores, 4 threads, 2017), Intel HD Graphics 630 (driver 31.0.101.2135), 12 GB RAM, Windows 11 Pro (build 26200), Balanced power plan, Node.js 24.21, ffmpeg 9.1 (gyan.dev full build). The machine was otherwise idle. Renders ran in the logged-on desktop session; over SSH they cannot reach the GPU ([below](#over-ssh-or-as-a-service)). This is one old, low-end iGPU; newer Intel GPUs and AMD GPUs have not been measured.
 
+The numbers below are 0.2.3. On `main` since then, QuickSync starts the next segment's ffmpeg while the previous one finishes its last frames, which made `dom-motion` 12 s 8.5% faster on this machine (12.4 → 11.3 s, 1 worker; [round 56](PERFORMANCE-RESEARCH.md)).
+
 Setup found QuickSync (`h264_qsv`) and picked it, rendered its self-test in 2.37 s, and chose 1 worker on this 2-core CPU (`--workers 2` was slower: 9.14 s against 8.23 s on `dom-motion` 6 s).
 
 Canvas reel (`seek2mp4 bench`, 15 s 1080p60), cold, 3 runs:

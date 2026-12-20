@@ -1464,6 +1464,71 @@ Không blur và `--nvof` cho cùng SHA-256 với 0.2.2. README, biểu đồ và
 
 **Đã làm:** ghi giới hạn vào [determinism](pages.md#determinism) và FAQ của README, bỏ câu "the same bytes with 1 or 4 workers" khỏi chú thích video intro. **Chưa sửa.**
 
+### Vòng 56 — Windows + Intel iGPU (HD 630): ranh giới segment trên đường ffmpeg; chồng ffmpeg cho QuickSync (`dom-motion` 12 s −8,5%)
+
+**Máy và cách đo.** i3-7100T (2 nhân / 4 luồng, 3,4 GHz cố định, không turbo), Intel HD Graphics 630, 12 GB RAM, Windows 11, ffmpeg 9.1 (gyan.dev), `main` ở `2a2aafc` (0.2.3 + docs). Điều khiển qua SSH; render chạy trong session 1 (desktop đang đăng nhập) bằng scheduled task, vì ở session 0 Chromium không thấy GPU. Bộ đếm `logman` (CPU theo process, GPU Engine theo pid/engine, Private Bytes) ghi song song, ánh xạ PID sang loại process Electron bằng dòng lệnh. Trang `dom-motion` 1080x1920@60, mặc định của máy này: `h264_qsv` (`-preset medium -global_quality 14 -look_ahead 0 -bf 0`), 1 worker, segment 2 s.
+
+**Bước 1–3: nghi ngờ "QSV là trần" và đo trước khi sửa.**
+
+| Đo | Kết quả |
+| --- | --- |
+| Máy rảnh | GPU ~0%, CPU 7%, tần số 100% |
+| `dom-motion` 12 s mặc định (6 segment) | 12,63 / 13,11 s; mỗi segment: capture 1,06–1,16 s (~9 ms/frame), overhead 0,7–1,0 s, drain 1,0–1,4 s. CPU 76–82% của 4 luồng, GPU 3D 47–58%, ffmpeg 3D 10% + VideoDecode 5%. Không khối nào bão hoà |
+| Cùng clip, segment 4 s / 12 s (1 segment) | 10,98 / 11,06 s và 10,22 / 10,36 s: **−19%** khi bỏ hết ranh giới, ~0,5 s mỗi ranh giới |
+| Encode riêng từ file (360 frame, máy rảnh) | QSV medium 97–111 fps; đầu vào nv12 100–103 fps; `veryfast` 96–97 fps |
+| Chi phí cố định mỗi process ffmpeg (1 / 30 / 120 frame) | QSV 380 / 563 / 1.090 ms → **~375 ms khởi tạo** + 6,0 ms/frame; x264 medium ~95 ms + 32,6 ms/frame; `ffmpeg -version` 40 ms |
+| Điểm đo tạm trong `worker.cjs` | begin + reset + warm 20–40 ms; capture 1,08–1,17 s; `finishAsyncDrain` chờ ring rỗng **730–850 ms** mỗi segment |
+
+Trong ống, ffmpeg chỉ ăn ~63 fps, trong khi encode riêng được ~100 fps. Capture (~110 fps) chạy trước nên backlog dồn lại; ở mỗi ranh giới, capture đứng chờ ffmpeg cũ ăn hết backlog, rồi ffmpeg mới mất ~375 ms khởi tạo trước khi nhận frame.
+
+**Bước 4: phân loại giả thuyết.**
+
+| Giả thuyết | Đo | Kết luận |
+| --- | --- | --- |
+| Phần cứng/preset QSV là trần | Encode riêng 97–111 fps, `veryfast` không nhanh hơn | Bác bỏ |
+| Cờ khởi tạo QSV rút được ~375 ms | `async_depth 1` cùng init, chậm hơn mỗi frame; `hwupload` dxva2 340 ms; d3d11va lỗi `Could not create the texture (80070057)`; `low_power=1` treo | Bác bỏ: init là cố hữu |
+| Chỉ cần spawn ffmpeg mới sớm (chờ process cũ thoát là chỗ tốn) | Spawn song song: 12,40 / 12,31 so với 13,32 / 12,46 s | Bác bỏ: chỗ chặn là capture chờ backlog của ffmpeg cũ |
+| Nhiều lệnh ghi pipe cùng lúc (`SEEK2MP4_PIPE_INFLIGHT`, code tạm) | 1: 12,36 / 12,29 s; 4: 12,27 / 12,42 s | Bác bỏ, đã gỡ code |
+| 2 worker dùng phần CPU còn trống | 13,99 s (CPU 95%) so với 12,64 s | Bác bỏ: máy 2 nhân đã gần bão hoà |
+| Đọc về NV12 (bỏ swscale trong ffmpeg) | swscale yuv420p → nv12: 0,14–0,34 s user + 0,16 s kernel cho 360 frame, ~1 ms/frame trên ~51 ms CPU/frame của cả ống | Đã ổn: tối đa ~2%, không đáng build lại addon |
+| **Capture chờ ffmpeg cũ ở mỗi ranh giới** | 730–850 ms mỗi segment; bỏ hết ranh giới nhanh 19% | **Mỏ vàng** |
+
+**Bước 5: sửa (`electron/native-acc.cjs`, `electron/worker.cjs`).** Mỗi process ffmpeg có một "làn" ghi riêng (ring YUV chỉ ghi vào stdin của chính nó, dùng chung pool buffer). Hết segment, frame còn lại được giao cho làn cũ và hàm trả về ngay; segment sau spawn ffmpeg mới (khởi tạo trong lúc ffmpeg cũ ăn nốt backlog) và capture tiếp vào làn mới. `SEEK2MP4_FF_OVERLAP=<n>` là số ffmpeg cũ còn được chạy; mặc định 1 với `h264_qsv` và 0 với encoder khác, còn `h264_nvenc` luôn là 0 (driver NVIDIA consumer giới hạn số phiên NVENC). Khi chồng bật, backlog không còn bị ranh giới chặn: main lên ~830 MB trên clip 12 s. Vì vậy thêm trần `SEEK2MP4_YUV_BACKLOG_MB` (mặc định 256 MB, ~86 frame 1080x1920): vượt trần thì worker giữ ack của frame kế tiếp (`whenBacklogRoom`) cho tới khi ffmpeg lấy bớt. Trần chỉ bật khi chồng bật, nên đường x264, AMF, CPU backend và NVENC giữ nguyên hành vi cũ.
+
+Lỗi gặp khi làm: bản đầu lấy `proc = ff` trước khi process của segment được spawn (spawn bị hoãn khi ffmpeg cũ chưa xong), nên process thật không được theo dõi và segment sau báo `invariant violation: attempted concurrent ffmpeg spawn (live=1, draining=0)` với `SEEK2MP4_FF_OVERLAP=0`. Sửa: gắn process vào làn lúc spawn, và chờ spawn (`lane.spawned`) trước khi đóng input. Làn chỉ chờ spawn khi segment có tham số ffmpeg, nên segment không có ffmpeg vẫn bỏ frame như trước, không treo.
+
+**Bước 6: kiểm chứng.**
+
+- **SHA-256**, `dom-motion` 6 s với `SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization`: QSV `631B1DAEF79C` 8/8 lần (chồng / không chồng × 1 / 2 worker). x264 `F7B8804DB24B`: đường cũ 13/14 lần, chồng (`SEEK2MP4_FF_OVERLAP=1`) 18/20 lần.
+- **Các lần lệch có sẵn từ trước, không do thay đổi này.** Lần lệch của đường cũ khác ở frame 146–239: từ giữa segment 1 tới keyframe kế tiếp. Một lần lệch khi chồng khác ở frame 0–119; I-frame 0 lệch 54,9 dB PSNR, ±1 mức xám rải khắp ảnh. Số frame và keyframe trùng nhau. Dither (`PackParams`) chỉ phụ thuộc `ditherSeed` cố định, không theo chỉ số frame, nên lệch nằm ở chính ảnh BGRA Chromium trả về: thỉnh thoảng một frame khác ±1, rồi x264 lan sai khác qua các P-frame tới hết GOP. Với GPU raster (mặc định) trên HD 630 thì hầu như lần nào cũng khác: 10 lần, 9 file khác nhau, ở cả hai đường. Có thể cùng gốc với các test so byte thỉnh thoảng fail trên CI; chưa kiểm chứng.
+- **Bộ nhớ đỉnh** (tổng các process seek2mp4, `dom-motion` 12 s QSV): đường cũ 831 MB (main 473); chồng không trần 1.378 MB (main 828); chồng + trần 256 MB **772 MB** (main 387). x264 với chồng: 1.534–1.975 MB so với 1.155 MB, vì mỗi process x264 ~477 MB. Đây là lý do không bật mặc định cho x264.
+- `npm test` trên RTX 3060 Laptop và trên máy Intel: xem cuối vòng.
+
+**Bước 7: đo lại (A/B xen kẽ, 1 worker, QSV mặc định).**
+
+| Clip | Đường cũ | Chồng ffmpeg | Đổi |
+| --- | --- | --- | --- |
+| `dom-motion` 12 s (6 segment), máy sạch | 12,38 / 12,43 s | 11,35 / 11,34 s | **−8,5%** |
+| Cùng clip, lúc kernel bận (xem dưới) | 14,80 / 14,13 / 14,63 s | 13,77 / 13,44 / 13,13 s | −7% |
+| `dom-motion` 6 s (3 segment) | 6,55 / 6,53 s | 5,92 / 5,96 s | −9% |
+| `motion-reel` 15 s 1080p (8 segment) | 29,49 / 29,57 s | 28,37 / 28,58 s | −3,5% |
+| `dom-motion` 2 s `--subframes 8` (1 segment) | 9,51 / 9,46 s | 9,38 / 9,48 s | 0 (không có ranh giới) |
+| Fixture `r41-async-raf-turn` 2 s 640x360, segment 1 s (5 lần mỗi bên) | 1,70–1,71 s | 1,39–1,47 s | −16 đến −18% |
+
+Dòng 6 s, reel và blur đo trước khi có trần backlog. Chồng 2 ffmpeg cũ (`SEEK2MP4_FF_OVERLAP=2`) không nhanh hơn 1 (11,27 / 11,76 s). x264 với chồng nhanh hơn (6 s: 16,5 → 13,8–15,2 s), nhưng tốn gấp đôi bộ nhớ ffmpeg và chưa A/B sạch nên để tuỳ chọn.
+
+**Bước 8: phản biện kết luận mới.**
+
+- Đây chưa phải trần của máy. Khi chồng bật, wall ≈ 720 frame / 63 fps, tức thông lượng của ffmpeg trong ống. CPU 80–82% của 4 luồng trên 2 nhân vật lý (hyper-threading) là gần bão hoà. Theo process (tính bằng % một luồng): gpu-process ~60, main ~48 (readback + ghi pipe), ffmpeg ~45, renderer ~40, kernel `System` ~18. Bước lớn tiếp theo là encode zero-copy trên GPU, bỏ readback, pipe và ffmpeg: ước ~110% một luồng trên ~324%.
+- Chồng ffmpeg mới lấy lại được khoảng một nửa của mức −19% khi bỏ hẳn ranh giới. Phần còn lại là capture bị trần backlog chặn khi encoder chậm hơn. Trần 256 MB có thể đang tốn tốc độ: trước khi có trần, chồng cho −14% (10,87–10,92 so với 12,56–12,79 s), nhưng hai đợt đo khác nhau và A/B 256 / 4.096 MB bị nhiễu, nên chưa kết luận.
+- **Kernel bận theo đợt.** Có những đợt process `System` ăn 50–117% một luồng suốt lúc render (bình thường 14–26%), và render chậm từ 20% tới 2–3 lần (một lần `dom-motion` 12 s mất 35,5 s). Đợt này bắt đầu cùng lúc render và hết khi máy rảnh. Chưa quy được về driver nào: thread của `System` cần SeDebugPrivilege (`Process.EnterDebugMode()`), địa chỉ bắt đầu thread trong bộ đếm `\Thread(*)` bị cắt còn 32 bit, và máy không có WPA/xperf. Một process PowerShell lạ trong session 0 (`-Command -`, ~53% một luồng) cũng làm nhiễu vài đợt đo; đã kill, vẫn chưa rõ ai chạy nó. Mọi so sánh trong vòng này đều là A/B xen kẽ trong cùng đợt.
+- Mỗi frame capture chậm hơn một chút vì chạy cùng lúc với ffmpeg cũ đang kết thúc: trên fixture 640x360, frame p50 2,5–2,6 ms so với 2,3–2,5 ms (wall vẫn giảm 16–18%).
+- Chỉ đo trên một máy 2 nhân với iGPU đời 2017. Trên CPU 4 nhân trở lên, phần chờ ranh giới có thể lộ rõ hơn (capture nhanh hơn) hoặc bị che (encoder nhanh hơn). AMF chưa đo.
+
+**`npm test`.** RTX 3060 Laptop (đường NVENC; test x264 và CPU backend đi qua code làn mới với chồng tắt): 190 pass, 0 fail, 2 skip. Máy Intel: 174 pass, 2 fail, 16 skip.
+- `virtual-time: warm renderer re-renders ... byte-identically` (`cannot rewind from step 88 to 86`): chạy lại 6/6 pass, 3 lần chồng và 3 lần không chồng. Test chập chờn, không do thay đổi này.
+- `sameRafTurn ... frame p50 < 2,4 ms`: chồng ffmpeg làm p50 tăng ~0,2 ms (xem bước 8), nên test fail 3/3 khi chồng bật. Test đo thời gian phía trang, nên giờ nó tự đặt `SEEK2MP4_FF_OVERLAP=0`. Nhưng trên máy 2 nhân này, ngay cả hành vi 0.2.3 cũng sát ngưỡng (2,3–2,5 ms; ngưỡng được hiệu chỉnh trên NVENC: 1,5 ms khi đã sửa, 3,2 ms khi hồi quy), nên vẫn có thể fail ở đó: 2/3 lần sau khi đặt biến. Chưa đổi ngưỡng.
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1546,6 +1611,12 @@ Không blur và `--nvof` cho cùng SHA-256 với 0.2.2. README, biểu đồ và
 | Tách lớp grain thành layer riêng (`will-change`) sẽ rẻ hơn | Chậm hơn 18%: blend multiply chuyển sang Viz phần mềm | 52 |
 | Frame WebGL trống trong chế độ GL đầy đủ là do `paintRate` / `preserveDrawingBuffer` / số frame in-flight | Vẫn còn ở paintRate 360/240/120, với `preserveDrawingBuffer`, và với `MAX_IN_FLIGHT=1` (còn 1–2 frame) | 51 |
 | Có GPU NVIDIA thì compositor GPU luôn có lợi | Nhanh hơn nhưng mất tất định; compositor phần mềm + WebGL GPU chậm hơn SwiftShader ở trang không WebGL | 51 |
+| Trên Intel HD 630, phần cứng/preset QuickSync là trần | Encode riêng từ file 97–111 fps (`veryfast` 96–97 fps), cả ống chỉ ~63 fps | 56 |
+| Cờ khởi tạo QSV bớt được ~375 ms mỗi process ffmpeg | `async_depth 1`, `hwupload` dxva2/d3d11va, `low_power=1`: không nhanh hơn, lỗi hoặc treo | 56 |
+| Ranh giới segment trên đường ffmpeg tốn vì chờ process cũ thoát | Spawn ffmpeg mới sớm chỉ được 12,40 / 12,31 so với 13,32 / 12,46 s; chỗ tốn là capture chờ backlog của ffmpeg cũ (730–850 ms) | 56 |
+| Nhiều lệnh ghi pipe cùng lúc giúp ffmpeg không phải chờ event loop | 1 và 4 lệnh: 12,36 / 12,29 so với 12,27 / 12,42 s | 56 |
+| 2 worker tận dụng CPU còn trống trên máy 2 nhân (i3-7100T) | 13,99 so với 12,64 s, CPU 95% | 56 |
+| Đọc về NV12 để bỏ swscale trong ffmpeg đáng làm | swscale ~1 ms CPU/frame trên ~51 ms của cả ống: tối đa ~2% | 56 |
 
 ## 6. Các thay đổi không làm nhanh hơn
 
@@ -1602,6 +1673,12 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | `reel15 w=2` | 130% | 97% | 71% |
 | `dom2 sub=8 w=1` | 79% | 117% | 61% |
 
+### 7.4. Windows + Intel iGPU (i3-7100T, HD Graphics 630; vòng 56)
+
+| Workload | Khối bị chặn | Mức đạt | Muốn nhanh hơn |
+| --- | --- | --- | --- |
+| `dom-motion` 12 s 1080x1920, QSV, 1 worker | CPU (2 nhân / 4 luồng, 80–82%) và thông lượng ffmpeg trong ống | 63 fps (11,3 s); encode riêng 97–111 fps | Encode zero-copy trên GPU: bỏ readback (main ~48% một luồng), pipe (`System` ~18%) và ffmpeg (~45%) |
+
 ---
 
 ## 8. Việc còn bỏ ngỏ
@@ -1615,7 +1692,11 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | H.265/HEVC output | File nhỏ hơn ở cùng chất lượng; cần muxer `hvcC` và đo tốc độ NVENC HEVC | Dung lượng |
 | Vá Electron/Chromium để mở `SendExternalBeginFrame` / `beginFrame` đồng bộ cho OSR `useSharedTexture` | Bỏ được nhịp BeginFrame rỗng và marker hack | ~30% một nhân CPU; bỏ jitter ở `sub=8` |
 | Benchmark trên GPU nhiều NVENC (4070 Ti/4080/4090/5070 Ti/5080/5090) | Engine đã tự chia tải nhiều NVENC nhưng chưa đo trên máy thật | Không blur: gần ×2–×3 |
-| Benchmark QSV/AMF | Đã có code, máy hiện tại không có phần cứng | — |
+| Benchmark AMF; QSV trên iGPU mới hơn | QSV mới đo trên HD 630 (vòng 56) | Biết chồng ffmpeg và trần backlog có hợp với máy khác không |
+| Encode zero-copy cho Intel/AMD (Media Foundation H.264 MFT hoặc oneVPL nhận texture D3D11 NV12, giống Direct NVENC) | Trên HD 630, readback + pipe + ffmpeg tốn ~110% một luồng trên ~324% CPU của cả ống (vòng 56); addon đã có shader NV12 và Media Foundation (giải mã) | ~25–30% trên máy 2 nhân; byte khác đường ffmpeg QSV. Dự án lớn |
+| Đợt kernel (`System`) ăn 50–117% một luồng khi render trên HD 630 | Render chậm 20% tới 2–3× theo đợt; chưa quy được về driver (vòng 56) | Cần WPR + WPA (hoặc xperf) trên máy đó |
+| Giá của trần backlog 256 MB khi chồng ffmpeg | Không trần: −14%, có trần: −8,5%, nhưng ở hai đợt đo khác nhau; A/B 256 / 4.096 MB bị nhiễu (vòng 56) | Có thể thêm vài % trên QSV; đổi lại tốn bộ nhớ |
+| Capture không lặp lại byte trên HD 630 | Software raster: 3/45 lần lệch ±1 mức xám từ một frame tới hết GOP; GPU raster: gần như lần nào cũng khác (vòng 56) | Tất định; có thể cùng gốc với các test so byte thỉnh thoảng fail trên CI |
 | Đọc SHM không copy (external Buffer trỏ vào view) | Vòng 18 đã bỏ việc mở/map lại SHM mỗi chunk; vẫn còn 1 copy mỗi chunk | Live mux còn ~20–30 ms; phải xử lý vòng đời SHM theo GC |
 | Nối SHM cuốn chiếu cho worker đuôi | Video dài (phút–giờ) vượt 512 MB phải spill ra đĩa (ghi 2 lần) | Video dài |
 | Chia segment theo vị trí keyframe của video nguồn | `auto` chia đều (vòng 18) làm `motion-reel` chậm 32 ms vì cắt giữa GOP; cần cắt gần điểm chia đều nhưng ngay sau keyframe | ~2–5% trên trang có video |
@@ -1694,6 +1775,8 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 | `SEEK2MP4_ASYNC_GPU=0\|1`, `SEEK2MP4_ASYNC_PAINT` | Bật/tắt `gpuThread` / paint bất đồng bộ |
 | `SEEK2MP4_NATIVE_VIDEO=0\|1` | Giải mã `<video>` bằng NVDEC native hay WebCodecs |
 | `SEEK2MP4_MUX=ffmpeg\|memory` | Ép đường mux cũ |
+| `SEEK2MP4_FF_OVERLAP=<n>` | Số ffmpeg của segment trước còn được chạy khi segment mới bắt đầu (mặc định 1 với `h264_qsv`, 0 với encoder khác; `h264_nvenc` luôn 0) |
+| `SEEK2MP4_YUV_BACKLOG_MB` | Trần bộ đệm frame đọc về đang chờ ffmpeg khi chồng ffmpeg bật (mặc định 256) |
 | `SEEK2MP4_MUX_RAM_MB` | Ngưỡng RAM trước khi spill SHM ra đĩa (mặc định 512) |
 | `SEEK2MP4_CMAF_SEGMENT_SHM` | 1 SHM cho cả segment ở live fMP4 |
 | `SEEK2MP4_MULTI_PROCESS=0\|1` | Ép shared-host (`0`) hoặc multi-process (`1`); mặc định multi-process khi `workers >= 2` |
