@@ -269,6 +269,26 @@ describe('chromiumArgsFor', () => {
     assert.ok(g.includes('--enable-gpu-rasterization'));
   });
 
+  it('turns GPU rasterization off on Intel GPUs unless SEEK2MP4_GPU_RASTER says otherwise', () => {
+    const prev = process.env.SEEK2MP4_GPU_RASTER;
+    delete process.env.SEEK2MP4_GPU_RASTER;
+    try {
+      const intel = chromiumArgsFor({}, 'gpu', 'win32', 'Intel(R) HD Graphics 630');
+      assert.ok(intel.includes('--disable-gpu-rasterization'));
+      assert.ok(!intel.includes('--enable-gpu-rasterization'));
+      const nv = chromiumArgsFor({}, 'gpu', 'win32', 'NVIDIA GeForce RTX 3060 Laptop GPU');
+      assert.ok(nv.includes('--enable-gpu-rasterization'));
+      assert.ok(!nv.includes('--disable-gpu-rasterization'));
+      assert.ok(chromiumArgsFor({ graphite: true }, 'gpu', 'win32', 'Intel(R) UHD Graphics').includes('--enable-gpu-rasterization'));
+      process.env.SEEK2MP4_GPU_RASTER = '1';
+      assert.ok(chromiumArgsFor({}, 'gpu', 'win32', 'Intel(R) HD Graphics 630').includes('--enable-gpu-rasterization'));
+      process.env.SEEK2MP4_GPU_RASTER = '0';
+      assert.ok(chromiumArgsFor({}, 'gpu', 'win32', 'NVIDIA GeForce RTX 5060').includes('--disable-gpu-rasterization'));
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_GPU_RASTER; else process.env.SEEK2MP4_GPU_RASTER = prev;
+    }
+  });
+
   it('uses software compositing with SwiftShader WebGL on the CPU backend', () => {
     const c = chromiumArgsFor({ graphite: true }, 'cpu', 'linux');
     assert.ok(c.includes('--use-angle=swiftshader-webgl'));

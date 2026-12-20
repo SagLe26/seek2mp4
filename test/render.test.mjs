@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
+import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
 import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
 
 // The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
@@ -21,6 +21,8 @@ const GPU_ONLY = 'needs the Windows Direct3D 11 GPU backend (running on the port
 const harnessElectronArgs = () => (resolveBackend() === 'cpu' ? [...electronLaunchArgs('cpu'), ...cpuBackendArgs()] : []);
 import { packageVersion } from '../dist/setup.js';
 
+// The encoder that writes the MP4 itself from VRAM on this machine, or null.
+const directEncoderOf = (caps) => (caps.nvencAvailable ? 'nvenc' : nativeMfEncoder(caps));
 const W = 540;
 const H = 960;
 const FPS = 30;
@@ -696,14 +698,18 @@ describe('seek2mp4 render integration', () => {
     const outNativeNvenc = path.join(tmpDir, 'parity-native-nvenc.mp4');
     const prevBackend = process.env.SEEK2MP4_BACKEND;
     const prevNvenc = process.env.SEEK2MP4_NVENC;
+    const prevMf = process.env.SEEK2MP4_MF;
     try {
       process.env.SEEK2MP4_BACKEND = 'webgl';
       delete process.env.SEEK2MP4_NVENC;
       const rWebgl = await render({ entry: indexHtml, output: outWebgl, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
+      // Native capture, encoded through ffmpeg like the WebGL2 render: no Direct NVENC, no Direct QuickSync.
       process.env.SEEK2MP4_BACKEND = 'native';
       process.env.SEEK2MP4_NVENC = 'ffmpeg';
+      process.env.SEEK2MP4_MF = '0';
       const rNativeYuv = await render({ entry: indexHtml, output: outNativeYuv, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
       delete process.env.SEEK2MP4_NVENC;
+      if (prevMf === undefined) delete process.env.SEEK2MP4_MF; else process.env.SEEK2MP4_MF = prevMf;
       const rNativeNvenc = await render({ entry: indexHtml, output: outNativeNvenc, width: W, height: H, fps: FPS, duration: 1, subframes: 8, workers: 1 });
       assert.equal(rWebgl.frames, 30);
       assert.equal(rNativeYuv.frames, 30);
@@ -715,6 +721,7 @@ describe('seek2mp4 render integration', () => {
     } finally {
       if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
       if (prevNvenc === undefined) delete process.env.SEEK2MP4_NVENC; else process.env.SEEK2MP4_NVENC = prevNvenc;
+      if (prevMf === undefined) delete process.env.SEEK2MP4_MF; else process.env.SEEK2MP4_MF = prevMf;
     }
   });
 
@@ -778,9 +785,9 @@ describe('seek2mp4 render integration', () => {
   });
 
   it('muxes Direct NVENC output natively (+faststart, zero-ffmpeg) with bit-for-bit decoded parity vs ffmpeg', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const outNative = path.join(tmpDir, 'mux-native.mp4');
@@ -789,8 +796,8 @@ describe('seek2mp4 render integration', () => {
     try {
       delete process.env.SEEK2MP4_MUX;
       const outDirectW1 = path.join(tmpDir, 'mux-direct-w1.mp4');
-      const rNatW1 = await render({ entry: indexHtml, output: outDirectW1, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 1, encoder: 'nvenc' });
-      const rNat = await render({ entry: indexHtml, output: outNative, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+      const rNatW1 = await render({ entry: indexHtml, output: outDirectW1, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 1, encoder: enc });
+      const rNat = await render({ entry: indexHtml, output: outNative, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: enc });
       assert.equal(rNatW1.muxer, 'direct-stream');
       assert.equal(rNat.muxer, 'direct-stream');
       assert.equal(rNat.frames, 60);
@@ -810,7 +817,7 @@ describe('seek2mp4 render integration', () => {
       assert.equal(boxes[boxes.length - 1], 'mdat');
 
       process.env.SEEK2MP4_MUX = 'ffmpeg';
-      const rFf = await render({ entry: indexHtml, output: outFfmpeg, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+      const rFf = await render({ entry: indexHtml, output: outFfmpeg, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: enc });
       assert.equal(rFf.muxer, 'ffmpeg');
 
       const dNat = decodeRgbFrames(outNative, W, H);
@@ -872,14 +879,14 @@ describe('seek2mp4 render integration', () => {
   });
 
   it('renders deterministically with NVENC preset "fast"', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const out1 = path.join(tmpDir, 'preset-fast-w1.mp4');
     const out2 = path.join(tmpDir, 'preset-fast-w2.mp4');
-    const base = { entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, encoder: 'nvenc', preset: 'fast' };
+    const base = { entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, encoder: enc, preset: 'fast' };
     const r1 = await render({ ...base, output: out1, workers: 1 });
     const r2 = await render({ ...base, output: out2, workers: 2 });
     assert.equal(r1.frames, 60);
@@ -887,9 +894,9 @@ describe('seek2mp4 render integration', () => {
   });
 
   it('streams live Fragmented MP4 via renderStream(), warm renderer.renderStream(), and CLI -o - with bit-for-bit decoded parity', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const outClassic = path.join(tmpDir, 'stream-classic.mp4');
@@ -897,11 +904,11 @@ describe('seek2mp4 render integration', () => {
     const outWarmFmp4 = path.join(tmpDir, 'stream-warm.fmp4');
     const outStdoutFmp4 = path.join(tmpDir, 'stream-stdout.fmp4');
 
-    await render({ entry: indexHtml, output: outClassic, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+    await render({ entry: indexHtml, output: outClassic, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: enc });
 
     // 1. Cold renderStream()
     const chunks = [];
-    const { stream, done } = renderStream({ entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc' });
+    const { stream, done } = renderStream({ entry: indexHtml, width: W, height: H, fps: FPS, duration: 2, segmentSeconds: 1, workers: 2, encoder: enc });
     stream.on('data', (c) => chunks.push(c));
     const endP = new Promise((res, rej) => { stream.once('end', res); stream.once('error', rej); });
     const [sRes] = await Promise.all([done, endP]);
@@ -923,7 +930,7 @@ describe('seek2mp4 render integration', () => {
     assert.deepEqual(fboxes, ['ftyp', 'moov', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat', 'moof', 'mdat']);
 
     // 2. Warm renderer.renderStream() must match cold renderStream() byte-for-byte
-    const renderer = await createRenderer({ entry: indexHtml, width: W, height: H, fps: FPS, workers: 2, encoder: 'nvenc' });
+    const renderer = await createRenderer({ entry: indexHtml, width: W, height: H, fps: FPS, workers: 2, encoder: enc });
     try {
       const wChunks = [];
       const ws = renderer.renderStream({ duration: 2, segmentSeconds: 1 });
@@ -954,9 +961,9 @@ describe('seek2mp4 render integration', () => {
   });
 
   it('streams CMAF chunks as offset slices of one per-segment SHM (chunkFrames 8 and 15) byte-identically, releasing every segment SHM after done', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -964,7 +971,7 @@ describe('seek2mp4 render integration', () => {
     const RW = 960, RH = 540;
     // ~15-25 KB per 540p frame -> 8-frame chunks land at SHM offsets well past 64 KB and not granularity-aligned,
     // exercising readShmBuffer(name, bytes, offset) view alignment to dwAllocationGranularity.
-    const base = { entry: reelHtml, width: RW, height: RH, fps: 60, duration: 2, segmentSeconds: 1, workers: 2, encoder: 'nvenc', preset: 'fast' };
+    const base = { entry: reelHtml, width: RW, height: RH, fps: 60, duration: 2, segmentSeconds: 1, workers: 2, encoder: enc, preset: 'fast' };
     const outClassic = path.join(tmpDir, 'cmaf-slice-classic.mp4');
     await render({ ...base, output: outClassic });
     const dClassic = decodeRgbFrames(outClassic, RW, RH);
@@ -1017,7 +1024,7 @@ describe('seek2mp4 render integration', () => {
     // Warm renderer: the per-segment SHM must exist while streaming (proves the slice path is live) and be released after done.
     const addon = createRequire(import.meta.url)(path.join(repoRoot, 'native', 'seek2mp4_gpu.node'));
     const shmExists = (name) => { try { addon.readShmBuffer(name, 1); return true; } catch { return false; } };
-    const renderer = await createRenderer({ entry: reelHtml, width: RW, height: RH, fps: 60, workers: 2, encoder: 'nvenc', preset: 'fast' });
+    const renderer = await createRenderer({ entry: reelHtml, width: RW, height: RH, fps: 60, workers: 2, encoder: enc, preset: 'fast' });
     const origRandomBytes = crypto.randomBytes;
     const tag = Buffer.alloc(6, 0x5a);
     const prefix = `Local\\seek2mp4-shm-${process.pid}-${tag.toString('hex')}`;
@@ -1132,9 +1139,9 @@ window.seek(0);
   });
 
   it('preserves exact frame-by-frame video alignment with zero duplicate/skip frames on motion-reel across segment boundaries', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'video.html');
@@ -1144,16 +1151,16 @@ window.seek(0);
     const res = await render({
       entry: reelHtml, output: outMp4,
       width: 1920, height: 1080, fps: 60, duration: 4, segmentSeconds: 2,
-      workers: 2, encoder: 'nvenc', preset: 'fast'
+      workers: 2, encoder: enc, preset: 'fast'
     });
     assert.equal(res.frames, 240);
     assertReelVideoAlignment(outMp4, 240);
   });
 
   it('skips NV12 uploads of keyframe-rewind GOP frames yet stays frame-accurate and byte-identical when segments start mid-GOP', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const reelHtml = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'video.html');
@@ -1162,7 +1169,7 @@ window.seek(0);
     // 4.0 s IDR when picked up by the segment-0 worker; workers=1 walks the video continuously with no rewind.
     const base = {
       entry: reelHtml, width: 1920, height: 1080, fps: 60, duration: 6, segmentSeconds: 1.5,
-      encoder: 'nvenc', preset: 'fast'
+      encoder: enc, preset: 'fast'
     };
     const out1 = path.join(tmpDir, 'reel-midgop-w1.mp4');
     const out3 = path.join(tmpDir, 'reel-midgop-w3.mp4');
@@ -1264,9 +1271,9 @@ window.seek(0);
   });
 
   it('keeps warm renderer and live stream outputs byte-identical across repeated runs (compositor reset symmetry)', async (t) => {
-    const caps = getGpuCapabilities();
-    if (!caps.nvencAvailable) {
-      t.skip('NVIDIA Direct NVENC unavailable on this machine');
+    const enc = directEncoderOf(getGpuCapabilities());
+    if (!enc) {
+      t.skip('No direct encoder (Direct NVENC or Direct QuickSync) on this machine');
       return;
     }
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1277,13 +1284,13 @@ window.seek(0);
     const warm2 = path.join(tmpDir, 'warmdet-reel-w2.mp4');
     const warm3 = path.join(tmpDir, 'warmdet-reel-w3.mp4');
 
-    const baseReel = { entry: reelHtml, width: 1080, height: 1920, fps: 60, duration: 4, segmentSeconds: 2, encoder: 'nvenc', preset: 'fast' };
+    const baseReel = { entry: reelHtml, width: 1080, height: 1920, fps: 60, duration: 4, segmentSeconds: 2, encoder: enc, preset: 'fast' };
     await render({ ...baseReel, output: coldW1, workers: 1 });
     await render({ ...baseReel, output: coldW2, workers: 2 });
     const refHash = sha256File(coldW1);
     assert.equal(sha256File(coldW2), refHash, 'motion-reel cold w=2 must match cold w=1');
 
-    const r = await createRenderer({ entry: reelHtml, width: 1080, height: 1920, fps: 60, workers: 2, encoder: 'nvenc', preset: 'fast' });
+    const r = await createRenderer({ entry: reelHtml, width: 1080, height: 1920, fps: 60, workers: 2, encoder: enc, preset: 'fast' });
     try {
       await r.render({ entry: reelHtml, duration: 4, segmentSeconds: 2, output: warm1 });
       await r.render({ entry: reelHtml, duration: 4, segmentSeconds: 2, output: warm2 });
@@ -1307,13 +1314,13 @@ window.seek(0);
       await r.close();
     }
 
-    if (caps.nvofAvailable) {
+    if (getGpuCapabilities().nvofAvailable) {
       const domHtml = path.join(repoRoot, 'examples', 'dom-motion.html');
       const dCold = path.join(tmpDir, 'warmdet-dom-c.mp4');
       const dW1 = path.join(tmpDir, 'warmdet-dom-w1.mp4');
       const dW2 = path.join(tmpDir, 'warmdet-dom-w2.mp4');
-      await render({ entry: domHtml, output: dCold, width: 720, height: 480, fps: 60, duration: 2, segmentSeconds: 1, workers: 1, blurMode: 'optical-flow', encoder: 'nvenc', preset: 'fast' });
-      const rd = await createRenderer({ entry: domHtml, width: 720, height: 480, fps: 60, workers: 2, blurMode: 'optical-flow', encoder: 'nvenc', preset: 'fast' });
+      await render({ entry: domHtml, output: dCold, width: 720, height: 480, fps: 60, duration: 2, segmentSeconds: 1, workers: 1, blurMode: 'optical-flow', encoder: enc, preset: 'fast' });
+      const rd = await createRenderer({ entry: domHtml, width: 720, height: 480, fps: 60, workers: 2, blurMode: 'optical-flow', encoder: enc, preset: 'fast' });
       try {
         await rd.render({ entry: domHtml, duration: 2, segmentSeconds: 1, output: dW1 });
         await rd.render({ entry: domHtml, duration: 2, segmentSeconds: 1, output: dW2 });
@@ -2838,9 +2845,9 @@ describe('virtual time: a render whose frames never change fails instead of writ
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-still-'));
     try {
       const out = path.join(dir, 'still.mp4');
-      // The still check hashes frames on the ffmpeg encode path; Direct NVENC (Windows + NVIDIA) does
-      // not run it yet, so force libx264 there too (src/pool.ts stillVirtualTimeError).
-      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out, ['--encoder', 'x264']);
+      // Default encoder: the still check runs on every path (hashed on the GPU with Direct NVENC and
+      // Direct QuickSync, as ffmpeg receives the frames elsewhere).
+      const r = cli(path.resolve('test', 'fixtures', 'fx-player-paused.html'), out);
       assert.notEqual(r.status, 0, `expected a failure, got exit ${r.status}: ${r.stdout}`);
       assert.match(r.stderr, /virtual time advanced but the page did not change: all 60 frames are identical/);
       assert.match(r.stderr, /--allow-static/);

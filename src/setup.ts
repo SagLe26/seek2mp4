@@ -20,10 +20,27 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
+
+
+/**
+ * Windows session of this process, or null when unknown. Session 0 holds services and SSH logons:
+ * it has no desktop, and Chromium there may not reach the GPU.
+ */
+function windowsSessionId(): number | null {
+  if (process.platform !== 'win32') return null;
+  try {
+    const r = spawnSync('tasklist', ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const fields = String(r.stdout || '').trim().split('","');
+    const n = Number(String(fields[3] || '').replace(/"/g, ''));
+    return Number.isInteger(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface SetupOptions {
   ffmpegPath?: string;
@@ -186,7 +203,7 @@ export interface SetupFix {
 }
 
 export interface SetupCheck {
-  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'nvof' | 'ffmpeg' | 'self-test';
+  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test';
   status: CheckStatus;
   summary: string;
   detail?: string;
@@ -279,6 +296,8 @@ function isValidCachedGpuCaps(c: unknown): c is GpuCapabilities {
     && typeof o.physicalCores === 'number'
     && typeof o.nvofAvailable === 'boolean'
     && typeof o.nvofApiVersion === 'string'
+    && typeof o.adapterVendorId === 'number'
+    && typeof o.mfEncoder === 'string'
     && Array.isArray(o.gpus)
   );
 }
@@ -473,7 +492,13 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
           ? 'Electron could not start: system libraries are missing'
           : backend === 'cpu' ? 'Electron could not start for the CPU backend' : 'No usable hardware GPU in Electron',
         detail: errorMessage(err)
-          + (backend === 'gpu' ? '\nNo GPU? Set SEEK2MP4_BACKEND=cpu to render on the CPU instead (several times slower).' : ''),
+          + (backend === 'gpu'
+            ? (windowsSessionId() === 0
+              ? '\nThis runs in Windows session 0 (an SSH logon or a service), which has no desktop: Chromium cannot reach the GPU there.'
+                + ' Run setup and renders in the logged-on desktop session (for example through a scheduled task that runs only when the user is logged on),'
+                + ' or set SEEK2MP4_BACKEND=cpu to render on the CPU (several times slower).'
+              : '\nNo GPU? Set SEEK2MP4_BACKEND=cpu to render on the CPU instead (several times slower).')
+            : ''),
         ...(libFix ? { fix: libFix } : {})
       });
     }
@@ -502,8 +527,17 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     checks.push({ id: 'gpu-adapter', status: 'ok', summary: 'Electron renders on the NVIDIA GPU' });
   }
 
+  // Encoder the native engine drives itself (frames stay on the GPU, no ffmpeg): Direct NVENC, or
+  // QuickSync / AMF through the Media Foundation encoder.
+  const mfKind = backend === 'cpu' || caps.nvencAvailable ? null : nativeMfEncoder(caps);
+  const directEncode = backend !== 'cpu' && (caps.nvencAvailable || mfKind !== null);
   if (backend === 'cpu') {
     // Encoding goes through ffmpeg; the ffmpeg check below reports which encoders it has.
+  } else if (mfKind) {
+    checks.push({
+      id: 'encoder', status: 'ok',
+      summary: `Direct ${mfKind === 'qsv' ? 'QuickSync' : 'AMF'} through Media Foundation: ${caps.mfEncoder} (frames stay on the GPU; ffmpeg not needed)`
+    });
   } else if (caps.nvencAvailable) {
     checks.push({ id: 'nvenc', status: 'ok', summary: `Direct NVENC: ${caps.nvencEngines} engine${caps.nvencEngines === 1 ? '' : 's'}` });
     checks.push(caps.nvofAvailable
@@ -512,7 +546,9 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   } else {
     checks.push({
       id: 'nvenc', status: 'warn',
-      summary: 'No NVIDIA NVENC: seek2mp4 falls back to ffmpeg (Intel QSV, AMD AMF or libx264), which is several times slower',
+      summary: 'No direct GPU encoder: encoding goes through ffmpeg (Intel QuickSync, AMD AMF or libx264), which copies every frame'
+        + ' to the CPU and is slower than Direct NVENC or Direct QuickSync. AMD GPUs are not measured yet; SEEK2MP4_MF=1 tries'
+        + ' the direct path through Media Foundation on them',
       detail: nvidiaGpus.length > 0 ? 'An NVIDIA GPU is present: update the NVIDIA driver from https://www.nvidia.com/Download/index.aspx' : undefined
     });
   }
@@ -523,8 +559,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const ffmpegFix: SetupFix = {
     ...installHint('ffmpeg'),
     consent: true,
-    tradeoff: caps.nvencAvailable
-      ? 'Optional on this machine: only needed for --encoder qsv|amf|x264.'
+    tradeoff: directEncode
+      ? `Optional on this machine: only needed for --encoder ${mfKind ? 'x264 or SEEK2MP4_MF=0' : 'qsv|amf|x264'}.`
       : 'Required on this machine: without NVIDIA NVENC every render encodes through ffmpeg.'
   };
   try {
@@ -537,7 +573,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
     if (!x264 && !nvenc && !qsv && !amf) {
       checks.push({
-        id: 'ffmpeg', status: caps.nvencAvailable ? 'warn' : 'fail',
+        id: 'ffmpeg', status: directEncode ? 'warn' : 'fail',
         summary: `ffmpeg ${version} has no working H.264 encoder`, detail: `${bin}\nUse a full build such as gyan.dev "release essentials".`, fix: ffmpegFix
       });
     } else {
@@ -545,8 +581,13 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       checks.push({ id: 'ffmpeg', status: 'ok', summary: `ffmpeg ${version}`, detail: `${bin}\nencoders: ${encoders}` });
     }
   } catch (err) {
-    checks.push(caps.nvencAvailable
-      ? { id: 'ffmpeg', status: 'warn', summary: 'ffmpeg not found (optional with Direct NVENC; needed only for --encoder qsv|amf|x264)', fix: ffmpegFix }
+    checks.push(directEncode
+      ? {
+          id: 'ffmpeg', status: 'warn', fix: ffmpegFix,
+          summary: mfKind
+            ? 'ffmpeg not found (optional with Media Foundation encoding; needed only for --encoder x264 or SEEK2MP4_MF=0)'
+            : 'ffmpeg not found (optional with Direct NVENC; needed only for --encoder qsv|amf|x264)'
+        }
       : { id: 'ffmpeg', status: 'fail', summary: 'ffmpeg not found (required without NVIDIA NVENC)', detail: errorMessage(err), fix: ffmpegFix });
   }
 

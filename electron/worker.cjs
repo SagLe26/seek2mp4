@@ -176,7 +176,13 @@ const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((re
 
 let detachCleanupRequest = null;
 
-const stripRendererFeatures = (s) => String(s || '').replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '').trim();
+// Drops the engine suffixes (" + NVOF", " + Direct NVENC", " + Media Foundation <encoder name>"):
+// only the adapter part is compared with the cached setup. Media Foundation comes last and runs to
+// the end because the encoder name may contain "+".
+const stripRendererFeatures = (s) => String(s || '')
+  .replace(/\s*\+\s*Media Foundation\b.*$/i, '')
+  .replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '')
+  .trim();
 
 const failAndExit = async (err, workerId) => {
   if (globalClosing) return;
@@ -1621,9 +1627,11 @@ async function runWorkerSlot(slotId) {
   sock.on('error', markIpcEnd);
   sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
+  // Cooperative segments are measured with Direct NVENC only, not with the Media Foundation encoder.
   const isCoopSupported = () => Boolean(
     nativeAcc
     && nativeAcc.nvencActive
+    && nativeAcc.directEncoder === 'nvenc'
     && !atlas
     && cfg.blurMode !== 'optical-flow'
     && !String(currentSeekDriver || '').startsWith('virtual-time')

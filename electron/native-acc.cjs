@@ -119,6 +119,11 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
 
   const wantDirectNvenc = encoder === 'nvenc'
     && String(process.env.SEEK2MP4_NVENC || '').toLowerCase() !== 'ffmpeg';
+  // QuickSync / AMF through the Media Foundation encoder MFT: frames stay on the GPU like Direct
+  // NVENC. The addon decides per adapter (Intel by default, AMD with SEEK2MP4_MF=1); SEEK2MP4_MF=0
+  // keeps ffmpeg.
+  const wantDirectMf = (encoder === 'qsv' || encoder === 'amf')
+    && String(process.env.SEEK2MP4_MF ?? '').trim() !== '0';
   const wantNvof = blurMode === 'optical-flow';
   const shutterNum = Number.isFinite(Number(shutter)) ? Number(shutter) : 0.5;
   const presetMode = preset === 'fast' ? 1 : preset === 'quality' ? 2 : 0;
@@ -131,13 +136,13 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
         Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
         atlasCols, atlasRows,
-        wantNvof ? 1 : 0, shutterNum, presetMode
+        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0
       )
       : addon.init(
         W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
         Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
         atlasCols, atlasRows,
-        wantNvof ? 1 : 0, shutterNum, presetMode
+        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0
       );
   } catch (err) {
     if (wantNvof) throw err;
@@ -151,7 +156,9 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   const engineId = initRes.id;
   const yuvBytes = initRes.yuvBytes;
   const gpuRenderer = initRes.gpuRenderer;
+  // True for every encoder the engine drives itself (Direct NVENC or Media Foundation).
   const nvencActive = Boolean(initRes.nvencActive);
+  const directEncoder = String(initRes.directEncoder || (nvencActive ? 'nvenc' : ''));
   const nvofActive = Boolean(initRes.nvofActive);
 
   let ff = null;
@@ -180,7 +187,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   // differs from the first. A page that animates differs at its second frame, so this costs one
   // CRC of a frame (~1 ms at 1080x1920); a segment whose frames are all identical reports the
   // shared CRC, and the pool fails a virtual-time render whose whole output is one still image.
-  // With direct NVENC the frames never reach JavaScript: the segment reports null (unknown).
+  // With a direct encoder (Direct NVENC, Media Foundation) the frames never reach JavaScript: the
+  // engine hashes each NV12 frame on the GPU instead (finishNvencSegment's stillFrames/stillDigest).
   let stillFrames = 0;
   let stillCrc = -1;
   let stillVaries = false;
@@ -192,6 +200,10 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     stillFrames++;
   };
   const stillState = () => (nvencActive ? null : { frames: stillFrames, crc: stillVaries ? null : stillCrc });
+  const directStillState = (fRes) => {
+    if (!fRes || !fRes.ok || typeof fRes.stillFrames !== 'number' || typeof fRes.stillDigest !== 'number') return null;
+    return { frames: fRes.stillFrames, crc: fRes.stillDigest >= 0 ? fRes.stillDigest : null };
+  };
   let fatalError = null;
   const heldTextureCallbacks = [];
   const heldTokenMap = new Map();
@@ -644,7 +656,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         gpuRenderer: st.gpuRenderer || gpuRenderer,
         finalEpoch: st.finalEpoch,
         rawH264: true,
-        still: null
+        still: directStillState(fRes)
       };
     }
 
@@ -847,6 +859,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   return {
     gpuRenderer,
     nvencActive,
+    directEncoder,
     nvofActive,
     openNativeVideo,
     updateNativeVideoRect,

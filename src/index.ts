@@ -153,6 +153,10 @@ export interface GpuCapabilities {
   gpus: GpuDeviceCapability[];
   nvofAvailable: boolean;
   nvofApiVersion: string;
+  /** PCI vendor of the render adapter (0x8086 Intel, 0x1002 AMD, 0x10de NVIDIA), 0 if unknown. */
+  adapterVendorId: number;
+  /** Hardware H.264 encoder MFT of an Intel or AMD render adapter ("" if none). */
+  mfEncoder: string;
 }
 
 export interface DefaultWorkersInput {
@@ -643,7 +647,9 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
           }))
           : [],
         nvofAvailable: Boolean(c.nvofAvailable),
-        nvofApiVersion: String(c.nvofApiVersion || '')
+        nvofApiVersion: String(c.nvofApiVersion || ''),
+        adapterVendorId: Number(c.adapterVendorId) || 0,
+        mfEncoder: String(c.mfEncoder || '')
       };
       if (!process.env.SEEK2MP4_NVENC_ENGINES) {
         memoizedLiveGpuCaps = caps;
@@ -661,7 +667,9 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
     physicalCores: 0,
     gpus: [],
     nvofAvailable: false,
-    nvofApiVersion: ''
+    nvofApiVersion: '',
+    adapterVendorId: 0,
+    mfEncoder: ''
   };
   return applyNvencEnginesEnvOverride(fallback);
 }
@@ -752,6 +760,32 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   return Math.max(1, workers);
 }
 
+/**
+ * The hardware encoder that the native engine drives through Media Foundation on this machine:
+ * 'qsv' on an Intel render adapter, 'amf' on AMD with SEEK2MP4_MF=1 (not measured yet), else null.
+ * Frames stay on the GPU as with Direct NVENC, and ffmpeg is not needed. SEEK2MP4_MF=0 turns it off
+ * (QuickSync and AMF then go through ffmpeg).
+ */
+export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null {
+  if (process.platform !== 'win32' || resolveBackend() !== 'gpu') return null;
+  if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return null;
+  const mf = String(process.env.SEEK2MP4_MF ?? '').trim();
+  if (mf === '0') return null;
+  const caps = gpuCaps ?? getGpuCapabilities();
+  if (!caps.mfEncoder) return null;
+  const kind = caps.adapterVendorId === 0x8086 ? 'qsv'
+    : (caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022) ? 'amf' : null;
+  if (!kind || (kind === 'amf' && mf !== '1')) return null;
+  return getNativeDirectAddon() !== null ? kind : null;
+}
+
+/** Whether the native engine encodes this encoder itself (Direct NVENC or Media Foundation), without ffmpeg. */
+export function hasDirectEncoder(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
+  if (encoder === 'nvenc') return hasNativeNvencFast(gpuCaps);
+  if (encoder === 'qsv' || encoder === 'amf') return nativeMfEncoder(gpuCaps) === encoder;
+  return false;
+}
+
 function hasNativeNvencFast(gpuCaps?: GpuCapabilities): boolean {
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return false;
   if (String(process.env.SEEK2MP4_NVENC || '').toLowerCase() === 'ffmpeg') return false;
@@ -827,6 +861,8 @@ export function probeAmf(ffmpegBin: string): boolean {
 
 export interface EncoderProbes {
   hasNativeNvenc: () => boolean;
+  /** Encoder the native engine drives through Media Foundation (see nativeMfEncoder), if any. */
+  nativeMf?: () => 'qsv' | 'amf' | null;
   probeNvenc: () => boolean;
   probeQsv: () => boolean;
   probeAmf: () => boolean;
@@ -834,14 +870,19 @@ export interface EncoderProbes {
 
 /**
  * Resolves an EncoderChoice using the priority chain:
- *   auto: native NVENC -> ffmpeg h264_nvenc -> Intel QuickSync (h264_qsv) -> AMD AMF (h264_amf) -> libx264.
+ *   auto: native NVENC -> native Media Foundation (Intel QuickSync, AMD) -> ffmpeg h264_nvenc ->
+ *   Intel QuickSync (h264_qsv) -> AMD AMF (h264_amf) -> libx264.
+ * The native encoders come first because they need no ffmpeg.
  */
 export function resolveEncoderChoice(
   choice: EncoderChoice,
   probes: EncoderProbes
 ): { encoder: ResolvedEncoder; fallbackNote?: string } {
   if (choice === 'auto') {
-    if (probes.hasNativeNvenc() || probes.probeNvenc()) return { encoder: 'nvenc' };
+    if (probes.hasNativeNvenc()) return { encoder: 'nvenc' };
+    const mf = probes.nativeMf?.() ?? null;
+    if (mf) return { encoder: mf };
+    if (probes.probeNvenc()) return { encoder: 'nvenc' };
     if (probes.probeQsv()) {
       return { encoder: 'qsv', fallbackNote: 'seek2mp4: h264_nvenc unavailable, using Intel QuickSync (h264_qsv).' };
     }
@@ -851,12 +892,14 @@ export function resolveEncoderChoice(
     return { encoder: 'x264', fallbackNote: 'seek2mp4: hardware H.264 encoders (nvenc/qsv/amf) unavailable, falling back to libx264.' };
   }
   if (choice === 'qsv') {
+    if (probes.nativeMf?.() === 'qsv') return { encoder: 'qsv' };
     if (!probes.probeQsv()) {
       throw new Error('Encoder "qsv" (h264_qsv) is unavailable on this machine (requires Intel GPU/iGPU with QuickSync driver).');
     }
     return { encoder: 'qsv' };
   }
   if (choice === 'amf') {
+    if (probes.nativeMf?.() === 'amf') return { encoder: 'amf' };
     if (!probes.probeAmf()) {
       throw new Error('Encoder "amf" (h264_amf) is unavailable on this machine (requires AMD GPU with Adrenalin/AMF runtime).');
     }
@@ -908,12 +951,11 @@ export function buildFfmpegArgs(
       '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
     ];
   } else {
-    // On the CPU backend libx264 competes with page compositing for the same cores, and 'medium'
-    // (~19 ms per 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline.
-    // --preset picks the trade-off there: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
-    const x264Preset = backend === 'cpu'
-      ? (preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast')
-      : 'medium';
+    // libx264 competes with page compositing for the same cores, and 'medium' (~19 ms per
+    // 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline, on the CPU backend
+    // and on Windows without a hardware encoder alike (an Intel i3-7100T took 32.6 ms per frame).
+    // --preset picks the trade-off: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
+    const x264Preset = preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast';
     codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
   }
 
@@ -1119,8 +1161,14 @@ async function concatRawH264ToMp4(
   outputPath: string,
   fps: number,
   audioSourcePath?: string,
-  durationSec?: number
+  durationSec?: number,
+  bt709Vui = false
 ): Promise<void> {
+  // The Media Foundation encoders leave the colour description out of the SPS. The direct muxer
+  // writes a colr box; through ffmpeg the SPS gets it, or players and decoders assume BT.601.
+  const vuiArgs = bt709Vui
+    ? ['-bsf:v', 'h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1']
+    : [];
   const audioArgs = audioSourcePath
     ? [
         '-i', audioSourcePath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy',
@@ -1130,7 +1178,7 @@ async function concatRawH264ToMp4(
   if (h264Paths.length === 1) {
     execFileSync(
       ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, '-movflags', '+faststart', outputPath],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
     return;
@@ -1138,7 +1186,7 @@ async function concatRawH264ToMp4(
   await new Promise<void>((resolve, reject) => {
     const proc = spawn(
       ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, '-movflags', '+faststart', outputPath],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
       { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
     );
     let stderr = '';
@@ -1185,19 +1233,20 @@ async function concatSegments(
   tmpDir: string,
   fps: number,
   audioSourcePath?: string,
-  durationSec?: number
+  durationSec?: number,
+  bt709Vui = false
 ): Promise<void> {
   fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
   const allRawH264 = segments.length > 0 && segments.every((s, idx) => Boolean(segmentStats[idx]?.rawH264 && s.rawH264Path));
   if (allRawH264) {
-    await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps, audioSourcePath, durationSec);
+    await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps, audioSourcePath, durationSec, bt709Vui);
     return;
   }
   const segmentPaths: string[] = [];
   for (let idx = 0; idx < segments.length; idx++) {
     const s = segments[idx];
     if (segmentStats[idx]?.rawH264 && s.rawH264Path) {
-      await concatRawH264ToMp4(ffmpegBin, [s.rawH264Path], s.outputPath, fps);
+      await concatRawH264ToMp4(ffmpegBin, [s.rawH264Path], s.outputPath, fps, undefined, undefined, bt709Vui);
     }
     segmentPaths.push(s.outputPath);
   }
@@ -1245,16 +1294,14 @@ function getNativeDirectAddon(): NativeDirectAddon | null {
 }
 
 function shouldUseDirectStream(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
-  if (encoder !== 'nvenc') return false;
-  if (!hasNativeNvencFast(gpuCaps)) return false;
+  if (!hasDirectEncoder(encoder, gpuCaps)) return false;
   const ov = String(process.env.SEEK2MP4_MUX || '').toLowerCase();
   if (ov === 'ffmpeg' || ov === 'memory') return false;
   return getNativeDirectAddon() !== null;
 }
 
 function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number, gpuCaps?: GpuCapabilities): boolean {
-  if (encoder !== 'nvenc') return false;
-  if (!hasNativeNvencFast(gpuCaps)) return false;
+  if (!hasDirectEncoder(encoder, gpuCaps)) return false;
   if (String(process.env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
   if (shouldUseDirectStream(encoder, gpuCaps)) return true;
   const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
@@ -1454,6 +1501,8 @@ function buildSegments(params: {
   ffmpegBin: string;
   tmpDir: string;
   useMemoryMux: boolean;
+  /** The native engine encodes (Direct NVENC or Media Foundation); default: encoder === 'nvenc'. */
+  directEncode?: boolean;
 }): { totalFrames: number; segments: SegmentJob[] } {
   const totalFrames = Math.max(1, Math.round(params.duration * params.fps));
   const segFramesTarget = Math.max(1, Math.round(params.segmentSeconds * params.fps));
@@ -1479,7 +1528,7 @@ function buildSegments(params: {
       }
     }
     const segOut = path.join(params.tmpDir, `seg-${String(segIdx).padStart(4, '0')}.mp4`);
-    const segH264 = params.encoder === 'nvenc' && !params.useMemoryMux
+    const segH264 = (params.directEncode ?? params.encoder === 'nvenc') && !params.useMemoryMux
       ? path.join(params.tmpDir, `seg-${String(segIdx).padStart(4, '0')}.h264`)
       : undefined;
     segments.push({
@@ -1510,6 +1559,8 @@ async function muxOutput(params: {
   tmpDir: string;
   ffmpegBin: string;
   ffmpegPathOpt?: string;
+  /** Raw H.264 from a Media Foundation encoder: add the BT.709 colour description to the SPS. */
+  bt709Vui?: boolean;
 }): Promise<{ muxer: ResolvedMuxer; muxMs: number; outputBytes: number }> {
   const tMux = performance.now();
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
@@ -1527,7 +1578,7 @@ async function muxOutput(params: {
   const ff = params.ffmpegBin || resolveFfmpeg(params.ffmpegPathOpt);
   await concatSegments(
     ff, params.segments, params.segmentStats, params.outputPath, params.tmpDir, params.fps,
-    params.audioTrack?.sourcePath, params.durationSec
+    params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui
   );
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
@@ -1597,6 +1648,7 @@ function resolveRuntimeConfig(opts: {
   const probeCache = () => (cachedProbe === undefined ? (cachedProbe = readCachedEncoderProbe(ensureFfmpeg())) : cachedProbe);
   const resolvedEnc = resolveEncoderChoice(encChoice, {
     hasNativeNvenc: () => hasNativeNvencFast(gpuCaps),
+    nativeMf: () => nativeMfEncoder(gpuCaps),
     probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
     probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
     probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg())
@@ -1687,9 +1739,34 @@ export function cpuWebglPlan(options: { entry?: string } = {}, backend = resolve
   return isCpuWebglVerified(plan.key) && pageUsesWebgl(options.entry) ? plan : null;
 }
 
-export function chromiumArgsFor(options: { graphite?: boolean; entry?: string }, backend = resolveBackend(), platform: NodeJS.Platform = process.platform): string[] {
+/**
+ * Whether Chromium should rasterize on the GPU (Windows GPU backend). Off by default on Intel
+ * GPUs: on an Intel HD Graphics 630 the iGPU is shared by raster, compositing, colour conversion
+ * and the encoder, and CPU raster was faster (dom-motion 6 s 8.23 -> 6.76 s, motion-reel 34.9 ->
+ * 31.0 s, round 56) and repeatable (GPU raster gave 9 different files in 10 runs; CPU raster 42
+ * identical of 45). SEEK2MP4_GPU_RASTER=1 forces GPU raster, =0 turns it off on any GPU.
+ */
+export function useGpuRasterization(renderer: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = String(env.SEEK2MP4_GPU_RASTER ?? '').trim();
+  if (v === '1') return true;
+  if (v === '0') return false;
+  return !/\bintel\b/i.test(renderer);
+}
+
+export function chromiumArgsFor(
+  options: { graphite?: boolean; entry?: string },
+  backend = resolveBackend(),
+  platform: NodeJS.Platform = process.platform,
+  renderer?: string
+): string[] {
   if (backend === 'cpu') return cpuWebglPlan(options, backend) ? CPU_BACKEND_NVIDIA_WEBGL_ARGS : cpuBackendArgs(platform);
-  return options.graphite ? [...GPU_RASTER_ARGS, '--enable-skia-graphite'] : GPU_RASTER_ARGS;
+  // Skia Graphite rasterizes on the GPU by design.
+  if (options.graphite) return [...GPU_RASTER_ARGS, '--enable-skia-graphite'];
+  if (renderer === undefined) {
+    try { renderer = platform === 'win32' ? getGpuCapabilities().gpuRenderer : ''; } catch { renderer = ''; }
+  }
+  if (useGpuRasterization(renderer)) return GPU_RASTER_ARGS;
+  return [...GPU_RASTER_ARGS.filter((a) => a !== '--enable-gpu-rasterization'), '--disable-gpu-rasterization'];
 }
 
 function streamBackendHint(): string {
@@ -1785,7 +1862,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         autoWorkers: segmentSecondsOpt === 'auto' ? rc.requestedWorkers : undefined,
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
-        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux
+        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux,
+        directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
       });
 
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
@@ -1855,7 +1933,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
             width: options.width, height: options.height, fps: options.fps,
             durationSec: totalFrames / options.fps, audioTrack,
-            outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath
+            outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath,
+            bt709Vui: rc.encoder !== 'nvenc' && hasDirectEncoder(rc.encoder, rc.gpuCaps)
           });
         }
       } catch (err) {
@@ -2118,7 +2197,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
           width: options.width, height: options.height, encoder: rc.encoder,
-          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux
+          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux,
+          directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
         let reserveBytes = 0;
@@ -2170,7 +2250,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
               width: options.width, height: options.height, fps: options.fps,
               durationSec: totalFrames / options.fps, audioTrack,
-              outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath
+              outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath,
+              bt709Vui: rc.encoder !== 'nvenc' && hasDirectEncoder(rc.encoder, rc.gpuCaps)
             });
           }
         } finally {
