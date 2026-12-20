@@ -135,32 +135,34 @@ The QP default chosen on the RTX 3060 Laptop still holds on this Blackwell GPU: 
 
 ## Current numbers: Windows with an Intel iGPU (no NVIDIA)
 
-Measured on December 20, 2026 with seek2mp4 0.2.3 installed the way a new user would (`npx -y seek2mp4 setup`, then `winget install --id Gyan.FFmpeg -e` as setup suggested): Intel Core i3-7100T (2 cores, 4 threads, 2017), Intel HD Graphics 630 (driver 31.0.101.2135), 12 GB RAM, Windows 11 Pro (build 26200), Balanced power plan, Node.js 24.21, ffmpeg 9.1 (gyan.dev full build). The machine was otherwise idle. Renders ran in the logged-on desktop session; over SSH they cannot reach the GPU ([below](#over-ssh-or-as-a-service)). This is one old, low-end iGPU; newer Intel GPUs and AMD GPUs have not been measured.
+Measured on December 20, 2026 on an Intel Core i3-7100T (2 cores, 4 threads, 2017) with Intel HD Graphics 630 (driver 31.0.101.2135), 12 GB RAM, Windows 11 Pro (build 26200), Balanced power plan, Node.js 24.21, ffmpeg 9.1 (gyan.dev full build). The machine was otherwise idle. Renders ran in the logged-on desktop session; over SSH they cannot reach the GPU ([below](#over-ssh-or-as-a-service)). This is one old, low-end iGPU; newer Intel GPUs and AMD GPUs have not been measured.
 
-The numbers below are 0.2.3. On `main` since then, QuickSync starts the next segment's ffmpeg while the previous one finishes its last frames, which made `dom-motion` 12 s 8.5% faster on this machine (12.4 → 11.3 s, 1 worker; [round 56](PERFORMANCE-RESEARCH.md)).
+Since 0.2.5, seek2mp4 encodes on Intel GPUs through **Direct QuickSync**: the Media Foundation H.264 encoder of the Intel driver takes the NV12 frames straight from VRAM, as Direct NVENC does on NVIDIA, and seek2mp4 writes the MP4 itself. 0.2.3 copied every frame back to the CPU and piped it to `h264_qsv` in ffmpeg, which on this 2-core CPU cost about a third of the CPU time. 0.2.5 also turns GPU rasterization off on Intel GPUs: it was faster there and removed rare stray blocks ([determinism](pages.md#determinism)). Wall times include starting the CLI; seek2mp4 chose 1 worker on this CPU (`--workers 2` was slower in every mode).
 
-Setup found QuickSync (`h264_qsv`) and picked it, rendered its self-test in 2.37 s, and chose 1 worker on this 2-core CPU (`--workers 2` was slower: 9.14 s against 8.23 s on `dom-motion` 6 s).
+Canvas reel (`seek2mp4 bench`, 15 s 1080p60), 3 cold runs each:
 
-Canvas reel (`seek2mp4 bench`, 15 s 1080p60), cold, 3 runs:
-
-| Mode | Wall time | Realtime |
-| --- | --- | --- |
-| Default (`h264_qsv`, 1 worker) | **34.9 s** (34.6–35.4 s) | 0.43x |
-| `--encoder x264` | 78.9 s (78.5–79.4 s) | 0.19x |
-| Default with `SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization` (2 runs) | **31.0 s** (31.0–31.0 s) | 0.48x |
-
-`dom-motion` at 1080x1920 @ 60 fps against [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (Playwright 1.66.1, Chromium 161, JPEG q90), `h264_qsv` at QP 14 on both sides, median of 3 runs. Playwright was fastest with 4 browsers here (2: 17.2 s, 6: 15.7 s; libx264 with 4 browsers: 15.0 s):
-
-| Clip | Playwright x4 + ffmpeg | seek2mp4 0.2.3 | Speed-up |
+| Version and mode | Wall time | Realtime | Output |
 | --- | --- | --- | --- |
-| 6 s | 13.65 s (13.53–13.69 s) | **8.23 s** (8.14–8.85 s) | **1.66x** |
-| 2 s, 8-subframe blur | 35.55 s (34.87–35.79 s) | **12.89 s** (12.89–13.63 s) | **2.76x** |
+| **0.2.5, default (Direct QuickSync)** | **26.5 s** (26.4–26.6 s), same SHA-256 3/3 | 0.57x | 100.9 MB |
+| 0.2.3, default (`h264_qsv` through ffmpeg, GPU rasterization) | 34.9 s (34.6–35.4 s) | 0.43x | 37.0 MB |
+| 0.2.3, `SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization` (2 runs) | 31.0 s | 0.48x | 37.0 MB |
+| 0.2.3, `--encoder x264` | 78.9 s (78.5–79.4 s) | 0.19x | |
 
-- **Same picture:** the 6 s files match at 45.5 dB PSNR on average, 43.8 dB on the worst frame.
-- **Without GPU rasterization** (`SEEK2MP4_CHROMIUM_ARGS=--disable-gpu-rasterization`), 6 s takes 6.76 s (2.02x Playwright) and the reel 31.0 s: faster than the default on this iGPU, and it removes the rare glitches described in [determinism](pages.md#determinism). Canvas 2D stays GPU-accelerated.
-- **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers) takes 10.95 s on 6 s and 18.12 s on the 2 s blur clip: slower than the GPU path, but byte-identical across 5 runs.
-- **`--encoder x264` is slower than Playwright here** (18.42 s on 6 s, against 15.0 s for Playwright with libx264), because on the Windows GPU path seek2mp4 runs x264 at preset `medium` with 2 threads, while the Playwright baseline uses `veryfast`.
-- The README's first example (3 s, 1080x1920, `--subframes 8`) rendered in 16.7 s, 17.8 s including `npx`.
+`dom-motion` at 1080x1920 @ 60 fps against [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (Playwright 1.66.1, Chromium 161, JPEG q90, measured with 0.2.3 on the same day), QuickSync at quality 14 on both sides, median of 3 to 5 runs. Playwright was fastest with 4 browsers here (2: 17.2 s, 6: 15.7 s; with libx264: 15.0 s):
+
+| Clip | Playwright x4 + ffmpeg | seek2mp4 0.2.3 | seek2mp4 0.2.5 | 0.2.5 against Playwright |
+| --- | --- | --- | --- | --- |
+| 6 s | 13.65 s (13.53–13.69 s) | 8.23 s (8.14–8.85 s) | **4.08 s** (4.06–4.52 s, 5 runs, same bytes 5/5) | **3.35x** |
+| 2 s, 8-subframe blur | 35.55 s (34.87–35.79 s) | 12.89 s (12.89–13.63 s) | **8.43 s** (8.32–8.78 s) | **4.22x** |
+| 6 s, `--encoder x264` (Playwright with libx264) | 15.0 s | 18.42 s | **9.25 s** (9.01–9.91 s) | **1.62x** |
+| 6 s, `SEEK2MP4_MF=0` (QuickSync through ffmpeg) | 13.65 s | | 6.73 s (6.72–7.08 s) | 2.03x |
+
+- **Shorter and smaller clips gain too.** 4 s at 1280x720, Direct QuickSync against QuickSync through ffmpeg: Lottie 1.43–1.61 s against 2.03–2.06 s, slides 1.54–1.57 s against 1.96 s, Three.js 2.12–2.16 s against 2.72 s. `dom-motion` 12 s: 7.95–8.24 s against 12.88–13.15 s.
+- **Larger files at the same quality setting.** Direct QuickSync encodes at constant QP, like Direct NVENC; `h264_qsv` in ffmpeg uses Intel's ICQ rate control, which spends fewer bits on frames that need fewer. On `dom-motion` 12 s, QP 14 gave 20.5 MB at 50.90 dB PSNR (SSIM 0.99203) against ICQ 14's 14.8 MB at 50.58 dB (0.99198); on the canvas reel the gap is larger (100.9 against 37.0 MB; Direct NVENC writes 118 MB there). The QP does not change the speed here: `--qp 16` gave 9.1 MB and `--qp 18` 4.6 MB on that clip. Pass `--qp 18` for smaller files, or `SEEK2MP4_MF=0` to go back to ffmpeg.
+- **Presets.** `--preset fast` was as fast as the default on this machine (8.6–9.3 s on `dom-motion` 12 s, interleaved runs), `--preset quality` 9.8–10.2 s.
+- **x264 is faster than in 0.2.3** because the Windows GPU path now runs x264 at preset `veryfast` (`medium` before), as the Playwright baseline does; `--preset quality` keeps `medium`.
+- **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers, 0.2.3) took 10.95 s on 6 s and 18.12 s on the 2 s blur clip.
+- **Checked:** all five AI-generated pages of `bench/ai-pages`, sizes from 640x360 to 1920x1080 (correct dimensions and frame counts, no decode errors), `renderStream()` and `-o -` (fMP4), CMAF chunks, the warm renderer and the daemon, `<video>` pages, and the frozen-page check (`STATIC_OUTPUT`). The Windows test suite runs these on Direct QuickSync.
 
 ### Over SSH or as a service
 
