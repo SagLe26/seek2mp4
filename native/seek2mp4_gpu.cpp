@@ -3018,7 +3018,24 @@ struct Engine {
     // --preset fast | balanced | quality: Intel maps 0-33 / 34-66 / 67-100 to target usage 7 / 4 / 1.
     setVal(CODECAPI_AVEncCommonQualityVsSpeed, VT_UI4, presetMode == 1 ? 0 : (presetMode == 2 ? 100 : 50));
     setVal(CODECAPI_AVEncH264CABACEnable, VT_BOOL, 1);
-    if (!mfSetTypes()) return "media types";
+    // Low-power encoding (Intel VDENC): the fixed-function encoder instead of motion search on the
+    // EUs of the 3D engine, which Chromium composites on. HD 630, 1080x1920@60: renders 12-18% faster at
+    // the same QP, about half the bytes, 0.15 dB lower PSNR. SEEK2MP4_MF_LOWPOWER=0 turns it off; an encoder
+    // that rejects the media types with it is retried without.
+    bool lowPower = false;
+    {
+      char lp[8] = {0};
+      DWORD ln = GetEnvironmentVariableA("SEEK2MP4_MF_LOWPOWER", lp, sizeof(lp));
+      bool off = ln > 0 && ln < sizeof(lp) && lp[0] == '0';
+      if (!off && mfEncoderName.find("Intel") != std::string::npos &&
+          mfApi->IsSupported(&CODECAPI_AVEncLowPowerEncoder) == S_OK)
+        lowPower = setVal(CODECAPI_AVEncLowPowerEncoder, VT_UI4, 1);
+    }
+    if (!mfSetTypes()) {
+      if (!lowPower) return "media types";
+      setVal(CODECAPI_AVEncLowPowerEncoder, VT_UI4, 0);
+      if (!mfSetTypes()) return "media types";
+    }
     MFT_OUTPUT_STREAM_INFO osi = {};
     if (FAILED(mfT->GetOutputStreamInfo(mfOutId, &osi))) return "GetOutputStreamInfo";
     mfProvidesSamples = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
@@ -3273,9 +3290,11 @@ struct Engine {
         drainState = 1;
         submitPending();
       } else if (task.kind == 3) {
+        // frameIdx 1: queued by beginSegment without waiting (the caller does not wait for nvEosDone).
+        const bool signal = task.frameIdx != 1;
         releaseAllSlots();
         credits = 0; drainState = 0;
-        if (!mfGen) { segmentDone(false); continue; } // never started: keep the start error
+        if (!mfGen) { if (signal) segmentDone(false); continue; } // never started: keep the start error
         failed = false;
         dgInputs = 0; dgNeed = 0; dgResets++; dgResetAt = now_ms();
         int rs = mfResetStream();
@@ -3283,7 +3302,7 @@ struct Engine {
         skippedReq = 0;
         markerSentAt = now_ms();
         if (rs < 0) setErr("Media Foundation encoder reset failed");
-        segmentDone(false);
+        if (signal) segmentDone(false);
       } else if (task.kind == 2) {
         releaseAllSlots();
         break;
@@ -4933,8 +4952,14 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
       return out;
     }
     std::string drainErr;
-    e->flushNvencAsync(false, drainErr);
+    // Media Foundation: the previous segment was drained by finishNvencSegment, so the reset only has to
+    // run before this segment's frames, which the encoder thread's FIFO guarantees. Not waiting for it lets
+    // the first segment's MFT activation (~190 ms on an HD 630) overlap the warm-up and first frames. It is
+    // queued after the error is cleared so a failed reset still fails this segment's frames.
+    const bool queueMfReset = e->encBackend == 1 && e->nvThreadStarted;
+    if (!queueMfReset) e->flushNvencAsync(false, drainErr);
     { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvThreadErr.clear(); e->nvBytesWritten = 0; e->nvEncodeMs = 0.0; e->readMs = 0.0; }
+    if (queueMfReset) e->pushEncoderTask({ 3, -1, 1, 0.0 });
     e->closeOutFile();
     if (outMode != 1) e->closeDirectFile();
     if (e->nvSegCount > 0 && e->encBackend == 0) {
