@@ -702,6 +702,21 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     const nvQual = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'quality');
     assert.equal(nvQual[nvQual.indexOf('-preset') + 1], 'p6');
   });
+
+  it('the CPU backend never hands encoding to the native engine, even with NVENC or QuickSync present', async () => {
+    // Windows + NVIDIA + SEEK2MP4_BACKEND=cpu used to pick Direct NVENC, so no worker wrote seg-0000.mp4.
+    const { hasDirectEncoder } = await import('../dist/index.js');
+    const caps = { gpuRenderer: 'x', nvencAvailable: true, nvencEngines: 1, nvencEnginesSource: 'nvml', physicalGpus: 1, vramMiB: 8192,
+      physicalCores: 8, gpus: [], nvofAvailable: true, nvofApiVersion: '5.0', adapterVendorId: 0x8086, mfEncoder: 'Intel(R) Quick Sync Video H.264 Encoder MFT' };
+    const prev = process.env.SEEK2MP4_BACKEND;
+    process.env.SEEK2MP4_BACKEND = 'cpu';
+    try {
+      assert.equal(hasDirectEncoder('nvenc', caps), false);
+      assert.equal(hasDirectEncoder('qsv', caps), false);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prev;
+    }
+  });
 });
 
 describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => {

@@ -787,6 +787,9 @@ export function hasDirectEncoder(encoder: ResolvedEncoder, gpuCaps?: GpuCapabili
 }
 
 function hasNativeNvencFast(gpuCaps?: GpuCapabilities): boolean {
+  // The CPU backend encodes through ffmpeg even when the machine has an NVIDIA GPU and the addon loads
+  // (Windows with SEEK2MP4_BACKEND=cpu, e.g. over SSH where Chromium cannot reach the GPU).
+  if (resolveBackend() !== 'gpu') return false;
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return false;
   if (String(process.env.SEEK2MP4_NVENC || '').toLowerCase() === 'ffmpeg') return false;
   if (gpuCaps) {
