@@ -2,6 +2,12 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.8 - 2026-12-20
+
+View Transitions on a loaded machine.
+
+- **View Transitions start on the same frame however busy the machine is.** Chromium starts the `::view-transition-*` animations at a rendering update of its own. When the request for the next frame came late (a loaded machine; seen on macOS CI with two workers), the animations started between two frames and were pinned to the previous frame's time, so the whole transition ran one frame early and two renders of the same page could differ. They now start at the next frame, as they did whenever the frame request came on time; renders that were not affected keep the same bytes. A test delays one frame request by 400 ms and requires the same bytes (it failed before this change). Research round 60 of `docs/PERFORMANCE-RESEARCH.md`.
+
 ## 0.2.7 - 2026-12-20
 
 Repeatable libx264 output, and Windows with an Intel iGPU in the README chart.
