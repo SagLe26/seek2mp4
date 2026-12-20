@@ -2,6 +2,18 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.5 - 2026-12-20
+
+Direct QuickSync on Intel GPUs, the frozen-page check on every encoder, and fixes from testing on a real Intel laptop.
+
+- **Direct QuickSync: Intel GPUs encode without leaving the GPU.** On Windows with an Intel GPU, the Media Foundation H.264 encoder of the Intel driver now takes the NV12 frames straight from VRAM, as Direct NVENC does on NVIDIA, and seek2mp4 writes the MP4 itself: no readback, no pipe and no ffmpeg (ffmpeg becomes optional there; `setup` says so). It uses Intel's low-power encoder (VDENC), fixed-function hardware that leaves the 3D engine to Chromium; the main encoder searches motion on that engine and was 12-18% slower (`SEEK2MP4_MF_LOWPOWER=0` selects it). Intel HD Graphics 630 (i3-7100T), 1080x1920@60: `dom-motion` 6 s 8.23 s in 0.2.3 → 3.49 s (3.91x faster than Playwright screenshots, was 1.66x), 2 s with 8-subframe blur 12.89 → 7.95 s (4.47x), canvas reel 15 s 34.9 → 26.5 s. `renderStream()`, `-o -`, CMAF, the warm renderer and the daemon work on it, and the Windows test suite runs them there. Like Direct NVENC it encodes at constant QP (14), so file size against ffmpeg's ICQ depends on the page: `dom-motion` 12 s 10.5 MB against 14.8 MB, the canvas reel 101 MB against 37 MB; `--qp 18` gives smaller files at the same speed. `SEEK2MP4_MF=0` goes back to `h264_qsv` through ffmpeg. The same path can drive AMD's encoder with `SEEK2MP4_MF=1`; it is off by default because it has not run on an AMD GPU.
+- **Frozen pages fail on every encoder.** `STATIC_OUTPUT` (a virtual-time render whose frames never change) was checked only on the ffmpeg path, so with Direct NVENC a paused player page rendered as a still video with exit code 0. Direct NVENC and Direct QuickSync now compare the frames on the GPU (a 64-bit digest per frame, stopped as soon as two differ, so moving pages pay for about two frames per segment). `--allow-static` still turns it off.
+- **GPU rasterization is off on Intel GPUs.** On the HD 630 it drew a small stray block in about 1 frame in 400 and was slower than Chromium's software raster; canvas stays GPU-accelerated. `SEEK2MP4_GPU_RASTER=1` turns it back on (`0` turns it off elsewhere).
+- **libx264 is faster on the Windows GPU path:** preset `veryfast` by default, as on the CPU backend (`medium` before; `--preset quality` keeps `medium`, `fast` uses `superfast`). HD 630, `dom-motion` 6 s with `--encoder x264`: 18.42 → 9.25 s.
+- **Setup over SSH.** Windows runs SSH sessions and services in session 0, where Chromium cannot reach the GPU. When setup finds no usable GPU there, it now says so and suggests running in the desktop session, instead of only suggesting `SEEK2MP4_BACKEND=cpu`.
+- **Daemon token file is private.** The daemon's state folder is created with mode `0700` and its token file with `0600` (both were default permissions), so other users on a shared Linux or macOS machine cannot read the token and send render requests.
+- **Skill and docs:** the skill no longer says the frozen-page check is skipped with Direct NVENC, and describes Direct QuickSync; setup's message for GPUs without a direct encoder no longer quotes old numbers. The Intel numbers in `docs/benchmarks.md` and the README are for 0.2.5, and the Intel byte-repeatability limit is described as measured (`docs/pages.md`).
+
 ## 0.2.4 - 2026-12-20
 
 Faster QuickSync encoding, first numbers for an Intel iGPU, and a trust warning for agents.
