@@ -2072,8 +2072,18 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
   it('sameRafTurn keeps multi-microtask timer VT at ~1.5 ms frame p50 (not 3.2 ms)', async () => {
     const o1 = path.join(tmpDir, 'r41-raf-w1.mp4');
     const o2 = path.join(tmpDir, 'r41-raf-w2.mp4');
-    const res1 = await render({ entry: fix('r41-async-raf-turn.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
-    await render({ entry: fix('r41-async-raf-turn.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    // This measures page-side frame time. With QuickSync, the next segment's ffmpeg starts while the
+    // previous one finishes (round 56); on a 2-core Intel machine that contention alone lifted the p50
+    // to 2.55-2.64 ms. Keep one ffmpeg at a time so the bound still isolates the sameRafTurn fix.
+    const prevOverlap = process.env.SEEK2MP4_FF_OVERLAP;
+    process.env.SEEK2MP4_FF_OVERLAP = '0';
+    let res1;
+    try {
+      res1 = await render({ entry: fix('r41-async-raf-turn.html'), output: o1, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+      await render({ entry: fix('r41-async-raf-turn.html'), output: o2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
+    } finally {
+      if (prevOverlap === undefined) delete process.env.SEEK2MP4_FF_OVERLAP; else process.env.SEEK2MP4_FF_OVERLAP = prevOverlap;
+    }
     assert.equal(sha256File(o1), sha256File(o2), 'timer VT must be byte-identical w1 == w2');
     // The 2.4 ms bound was calibrated on the Windows GPU backend (fixed 1.5 ms, regressed 3.2 ms).
     // The CPU backend composites in software: there a control page without the microtask chain

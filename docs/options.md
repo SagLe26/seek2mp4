@@ -94,6 +94,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_BACKEND=cpu` | Use the [portable CPU backend](cpu-backend.md) on Windows too (it is automatic on every other OS) |
+| `SEEK2MP4_FF_OVERLAP=<n>` | Encoding through ffmpeg (QuickSync, AMF, libx264): how many ffmpeg processes of earlier segments may still be finishing when a segment starts. Default `1` with `h264_qsv` (each QuickSync process spends ~375 ms starting up; on an Intel HD 630 this made `dom-motion` 12 s 8.5% faster), `0` with the other encoders; `h264_nvenc` through ffmpeg always uses `0`. `0` restores the 0.2.3 behaviour |
+| `SEEK2MP4_YUV_BACKLOG_MB=<n>` | While `SEEK2MP4_FF_OVERLAP` is above 0: the most frame data (MB, default 256) queued for ffmpeg before capture waits for the encoder |
 | `SEEK2MP4_ENCODER_PROBE_CACHE=0` | Trial-encode with h264_nvenc / h264_qsv / h264_amf on every render instead of reusing the result `setup` recorded for the same ffmpeg binary and GPU driver |
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | CPU backend on Linux with an NVIDIA driver: WebGL on the GPU for every page, or never. Default: on the GPU for pages that use WebGL, once `setup` verified it |

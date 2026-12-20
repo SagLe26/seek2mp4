@@ -378,6 +378,18 @@ async function runWorkerSlot(slotId) {
   let segPrevFrameTs = 0;
   let segFrameStep = 1;
   let segAtlasCells = 0;
+  // Acks a frame the native engine took. While overlapping ffmpeg processes (QuickSync) the ack waits
+  // for room in the read-back queue (native-acc whenBacklogRoom), so capture cannot run unboundedly
+  // ahead of the encoder.
+  const sendNativeAck = (res) => {
+    const send = () => {
+      if (slotClosing || globalClosing || wc.isDestroyed()) return;
+      recordFrameAck(res.id);
+      wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+    };
+    if (nativeAcc && typeof nativeAcc.whenBacklogRoom === 'function') nativeAcc.whenBacklogRoom(send);
+    else send();
+  };
   const recordFrameAck = (ackId) => {
     if (!segFrameMs.length || ackId <= 0) return;
     const now = performance.now();
@@ -720,8 +732,7 @@ async function runWorkerSlot(slotId) {
       const res = nativeAcc.processPaint(image.toBitmap(), () => {});
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
@@ -758,8 +769,7 @@ async function runWorkerSlot(slotId) {
       });
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
@@ -1190,8 +1200,7 @@ async function runWorkerSlot(slotId) {
       onPaintResult: (res) => {
         if (!res || slotClosing || globalClosing || wc.isDestroyed()) return;
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
