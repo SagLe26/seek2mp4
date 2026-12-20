@@ -701,6 +701,14 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     assert.equal(nvFast[nvFast.indexOf('-preset') + 1], 'p1');
     const nvQual = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'quality');
     assert.equal(nvQual[nvQual.indexOf('-preset') + 1], 'p6');
+
+    // libx264 with its lookahead thread gave different bytes for the same frames now and then under
+    // CPU load; the lookahead has to run inside the encoding threads on every preset.
+    for (const p of ['fast', 'balanced', 'quality']) {
+      const x = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'x264', 14, 16, 'out.mp4', p);
+      assert.equal(x[x.indexOf('-x264-params') + 1], 'sync-lookahead=0', p);
+      assert.equal(x[x.indexOf('-threads') + 1], '3', p);
+    }
   });
 
   it('the CPU backend never hands encoding to the native engine, even with NVENC or QuickSync present', async () => {

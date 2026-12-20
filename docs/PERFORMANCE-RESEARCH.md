@@ -1610,6 +1610,43 @@ Chất lượng, 4 s so với bản `libx264 --crf 0`, PSNR Y thường / low-po
 
 Profile cuối, `dom-motion` 12 s (6,64 s): engine 3D 59%, VideoDecode (VDENC) 56%, CPU 77% của 4 luồng (GPU process 81%, renderer 80%, process chính 63%, `System` 48% một luồng; parsecd của máy 10%). Không engine GPU nào đầy; CPU 2 nhân / 4 luồng gần trần (HT không cho thêm gấp đôi). `npm test`: RTX 3060 Laptop 191 pass, 0 fail; Intel 182 pass, 2 fail (hai test đo thời gian đã biết: `sameRafTurn` 2,49 ms, `j-js-error` 2,56 s).
 
+### Vòng 59 — Byte khác nhau trên CI Linux: lookahead thread của libx264 (đúng 1 macroblock)
+
+Test `compositeTransforms:false w=2 must match w=1 byte-for-byte on dom-motion` fail khoảng 1/10 lần chạy CI Linux. Hai lần fail ở hai ngày khác nhau ra **cùng một hash sai** (`dc2a211dea2a`, w=2) so với hash đúng `bb577f3b191e`.
+
+**Tái hiện.** Lặp riêng cặp render w=1/w=2 (cả chuỗi render của test, có và không có cache Chromium) trên runner: 0/540 lệch. Lặp cả `node --test` trên 10 runner song song, mỗi runner 48 phút, và giữ file khi lệch (`DEBUG_OUT`): 1 lệch trên 138 lần chạy bộ test, cùng hash sai. Trên Windows (backend CPU, x264) 44/44 trùng, kể cả khi ghim 2 CPU.
+
+**Lệch ở đâu.** Frame 49 (frame thứ 19 trên 30 của segment 1): 43 pixel, chênh tối đa 2 mức (PSNR 76,6 dB), gói trong đúng một macroblock 16×16 (x 304–319, y 64–79); frame 50–59 khác theo vì P-frame. Không phải frame cũ (PSNR so với frame 48/50 chỉ ~16 dB).
+
+**Trước hay sau encoder.** Ghi mọi frame YUV đưa vào ffmpeg (biến môi trường tạm trong `native-acc.cjs`) và lặp render w=2 năm lần mỗi lần chạy bộ test: 2 lần lệch, cả hai **0/120 frame YUV khác**, mp4 vẫn là `dc2a…`. Tức capture đúng, lệch nằm ở ffmpeg/libx264. Đường pipe an toàn: buffer chỉ trả về pool sau callback của `write`.
+
+**libx264 với cùng input.** Encode lại 30 frame YUV của segment 1 bằng đúng tham số (`veryfast`, CRF 16, `-threads 2`), ffmpeg 6.1.1 của Ubuntu, 4 vCPU, 6 tiến trình bận CPU chạy nền:
+
+| Biến thể | Kết quả |
+| --- | --- |
+| Mặc định, từ file (800 lần) hoặc stream có nghỉ giữa các frame (2.000 lần, 1.200 lần khi máy bận) | cùng hash |
+| Mặc định, stream liên tục, máy bận | `a38c…`, **0–0,5% ra `537d…`** tùy máy (29 lần trên 16.200) |
+| `sync-lookahead=0` | **luôn `537d…`** (21.000/21.000) |
+| `weightp=0` | `bfe1…`, đôi khi `b004…` |
+| `weightp=0:sync-lookahead=0` | luôn `b004…` (12.000/12.000) |
+| `-threads 1` | 1.200/1.200 cùng hash |
+| `sliced-threads=1` | 3.000/3.000 cùng hash |
+| `threads=3:sync-lookahead=0` | 9.000/9.000 cùng hash |
+
+Lookahead thread của x264 quyết định loại frame và QP cho `rc-lookahead` frame cuối (10 với `veryfast`) tùy lúc nó thấy hết input; thỉnh thoảng nó ra đúng quyết định của chế độ lookahead đồng bộ. Khớp với chỗ lệch bắt đầu ở frame 19/30. Trên Windows (ffmpeg 9.1) không bắt được lần nào trong 144 lần, nhưng cùng cơ chế.
+
+**Chọn cách sửa: tốc độ khi x264 là nút thắt.** Encode thuần, 2 encode cùng lúc (như 2 worker), trung vị:
+
+| Máy | Clip | `-threads 2` (cũ) | `sync-lookahead=0` | `threads=3` + `sync-lookahead=0` | `sliced-threads` | `-threads 1` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Runner 4 vCPU (3 máy) | 1080x1920, 120 frame | 1,07–1,22 s | +9–10% | +5–7% | +9–11% | |
+| Runner 4 vCPU (3 máy) | 720p, 180 frame | 0,66–0,76 s | +8–12% | +5–8% | +10–11% | |
+| i3-7100T | 1080x1920 | 1,79 s | +16% | +11% | +6% | |
+| i3-7100T | 720p | 1,53 s | +8% | +5% | +6% | |
+| RTX 3060 Laptop, render GPU `--encoder x264` (nhiễu) | 1080x1920 6 s | 4,61–4,65 s | 5,53 s | 4,79 s | 4,67–5,04 s | 6,03 s |
+
+Render nguyên clip trên backend CPU (runner, 1080x1920@60 6 s, 4 lần xen kẽ): cả bốn biến thể trong ±1% (5,47–6,23 s), vì x264 không phải nút thắt ở đó. Slice tăng dung lượng ~1%; `threads=3` + `sync-lookahead=0` giữ nguyên dung lượng. Ship `-threads 3 -x264-params sync-lookahead=0` cho mọi preset; unit test giữ tham số này. Sau khi sửa: w=1/2/4 cùng byte trên Windows (backend CPU, x264).
+
 ## 5. Các giả thuyết đã bị bác bỏ
 
 Đọc bảng này trước khi đề xuất tối ưu mới, để không đo lại những thứ đã đo.
@@ -1702,6 +1739,9 @@ Profile cuối, `dom-motion` 12 s (6,64 s): engine 3D 59%, VideoDecode (VDENC) 5
 | Kích hoạt MFT trước khi tạo device D3D11 bỏ được ~300 ms khởi động | `ActivateObject` vẫn ~300 ms khi chạy song song, gắn D3D manager vẫn chờ device; 2 s −1,4%, 6 s 0% | 58 |
 | Đợt kernel trên HD 630 do driver đồ hoạ | Luồng nóng là `ExpWorkerThread → MiRebuildLargePages` của ntoskrnl, do demand-zero fault của Chromium | 58 |
 | Low-power làm hash thay đổi | Trace NV12 trước encoder khác 1–3 frame ở cả hai chế độ | 58 |
+| Byte lệch hiếm trên CI Linux do capture của Chromium (tile raster lại) | Frame YUV đưa vào ffmpeg giống hệt (0/120 khác) ở cả hai lần lệch bắt được; lệch nằm trong libx264 | 59 |
+| `weightp=0` làm frame thread của x264 tất định | Vẫn lệch 0,1–0,6%; chỉ `sync-lookahead=0` (hoặc slice, hoặc 1 luồng) bỏ được | 59 |
+| `-threads 1` là cách rẻ nhất để x264 tất định | Chậm hơn 25–30% khi x264 là nút thắt (render GPU `--encoder x264`) | 59 |
 
 ## 6. Các thay đổi không làm nhanh hơn
 

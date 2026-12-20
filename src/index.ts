@@ -694,7 +694,7 @@ export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilitie
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   if (input.backend === 'cpu') {
     // CPU backend: each worker is a single-threaded capture loop (Electron main thread ~14 ms per
-    // 1080x1920 paint) plus compositor, renderer and 2 x264 threads, so throughput scales with cores
+    // 1080x1920 paint) plus compositor, renderer and libx264 (3 threads), so throughput scales with cores
     // until they saturate. Measured on 4 cores, dom-motion 1080x1920: sub=1 best at 3 workers
     // (x264 needs the spare core), sub=8 best at 4. No NVENC or GPU start-up cost to amortize, so
     // there is no short-clip cap; render() splits short clips evenly ('auto' segments) instead.
@@ -958,8 +958,16 @@ export function buildFfmpegArgs(
     // 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline, on the CPU backend
     // and on Windows without a hardware encoder alike (an Intel i3-7100T took 32.6 ms per frame).
     // --preset picks the trade-off: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
+    // sync-lookahead=0: x264's lookahead thread decides the frame types and QPs of the last
+    // rc-lookahead frames of a segment depending on when it sees the end of input, so under CPU
+    // load the same frames occasionally encoded to different bytes (0.1-0.5% of encodes of a
+    // 30-frame segment on GitHub's Linux runners; one macroblock 10 frames before the segment end).
+    // That broke byte-identical output across worker counts. The lookahead now runs inside the
+    // encoding threads (30000 of 30000 encodes identical under load) and the third thread makes up
+    // for the lookahead thread it replaces: pure encode is 5-11% slower than before, a whole render
+    // on the CPU backend is unchanged (libx264 is not its bottleneck), file size is unchanged.
     const x264Preset = preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast';
-    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
+    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '3', '-x264-params', 'sync-lookahead=0'];
   }
 
   return [
