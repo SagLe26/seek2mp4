@@ -725,6 +725,29 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
       if (prev === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prev;
     }
   });
+
+  it('never trusts Direct NVENC on a non-NVIDIA render adapter even when nvencAvailable is true', async () => {
+    // Leftover nvEncodeAPI64.dll on an AMD/Intel system makes the native DLL probe report nvencAvailable: true.
+    const { hasDirectEncoder } = await import('../dist/index.js');
+    const base = { gpuRenderer: 'x', nvencAvailable: true, nvencEngines: 1, nvencEnginesSource: 'dxgi', physicalGpus: 0, vramMiB: 8192,
+      physicalCores: 8, gpus: [], nvofAvailable: false, nvofApiVersion: '', adapterVendorId: 0, mfEncoder: '' };
+    const prevBackend = process.env.SEEK2MP4_BACKEND;
+    const prevNvenc = process.env.SEEK2MP4_NVENC;
+    process.env.SEEK2MP4_BACKEND = 'gpu';
+    delete process.env.SEEK2MP4_NVENC;
+    try {
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x1002 }), false);
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x1022 }), false);
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x8086 }), false);
+      if (process.platform === 'win32') {
+        assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x10de }), true);
+        assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0 }), true);
+      }
+    } finally {
+      if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
+      if (prevNvenc === undefined) delete process.env.SEEK2MP4_NVENC; else process.env.SEEK2MP4_NVENC = prevNvenc;
+    }
+  });
 });
 
 describe('Native zero-FFmpeg MP4 audio extraction & pass-through muxing', () => {

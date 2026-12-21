@@ -589,6 +589,25 @@ function tryLoadNativeAddonNode(): any {
 let memoizedLiveGpuCaps: GpuCapabilities | null = null;
 let memoizedGpuFingerprint: string | null = null;
 
+function sanitizeNvencForVendor(caps: GpuCapabilities): GpuCapabilities {
+  // nvencAvailable from the addon only means nvEncodeAPI64.dll loads and creates its function
+  // list; a machine with leftover NVIDIA driver files but an AMD/Intel render adapter (no
+  // usable NVIDIA device) still reports a phantom NVENC engine, and Direct NVENC then produces
+  // no segment at all. Direct NVENC frames stay on the render adapter, so only trust the probe
+  // when that adapter is NVIDIA; an unknown vendor (0) keeps the old behaviour.
+  if (caps.adapterVendorId && caps.adapterVendorId !== 0x10de) {
+    return {
+      ...caps,
+      nvencAvailable: false,
+      nvencEngines: 0,
+      nvencEnginesSource: 'none',
+      nvofAvailable: false,
+      nvofApiVersion: ''
+    };
+  }
+  return caps;
+}
+
 function applyNvencEnginesEnvOverride(caps: GpuCapabilities): GpuCapabilities {
   const envRaw = Number(process.env.SEEK2MP4_NVENC_ENGINES);
   if (Number.isInteger(envRaw) && envRaw >= 1 && envRaw <= 16) {
@@ -651,10 +670,11 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
         adapterVendorId: Number(c.adapterVendorId) || 0,
         mfEncoder: String(c.mfEncoder || '')
       };
+      const sanitized = sanitizeNvencForVendor(caps);
       if (!process.env.SEEK2MP4_NVENC_ENGINES) {
-        memoizedLiveGpuCaps = caps;
+        memoizedLiveGpuCaps = sanitized;
       }
-      return applyNvencEnginesEnvOverride(caps);
+      return applyNvencEnginesEnvOverride(sanitized);
     } catch {}
   }
   const fallback: GpuCapabilities = {
@@ -681,7 +701,7 @@ function resolveGpuCapabilitiesInternal(live: boolean): { caps: GpuCapabilities;
     }
     const cached = readValidatedSetupGpuCaps();
     if (cached) {
-      return { caps: applyNvencEnginesEnvOverride(cached), fromSetupCache: true };
+      return { caps: applyNvencEnginesEnvOverride(sanitizeNvencForVendor(cached)), fromSetupCache: true };
     }
   }
   return { caps: probeLiveGpuCapabilities(), fromSetupCache: false };
@@ -793,6 +813,8 @@ function hasNativeNvencFast(gpuCaps?: GpuCapabilities): boolean {
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return false;
   if (String(process.env.SEEK2MP4_NVENC || '').toLowerCase() === 'ffmpeg') return false;
   if (gpuCaps) {
+    // Caps cached by an older setup state can still claim NVENC on an AMD/Intel adapter.
+    if (gpuCaps.adapterVendorId && gpuCaps.adapterVendorId !== 0x10de) return false;
     return gpuCaps.nvencAvailable && getNativeDirectAddon() !== null;
   }
   const addon = tryLoadNativeAddonNode();

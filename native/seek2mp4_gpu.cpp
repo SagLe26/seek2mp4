@@ -1158,6 +1158,7 @@ struct SharedGpu {
   std::string gpuRenderer;
   std::string adapterName;
   int adapterVramMiB = 0;
+  unsigned adapterVendorId = 0;
   LUID adapterLuid = {};
   bool hasAdapterLuid = false;
   std::mutex nvofMtx; // NVOF lifecycle (create/init/register/unregister/destroy) across engines
@@ -1235,6 +1236,7 @@ struct SharedGpu {
           adapterName = nameBuf;
           adapterVramMiB = (int)(ad.DedicatedVideoMemory / (1024ULL * 1024ULL));
           gpuRenderer = std::string("D3D11 Native (") + nameBuf + ")";
+          adapterVendorId = ad.VendorId;
           adapterLuid = ad.AdapterLuid;
           hasAdapterLuid = true;
         }
@@ -1244,6 +1246,11 @@ struct SharedGpu {
     }
     if (gpuRenderer.empty()) gpuRenderer = "D3D11 Native Hardware GPU";
     ready = true;
+  }
+
+  bool isNvidiaOrUnknownAdapter() {
+    std::lock_guard<std::mutex> lk(initMtx);
+    return adapterVendorId == 0 || adapterVendorId == 0x10de;
   }
 
   std::string getRendererName() {
@@ -1385,8 +1392,12 @@ struct SharedGpu {
       }
     }
     caps.physicalCores = detect_physical_cpu_cores();
-    caps.nvencAvailable = ensureNvencApi();
-    caps.nvofAvailable = d3dOk ? ensureNvofApi(tmpDev, tmpCtx) : false;
+    // ensureNvencApi() only verifies nvEncodeAPI64.dll loads; leftover driver files on an
+    // AMD/Intel render adapter would otherwise report phantom NVENC support. Direct NVENC and
+    // NVOF stay on the render adapter, so gate both on NVIDIA (unknown vendor 0 keeps old behaviour).
+    const bool nvidiaAdapter = caps.adapterVendorId == 0 || caps.adapterVendorId == 0x10de;
+    caps.nvencAvailable = d3dOk && nvidiaAdapter && ensureNvencApi();
+    caps.nvofAvailable = (d3dOk && nvidiaAdapter) ? ensureNvofApi(tmpDev, tmpCtx) : false;
     if (tmpCtx) tmpCtx->Release();
     if (tmpDev) tmpDev->Release();
     {
@@ -4598,7 +4609,7 @@ static std::string format_renderer_label(const Engine* e) {
 }
 
 static napi_value js_hasNativeNvenc(napi_env env, napi_callback_info) {
-  bool ok = gGpu.probeHardwareD3D11() && gGpu.ensureNvencApi();
+  bool ok = gGpu.probeHardwareD3D11() && gGpu.isNvidiaOrUnknownAdapter() && gGpu.ensureNvencApi();
   napi_value out; p_get_boolean(env, ok, &out); return out;
 }
 
