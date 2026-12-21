@@ -2,6 +2,12 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.9 - 2026-12-21
+
+AMD and Intel GPUs on Windows machines with leftover NVIDIA driver files.
+
+- **Do not mistake leftover NVIDIA DLLs for Direct NVENC on non-NVIDIA GPUs.** On a Windows machine with an AMD Radeon RX 9060 XT and leftover `nvEncodeAPI64.dll` / `nvofapi64.dll` files (no usable NVIDIA device), the native addon reported `nvencAvailable: true` with `nvencEngines: 1` because loading `nvEncodeAPI64.dll` succeeded. `setup` and `render` then chose Direct NVENC on the AMD adapter, which produced no segments and failed with `ENOENT ... seg-0000.mp4`. Both the native addon (`queryCapabilities` and `hasNativeNvenc`) and TypeScript (`sanitizeNvencForVendor` for live and cached caps, plus `hasNativeNvencFast`) now only trust NVENC/NVOF when the render adapter vendor is NVIDIA (`0x10de`) or unknown (`0`). Hybrid machines keep their NVML device list so the `gpu-adapter` check still fires. A unit test covers non-NVIDIA vendor rejection (it failed before this change).
+
 ## 0.2.8 - 2026-12-20
 
 View Transitions on a loaded machine.
