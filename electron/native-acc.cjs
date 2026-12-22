@@ -18,9 +18,9 @@ function tryLoadNativeAddon() {
   }
 }
 
-function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, hasPendingGpu }) {
-  const pool = [];
-  for (let i = 0; i < poolSize; i++) pool.push(Buffer.allocUnsafe(frameBytes));
+function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, hasPendingGpu, sharedPool, onWritten }) {
+  const pool = sharedPool || [];
+  if (!sharedPool) for (let i = 0; i < poolSize; i++) pool.push(Buffer.allocUnsafe(frameBytes));
   const queue = [];
   let writePaused = false;
   let inFlightWrites = 0;
@@ -56,6 +56,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
       const ok = stream.write(w.buf, () => {
         inFlightWrites--;
         release(w.buf);
+        if (onWritten) onWritten();
         maybeResolveIdle();
       });
       if (w.onDone) { const cb = w.onDone; w.onDone = null; cb(); }
@@ -107,7 +108,8 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
       maybeResolveIdle();
     });
   };
-  return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle };
+  const size = () => queue.length + inFlightWrites;
+  return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle, size };
 }
 
 // `addonOverride` swaps in another engine with the same API (electron/cpu-acc.cjs on the CPU backend).
@@ -117,6 +119,11 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
 
   const wantDirectNvenc = encoder === 'nvenc'
     && String(process.env.SEEK2MP4_NVENC || '').toLowerCase() !== 'ffmpeg';
+  // QuickSync / AMF through the Media Foundation encoder MFT: frames stay on the GPU like Direct
+  // NVENC. The addon decides per adapter (Intel by default, AMD with SEEK2MP4_MF=1); SEEK2MP4_MF=0
+  // keeps ffmpeg.
+  const wantDirectMf = (encoder === 'qsv' || encoder === 'amf')
+    && String(process.env.SEEK2MP4_MF ?? '').trim() !== '0';
   const wantNvof = blurMode === 'optical-flow';
   const shutterNum = Number.isFinite(Number(shutter)) ? Number(shutter) : 0.5;
   const presetMode = preset === 'fast' ? 1 : preset === 'quality' ? 2 : 0;
@@ -129,13 +136,13 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
         Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
         atlasCols, atlasRows,
-        wantNvof ? 1 : 0, shutterNum, presetMode
+        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0
       )
       : addon.init(
         W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
         Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
         atlasCols, atlasRows,
-        wantNvof ? 1 : 0, shutterNum, presetMode
+        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0
       );
   } catch (err) {
     if (wantNvof) throw err;
@@ -149,14 +156,23 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   const engineId = initRes.id;
   const yuvBytes = initRes.yuvBytes;
   const gpuRenderer = initRes.gpuRenderer;
+  // True for every encoder the engine drives itself (Direct NVENC or Media Foundation).
   const nvencActive = Boolean(initRes.nvencActive);
+  const directEncoder = String(initRes.directEncoder || (nvencActive ? 'nvenc' : ''));
   const nvofActive = Boolean(initRes.nvofActive);
 
   let ff = null;
   let ffExit = null;
   let ffErr = '';
   let ffClosed = false;
-  let drainingFf = null;
+  // ffmpeg processes of finished segments that are still encoding their last frames and writing the
+  // file. With h264_qsv the next segment's ffmpeg starts while one of them finishes: each QuickSync
+  // process spends ~375 ms initialising, and waiting for the old one to exit cost ~0.5 s per segment
+  // boundary on an Intel HD 630 with one worker (round 56). Other encoders keep one process per worker
+  // unless SEEK2MP4_FF_OVERLAP=N sets how many may still be finishing (0 turns it off for QuickSync).
+  // h264_nvenc never overlaps: consumer NVIDIA drivers limit concurrent NVENC sessions.
+  const drainingFfs = new Set();
+  let overlapLimit = 0;
   let pendingFfmpegArgs = null;
   let pendingFfmpegMeta = null;
   let liveFfmpegCount = 0;
@@ -171,7 +187,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   // differs from the first. A page that animates differs at its second frame, so this costs one
   // CRC of a frame (~1 ms at 1080x1920); a segment whose frames are all identical reports the
   // shared CRC, and the pool fails a virtual-time render whose whole output is one still image.
-  // With direct NVENC the frames never reach JavaScript: the segment reports null (unknown).
+  // With a direct encoder (Direct NVENC, Media Foundation) the frames never reach JavaScript: the
+  // engine hashes each NV12 frame on the GPU instead (finishNvencSegment's stillFrames/stillDigest).
   let stillFrames = 0;
   let stillCrc = -1;
   let stillVaries = false;
@@ -183,6 +200,10 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     stillFrames++;
   };
   const stillState = () => (nvencActive ? null : { frames: stillFrames, crc: stillVaries ? null : stillCrc });
+  const directStillState = (fRes) => {
+    if (!fRes || !fRes.ok || typeof fRes.stillFrames !== 'number' || typeof fRes.stillDigest !== 'number') return null;
+    return { frames: fRes.stillFrames, crc: fRes.stillDigest >= 0 ? fRes.stillDigest : null };
+  };
   let fatalError = null;
   const heldTextureCallbacks = [];
   const heldTokenMap = new Map();
@@ -261,14 +282,52 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     }));
   }
 
-  const yuvRing = nvencActive ? null : createYuvRing({
-    frameBytes: yuvBytes,
-    poolSize: 10,
-    getStream: () => (ff ? ff.stdin : null),
-    isDeferred: () => Boolean(pendingFfmpegArgs && !ff),
-    isClosed: () => ffClosed,
-    hasPendingGpu: () => pendingYuvCount > 0
-  });
+  // One write lane per ffmpeg process: a lane's ring writes only to its own process's stdin, so the
+  // next segment can feed a new process while the previous one still takes its last frames.
+  const yuvPool = [];
+  if (!nvencActive) for (let i = 0; i < 10; i++) yuvPool.push(Buffer.allocUnsafe(yuvBytes));
+  let curLane = null;
+  const makeLane = () => {
+    // expect: this segment has ffmpeg args, so frames wait for its (possibly deferred) spawn. Without
+    // args there is no process and frames are dropped, as before.
+    const lane = { proc: null, exitP: null, closed: false, expect: false, ring: null, spawned: null, resolveSpawned: null };
+    lane.spawned = new Promise((r) => { lane.resolveSpawned = r; });
+    lane.ring = createYuvRing({
+      frameBytes: yuvBytes,
+      poolSize: 10,
+      sharedPool: yuvPool,
+      getStream: () => (lane.proc ? lane.proc.stdin : null),
+      isDeferred: () => lane.expect && !lane.proc && !lane.closed,
+      isClosed: () => lane.closed,
+      hasPendingGpu: () => lane === curLane && pendingYuvCount > 0,
+      onWritten: () => checkBacklog()
+    });
+    return lane;
+  };
+  // Frames read back but not yet taken by ffmpeg, across lanes. With overlap on, capture no longer waits
+  // at segment boundaries, and on the HD 630 the queue reached ~800 MB in the main process. While it is
+  // over SEEK2MP4_YUV_BACKLOG_MB (default 256 MB, ~86 frames at 1080x1920, ~21 at 4K) the worker holds
+  // the page's next frame. Without overlap the queue is left as it was before 0.2.4.
+  const backlogLimit = Math.max(8, Math.floor((Number(process.env.SEEK2MP4_YUV_BACKLOG_MB) || 256) * 1048576 / Math.max(1, yuvBytes || 1)));
+  const backlogWaiters = [];
+  const yuvBacklog = () => {
+    if (!curLane) return 0;
+    let n = curLane.ring.size();
+    for (const e of drainingFfs) if (e.lane) n += e.lane.ring.size();
+    return n;
+  };
+  const checkBacklog = () => {
+    while (backlogWaiters.length > 0 && (fatalError || yuvBacklog() < backlogLimit)) {
+      const fn = backlogWaiters.shift();
+      try { fn(); } catch {}
+    }
+  };
+  const whenBacklogRoom = (fn) => {
+    if (nvencActive || overlapLimit === 0 || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
+    backlogWaiters.push(fn);
+  };
+  curLane = nvencActive ? null : makeLane();
+  let yuvRing = curLane ? curLane.ring : null;
 
   const cancelPoll = () => {
     if (pollTimer !== null) {
@@ -326,8 +385,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   };
 
   const spawnFfmpeg = (ffmpegArgs, segIndex, segEpoch) => {
-    if (liveFfmpegCount > 0 || ff || drainingFf) {
-      failFatal('seek2mp4 invariant violation: attempted concurrent ffmpeg spawn (live=' + liveFfmpegCount + ')');
+    if (ff || drainingFfs.size > overlapLimit || liveFfmpegCount > drainingFfs.size) {
+      failFatal('seek2mp4 invariant violation: attempted concurrent ffmpeg spawn (live=' + liveFfmpegCount + ', draining=' + drainingFfs.size + ')');
       return;
     }
     const errBox = { text: '' };
@@ -349,6 +408,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       }
     };
     ff = proc;
+    const lane = curLane;
+    const markLaneClosed = () => { if (lane && lane.proc === proc) lane.closed = true; };
     if (proc.pid && onFfmpegSpawn) onFfmpegSpawn({ pid: proc.pid, segIndex, segEpoch });
     proc.stderr.on('data', (chunk) => {
       errBox.text += chunk.toString('utf8');
@@ -365,17 +426,26 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       }
     };
     ffExit = new Promise((resolve) => { resolveExit = resolve; });
+    if (lane) {
+      lane.proc = proc;
+      lane.exitP = ffExit;
+      lane.closed = false;
+      lane.resolveSpawned();
+    }
     proc.on('error', (err) => {
       errBox.text += '\n' + (err?.message || String(err));
       if (ff === proc) ffClosed = true;
+      markLaneClosed();
       settleExit({ code: -1, sig: null, err: errBox.text });
     });
     proc.on('close', (code, sig) => {
       if (ff === proc) ffClosed = true;
+      markLaneClosed();
       settleExit({ code: code ?? -1, sig, err: errBox.text });
     });
     proc.stdin.on('error', () => {
       if (ff === proc) ffClosed = true;
+      markLaneClosed();
     });
   };
 
@@ -398,6 +468,11 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       ffExit = null;
       ffClosed = false;
       yuvRing.reset();
+      curLane.proc = null;
+      curLane.exitP = null;
+      curLane.closed = false;
+      curLane.expect = false;
+      curLane.spawned = new Promise((r) => { curLane.resolveSpawned = r; });
     }
     releaseAllPaintTokens();
     pendingFfmpegArgs = null;
@@ -434,7 +509,17 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     }
 
     if (!nvencActive) {
-      if (drainingFf) {
+      const ovEnv = process.env.SEEK2MP4_FF_OVERLAP;
+      const args = Array.isArray(ffmpegArgs) ? ffmpegArgs : [];
+      overlapLimit = args.includes('h264_nvenc')
+        ? 0
+        : (ovEnv !== undefined && ovEnv !== '' && Number.isFinite(Number(ovEnv))
+            ? Math.min(4, Math.max(0, Math.floor(Number(ovEnv))))
+            : (args.includes('h264_qsv') ? 1 : 0));
+      checkBacklog();
+      curLane.expect = args.length > 0;
+      if (!curLane.expect) curLane.resolveSpawned();
+      if (drainingFfs.size > overlapLimit) {
         pendingFfmpegArgs = ffmpegArgs;
         pendingFfmpegMeta = { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
       } else if (Array.isArray(ffmpegArgs) && ffmpegArgs.length > 0) {
@@ -571,7 +656,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         gpuRenderer: st.gpuRenderer || gpuRenderer,
         finalEpoch: st.finalEpoch,
         rawH264: true,
-        still: null
+        still: directStillState(fRes)
       };
     }
 
@@ -580,21 +665,42 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     while (pendingYuvCount > 0) {
       if (drainYuv(true) === 0) break;
     }
-    await yuvRing.waitIdle();
-
-    const proc = ff;
-    const exitP = ffExit;
+    // The segment's ffmpeg may not exist yet: its spawn waits while older processes finish (always
+    // so without overlap). Its frames stay queued in the lane until then.
+    const lane = curLane;
+    if (lane.expect && !lane.proc && !fatalError) await lane.spawned;
+    const proc = lane.proc;
+    const exitP = lane.exitP;
+    const endInput = () => {
+      if (proc && proc.stdin && proc.stdin.writable) {
+        try { proc.stdin.end(); } catch {}
+      }
+    };
+    let written;
+    let doneLane = null;
+    if (overlapLimit > 0) {
+      // Hand the frames still queued for this segment to its own lane and return: the next segment
+      // starts capturing into a new ffmpeg (which initialises its encoder meanwhile) while this one
+      // takes its last frames. Older lanes finish writing first, so at most one lane is behind.
+      for (const e of drainingFfs) await e.written;
+      doneLane = lane;
+      curLane = makeLane();
+      yuvRing = curLane.ring;
+      written = doneLane.ring.waitIdle().then(endInput);
+    } else {
+      await lane.ring.waitIdle();
+      endInput();
+      written = Promise.resolve();
+    }
     ff = null;
     ffExit = null;
     ffClosed = false;
-    if (proc && proc.stdin && proc.stdin.writable) {
-      try { proc.stdin.end(); } catch {}
-    }
     const st = addon.getStats(engineId);
-    const entry = { segIndex, segEpoch: stampEpoch, proc, donePromise: null };
-    entry.donePromise = (exitP ? exitP : Promise.resolve({ code: 0, sig: null, err: '' })).then((exited) => {
+    const entry = { segIndex, segEpoch: stampEpoch, proc, lane: doneLane, written, donePromise: null };
+    entry.donePromise = written.then(() => (exitP ? exitP : { code: 0, sig: null, err: '' })).then((exited) => {
       const drainMs = performance.now() - t0;
-      if (drainingFf === entry) drainingFf = null;
+      drainingFfs.delete(entry);
+      checkBacklog();
       if (onDrainDone) {
         onDrainDone({
           segIndex,
@@ -606,7 +712,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
           rawH264: false
         });
       }
-      if (pendingFfmpegArgs && !ff && !fatalError) {
+      if (pendingFfmpegArgs && !ff && !fatalError && drainingFfs.size <= overlapLimit) {
         const args = pendingFfmpegArgs;
         const meta = pendingFfmpegMeta || { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
         pendingFfmpegArgs = null;
@@ -616,7 +722,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       }
       return exited;
     });
-    drainingFf = entry;
+    drainingFfs.add(entry);
 
     return {
       code: 0,
@@ -644,7 +750,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   };
 
   const waitDrainIdle = async () => {
-    if (drainingFf) await drainingFf.donePromise;
+    while (drainingFfs.size > 0) await Promise.all([...drainingFfs].map((e) => e.donePromise));
     return true;
   };
 
@@ -658,8 +764,13 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     pendingFfmpegArgs = null;
     pendingFfmpegMeta = null;
     if (yuvRing) yuvRing.abort();
+    if (curLane) curLane.resolveSpawned();
+    while (backlogWaiters.length > 0) { const fn = backlogWaiters.shift(); try { fn(); } catch {} }
     if (ff && !ffClosed) { try { ff.kill(); } catch {} }
-    if (drainingFf && drainingFf.proc) { try { drainingFf.proc.kill(); } catch {} }
+    for (const e of drainingFfs) {
+      if (e.lane) e.lane.ring.abort();
+      if (e.proc) { try { e.proc.kill(); } catch {} }
+    }
   };
 
   const destroy = () => {
@@ -748,6 +859,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   return {
     gpuRenderer,
     nvencActive,
+    directEncoder,
     nvofActive,
     openNativeVideo,
     updateNativeVideoRect,
@@ -755,6 +867,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     beginSegment,
     processPaint,
     finishAsyncDrain,
+    whenBacklogRoom,
     truncateSegment,
     finishCoopChunk,
     openCoopInput,

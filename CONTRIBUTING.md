@@ -4,12 +4,14 @@ Thanks for helping. The most useful contribution is a bug report that someone el
 
 ## Reporting a bug
 
-Open an [issue](https://github.com/TongDucThanhNam/seek2mp4/issues) with:
+[Open an issue](https://github.com/TongDucThanhNam/seek2mp4/issues/new/choose) and pick a form: **Setup or install problem** or **Render problem**. They ask for:
 
 1. the smallest HTML page that shows the problem (inline it, or attach it);
 2. the exact command or `render()` call;
-3. the output of `npx seek2mp4 setup --json` (it lists the OS, GPU, encoder and backend);
+3. the output of `npx seek2mp4 setup --json` (Node.js, the Electron runtime, the GPU, NVENC, ffmpeg and the self-test), plus `npx seek2mp4 --version` and your OS, CPU and GPU, which the report does not include;
 4. what you expected and what you got. For wrong frames, say which time `t` and attach a frame if you can (`ffmpeg -ss <t> -i out.mp4 -frames:v 1 frame.png`).
+
+Please report security problems privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## Building and testing
 
@@ -21,6 +23,7 @@ cd seek2mp4
 npm ci
 npm run build
 node dist/cli.js setup        # downloads Electron and runs the self-test
+node bench/ai-pages/setup.mjs # once: pinned libraries that one render test needs
 npm test                      # builds, then runs test/*.test.mjs
 ```
 

@@ -1,23 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="512" viewBox="0 0 880 512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="598" viewBox="0 0 880 598" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
 <title id="t">seek2mp4 speed-up over Playwright screenshots + ffmpeg</title>
-<desc id="d">Windows, RTX 5060 desktop (GPU path): DOM page, 6 s 1080x1920 5.0x, 8-subframe motion blur 14.5x, Motion blur with --nvof 31x; Linux cloud VM, 4 vCPU, no GPU: Canvas reel, 15 s 1080p60 1.8x, DOM page, 6 s 1080x1920 2.1x, 8-subframe motion blur, 2 s 3.2x; Google Colab, CPU runtime: DOM page, 6 s 1080x1920 1.7x, 8-subframe motion blur, 2 s 2.7x; Google Colab, T4 runtime: DOM page, 6 s 1080x1920 2.2x, WebGL page, 4 s 14x</desc>
-<rect width="880" height="512" rx="8" fill="#0d1117"/>
+<desc id="d">Windows, RTX 5060 desktop (GPU path): DOM page, 6 s 1080x1920 5.0x, 8-subframe motion blur 14.5x, Motion blur with --nvof 31x; Windows, Intel Core i3-7100T + HD 630 iGPU (Direct QuickSync): DOM page, 6 s 1080x1920 3.9x, 8-subframe motion blur, 2 s 4.5x; Linux cloud VM, 4 vCPU, no GPU: Canvas reel, 15 s 1080p60 1.5x, DOM page, 6 s 1080x1920 1.6x, 8-subframe motion blur, 2 s 2.4x; Google Colab, CPU runtime: DOM page, 6 s 1080x1920 1.7x, 8-subframe motion blur, 2 s 2.7x; Google Colab, T4 runtime: DOM page, 6 s 1080x1920 2.2x, WebGL page, 4 s 14x</desc>
+<rect width="880" height="598" rx="8" fill="#0d1117"/>
 <text x="20" y="30" font-size="17" font-weight="600" fill="#e6edf3">How much faster than Playwright screenshots + ffmpeg</text>
 <text x="20" y="52" font-size="13" fill="#9198a1">Same machine, same page, wall time including start-up. 1x = as fast as Playwright.</text>
-<line x1="331.4" y1="78" x2="331.4" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="331.4" y="478" font-size="12" fill="#9198a1" text-anchor="middle">5x</text>
-<line x1="412.9" y1="78" x2="412.9" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="412.9" y="478" font-size="12" fill="#9198a1" text-anchor="middle">10x</text>
-<line x1="494.3" y1="78" x2="494.3" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="494.3" y="478" font-size="12" fill="#9198a1" text-anchor="middle">15x</text>
-<line x1="575.7" y1="78" x2="575.7" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="575.7" y="478" font-size="12" fill="#9198a1" text-anchor="middle">20x</text>
-<line x1="657.1" y1="78" x2="657.1" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="657.1" y="478" font-size="12" fill="#9198a1" text-anchor="middle">25x</text>
-<line x1="738.6" y1="78" x2="738.6" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="738.6" y="478" font-size="12" fill="#9198a1" text-anchor="middle">30x</text>
-<line x1="820.0" y1="78" x2="820.0" y2="460" stroke="#30363d" stroke-width="1"/>
-<text x="820.0" y="478" font-size="12" fill="#9198a1" text-anchor="middle">35x</text>
+<line x1="331.4" y1="78" x2="331.4" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="331.4" y="564" font-size="12" fill="#9198a1" text-anchor="middle">5x</text>
+<line x1="412.9" y1="78" x2="412.9" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="412.9" y="564" font-size="12" fill="#9198a1" text-anchor="middle">10x</text>
+<line x1="494.3" y1="78" x2="494.3" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="494.3" y="564" font-size="12" fill="#9198a1" text-anchor="middle">15x</text>
+<line x1="575.7" y1="78" x2="575.7" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="575.7" y="564" font-size="12" fill="#9198a1" text-anchor="middle">20x</text>
+<line x1="657.1" y1="78" x2="657.1" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="657.1" y="564" font-size="12" fill="#9198a1" text-anchor="middle">25x</text>
+<line x1="738.6" y1="78" x2="738.6" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="738.6" y="564" font-size="12" fill="#9198a1" text-anchor="middle">30x</text>
+<line x1="820.0" y1="78" x2="820.0" y2="546" stroke="#30363d" stroke-width="1"/>
+<text x="820.0" y="564" font-size="12" fill="#9198a1" text-anchor="middle">35x</text>
 <text x="20" y="84" font-size="13" font-weight="600" fill="#e6edf3">Windows, RTX 5060 desktop (GPU path)</text>
 <text x="32" y="108" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
 <path d="M250,97 H327.8 Q331.8,97 331.8,101 V107 Q331.8,111 327.8,111 H250 Z" fill="#338ced"/>
@@ -28,31 +28,38 @@
 <text x="32" y="160" font-size="13" fill="#9198a1">Motion blur with --nvof</text>
 <path d="M250,149 H748.6 Q752.6,149 752.6,153 V159 Q752.6,163 748.6,163 H250 Z" fill="#338ced"/>
 <text x="760.6" y="160" font-size="13" font-weight="600" fill="#e6edf3">31x</text>
-<text x="20" y="196" font-size="13" font-weight="600" fill="#e6edf3">Linux cloud VM, 4 vCPU, no GPU</text>
-<text x="32" y="220" font-size="13" fill="#9198a1">Canvas reel, 15 s 1080p60</text>
-<path d="M250,209 H275.6 Q279.6,209 279.6,213 V219 Q279.6,223 275.6,223 H250 Z" fill="#338ced"/>
-<text x="287.6" y="220" font-size="13" font-weight="600" fill="#e6edf3">1.8x</text>
-<text x="32" y="246" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
-<path d="M250,235 H280.9 Q284.9,235 284.9,239 V245 Q284.9,249 280.9,249 H250 Z" fill="#338ced"/>
-<text x="292.9" y="246" font-size="13" font-weight="600" fill="#e6edf3">2.1x</text>
-<text x="32" y="272" font-size="13" fill="#9198a1">8-subframe motion blur, 2 s</text>
-<path d="M250,261 H298.1 Q302.1,261 302.1,265 V271 Q302.1,275 298.1,275 H250 Z" fill="#338ced"/>
-<text x="310.1" y="272" font-size="13" font-weight="600" fill="#e6edf3">3.2x</text>
-<text x="20" y="308" font-size="13" font-weight="600" fill="#e6edf3">Google Colab, CPU runtime</text>
+<text x="20" y="196" font-size="13" font-weight="600" fill="#e6edf3">Windows, Intel Core i3-7100T + HD 630 iGPU (Direct QuickSync)</text>
+<text x="32" y="220" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
+<path d="M250,209 H309.7 Q313.7,209 313.7,213 V219 Q313.7,223 309.7,223 H250 Z" fill="#338ced"/>
+<text x="321.7" y="220" font-size="13" font-weight="600" fill="#e6edf3">3.9x</text>
+<text x="32" y="246" font-size="13" fill="#9198a1">8-subframe motion blur, 2 s</text>
+<path d="M250,235 H318.8 Q322.8,235 322.8,239 V245 Q322.8,249 318.8,249 H250 Z" fill="#338ced"/>
+<text x="330.8" y="246" font-size="13" font-weight="600" fill="#e6edf3">4.5x</text>
+<text x="20" y="282" font-size="13" font-weight="600" fill="#e6edf3">Linux cloud VM, 4 vCPU, no GPU</text>
+<text x="32" y="306" font-size="13" fill="#9198a1">Canvas reel, 15 s 1080p60</text>
+<path d="M250,295 H270.4 Q274.4,295 274.4,299 V305 Q274.4,309 270.4,309 H250 Z" fill="#338ced"/>
+<text x="282.4" y="306" font-size="13" font-weight="600" fill="#e6edf3">1.5x</text>
 <text x="32" y="332" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
-<path d="M250,321 H273.7 Q277.7,321 277.7,325 V331 Q277.7,335 273.7,335 H250 Z" fill="#338ced"/>
-<text x="285.7" y="332" font-size="13" font-weight="600" fill="#e6edf3">1.7x</text>
+<path d="M250,321 H271.6 Q275.6,321 275.6,325 V331 Q275.6,335 271.6,335 H250 Z" fill="#338ced"/>
+<text x="283.6" y="332" font-size="13" font-weight="600" fill="#e6edf3">1.6x</text>
 <text x="32" y="358" font-size="13" fill="#9198a1">8-subframe motion blur, 2 s</text>
-<path d="M250,347 H290.0 Q294.0,347 294.0,351 V357 Q294.0,361 290.0,361 H250 Z" fill="#338ced"/>
-<text x="302.0" y="358" font-size="13" font-weight="600" fill="#e6edf3">2.7x</text>
-<text x="20" y="394" font-size="13" font-weight="600" fill="#e6edf3">Google Colab, T4 runtime</text>
+<path d="M250,347 H284.3 Q288.3,347 288.3,351 V357 Q288.3,361 284.3,361 H250 Z" fill="#338ced"/>
+<text x="296.3" y="358" font-size="13" font-weight="600" fill="#e6edf3">2.4x</text>
+<text x="20" y="394" font-size="13" font-weight="600" fill="#e6edf3">Google Colab, CPU runtime</text>
 <text x="32" y="418" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
-<path d="M250,407 H281.8 Q285.8,407 285.8,411 V417 Q285.8,421 281.8,421 H250 Z" fill="#338ced"/>
-<text x="293.8" y="418" font-size="13" font-weight="600" fill="#e6edf3">2.2x</text>
-<text x="32" y="444" font-size="13" fill="#9198a1">WebGL page, 4 s</text>
-<path d="M250,433 H474.0 Q478.0,433 478.0,437 V443 Q478.0,447 474.0,447 H250 Z" fill="#338ced"/>
-<text x="486.0" y="444" font-size="13" font-weight="600" fill="#e6edf3">14x</text>
-<line x1="266.3" y1="78" x2="266.3" y2="460" stroke="#9198a1" stroke-width="1.5" stroke-dasharray="3 3"/>
-<text x="266.3" y="478" font-size="12" fill="#9198a1" text-anchor="middle">1x</text>
-<text x="20" y="502" font-size="11" fill="#9198a1">Playwright: 4-6 parallel browsers, window.seek(t) + page.screenshot(), ffmpeg per browser. Details: docs/benchmarks.md</text>
+<path d="M250,407 H273.7 Q277.7,407 277.7,411 V417 Q277.7,421 273.7,421 H250 Z" fill="#338ced"/>
+<text x="285.7" y="418" font-size="13" font-weight="600" fill="#e6edf3">1.7x</text>
+<text x="32" y="444" font-size="13" fill="#9198a1">8-subframe motion blur, 2 s</text>
+<path d="M250,433 H290.0 Q294.0,433 294.0,437 V443 Q294.0,447 290.0,447 H250 Z" fill="#338ced"/>
+<text x="302.0" y="444" font-size="13" font-weight="600" fill="#e6edf3">2.7x</text>
+<text x="20" y="480" font-size="13" font-weight="600" fill="#e6edf3">Google Colab, T4 runtime</text>
+<text x="32" y="504" font-size="13" fill="#9198a1">DOM page, 6 s 1080x1920</text>
+<path d="M250,493 H281.8 Q285.8,493 285.8,497 V503 Q285.8,507 281.8,507 H250 Z" fill="#338ced"/>
+<text x="293.8" y="504" font-size="13" font-weight="600" fill="#e6edf3">2.2x</text>
+<text x="32" y="530" font-size="13" fill="#9198a1">WebGL page, 4 s</text>
+<path d="M250,519 H474.0 Q478.0,519 478.0,523 V529 Q478.0,533 474.0,533 H250 Z" fill="#338ced"/>
+<text x="486.0" y="530" font-size="13" font-weight="600" fill="#e6edf3">14x</text>
+<line x1="266.3" y1="78" x2="266.3" y2="546" stroke="#9198a1" stroke-width="1.5" stroke-dasharray="3 3"/>
+<text x="266.3" y="564" font-size="12" fill="#9198a1" text-anchor="middle">1x</text>
+<text x="20" y="588" font-size="11" fill="#9198a1">Playwright: 4-6 parallel browsers, window.seek(t) + page.screenshot(), ffmpeg per browser. Details: docs/benchmarks.md</text>
 </svg>

@@ -39,7 +39,7 @@ Options:
   --blur-mode <mode>         subframe | optical-flow (default: subframe)
   --nvof                     Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>              Parallel Electron workers (default: hardware-aware cap from cores, VRAM, NVENC)
-  --segment-seconds <sec|auto> Segment length in seconds (default: 2); auto = one segment per worker
+  --segment-seconds <sec|auto> Segment length in seconds (default: as render; 2 on the GPU path); auto = one segment per worker
   --graphite                 Experimental Skia Graphite raster (faster heavy canvas, not byte-repeatable)
   --no-composite-transforms  Disable automatic will-change: transform promotion (on by default)
   --composite-transforms     Explicitly enable automatic transform compositing (default)
@@ -66,7 +66,7 @@ function parseArgs(argv) {
   let shutter = 0.5;
   let blurMode = 'subframe';
   let workers;
-  let segmentSeconds = 2;
+  let segmentSeconds; // undefined: the same default as render() (the CPU backend sizes segments to its workers)
   let encoder = 'auto';
   let preset = 'balanced';
   let warm = 0;

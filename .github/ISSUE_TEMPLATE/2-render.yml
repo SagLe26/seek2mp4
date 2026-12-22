@@ -1,0 +1,65 @@
+name: Render problem
+description: setup passes, but a render fails, comes out wrong, or is much slower than expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: |
+        For wrong frames, say at which time `t`, and attach a frame if you can: `ffmpeg -ss <t> -i out.mp4 -frames:v 1 frame.png`, then drag the PNG into this box.
+    validations:
+      required: true
+  - type: textarea
+    id: page
+    attributes:
+      label: The page
+      description: The smallest HTML page that shows the problem. If it needs other files, paste a link to a gist or repository instead.
+      render: html
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or render() call
+      placeholder: npx -y seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 5
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What the render printed
+      description: The full stderr. For speed problems, run it again with `--stats` and paste that.
+      render: text
+  - type: textarea
+    id: setup-json
+    attributes:
+      label: Output of `npx -y seek2mp4 setup --json`
+      description: The whole JSON report. It contains file paths, which may include your user name; edit them out if you prefer.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: seek2mp4 version
+      description: The output of `npx -y seek2mp4 --version`.
+      placeholder: 0.2.3
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Machine
+      options:
+        - Windows, NVIDIA GPU
+        - Windows, Intel or AMD GPU only
+        - Linux desktop, server or VM
+        - Docker or CI
+        - Google Colab
+        - macOS, Apple Silicon
+        - macOS, Intel
+        - Other (say which above)
+    validations:
+      required: true

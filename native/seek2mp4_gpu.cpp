@@ -32,6 +32,9 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mftransform.h>
+#include <codecapi.h>
+#include <strmif.h>
 #include <propvarutil.h>
 #include "nvenc_min.h"
 #include "nvof_min.h"
@@ -297,6 +300,50 @@ void main(uint3 dtid : SV_DispatchThreadID) {
   if (wordIdx >= uTotalWords) return;
   int base = wordIdx * 4;
   outBuf.Store((uint)base, computeByte(base) | (computeByte(base+1) << 8) | (computeByte(base+2) << 16) | (computeByte(base+3) << 24));
+}
+)HLSL";
+
+// Still-frame check of the direct encoders: an order-independent 64-bit digest of one NV12 frame.
+// Each thread hashes a 2x2 luma block, its chroma pair and its position; each group reduces in
+// shared memory, then adds (low word) and xors (high word) into its slot's 8 bytes.
+static const char* kStillDigestCsHlsl = R"HLSL(
+cbuffer Params : register(b0) { uint uW; uint uH; uint uOff; uint uPad; };
+Texture2D<float> yTex : register(t0);
+Texture2D<float2> uvTex : register(t1);
+RWByteAddressBuffer dig : register(u0);
+groupshared uint gA[256];
+groupshared uint gB[256];
+uint pcgHash(uint v) {
+  uint st = v * 747796405u + 2891336453u;
+  uint w = ((st >> ((st >> 28u) + 4u)) ^ st) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+uint q8(float v) { return (uint)(v * 255.0f + 0.5f); }
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+  uint a = 0u;
+  uint b = 0u;
+  if (id.x < uW / 2u && id.y < uH / 2u) {
+    int2 p = int2(id.xy) * 2;
+    uint y = q8(yTex.Load(int3(p, 0))) | (q8(yTex.Load(int3(p + int2(1, 0), 0))) << 8)
+           | (q8(yTex.Load(int3(p + int2(0, 1), 0))) << 16) | (q8(yTex.Load(int3(p + int2(1, 1), 0))) << 24);
+    float2 c = uvTex.Load(int3(int2(id.xy), 0));
+    uint h = pcgHash(y ^ pcgHash((q8(c.x) | (q8(c.y) << 8)) ^ pcgHash(id.x + id.y * 65536u)));
+    a = h;
+    b = pcgHash(h + 0x9e3779b9u);
+  }
+  gA[gi] = a;
+  gB[gi] = b;
+  GroupMemoryBarrierWithGroupSync();
+  [unroll] for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (gi < s) { gA[gi] += gA[gi + s]; gB[gi] ^= gB[gi + s]; }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (gi == 0u) {
+    uint o;
+    dig.InterlockedAdd(uOff, gA[0], o);
+    dig.InterlockedXor(uOff + 4u, gB[0], o);
+  }
 }
 )HLSL";
 
@@ -940,6 +987,143 @@ static int detect_physical_cpu_cores() {
   return cores;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Media Foundation hardware H.264 encoder (Intel QuickSync; AMD with SEEK2MP4_MF=1). The engine's
+// NV12 ring goes to the encoder MFT as D3D11 surfaces, so frames never leave the GPU, like Direct
+// NVENC. Measured on an Intel HD Graphics 630: 1080x1920 at ~171 fps, against 97-111 fps for
+// ffmpeg h264_qsv fed from system memory; a flushed encoder whose media types are set again writes
+// the same bytes as a new one (~1 ms instead of ~200 ms to create it).
+static bool ensure_mf_started();
+
+struct MfShared {
+  std::mutex m;
+  std::condition_variable cv;
+  std::deque<MediaEventType> events;
+  std::deque<NvTask> tasks;
+  HRESULT err = S_OK;
+  bool ended = false;
+};
+
+// Receives the asynchronous MFT's events (METransformNeedInput / HaveOutput / DrainComplete) and
+// hands them to the engine's encoder thread. Holds MfShared by shared_ptr: MF may call it once more
+// (MF_E_SHUTDOWN) after the engine released the transform.
+struct MfEventCb : IMFAsyncCallback {
+  LONG ref = 1;
+  IMFMediaEventGenerator* gen = nullptr;
+  std::shared_ptr<MfShared> sh;
+  virtual ~MfEventCb() { if (gen) gen->Release(); }
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) { *ppv = static_cast<IMFAsyncCallback*>(this); AddRef(); return S_OK; }
+    *ppv = nullptr; return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+  STDMETHODIMP_(ULONG) Release() override { LONG r = InterlockedDecrement(&ref); if (r == 0) delete this; return (ULONG)r; }
+  STDMETHODIMP GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+  STDMETHODIMP Invoke(IMFAsyncResult* res) override {
+    IMFMediaEvent* ev = nullptr;
+    HRESULT hr = gen->EndGetEvent(res, &ev);
+    MediaEventType t = MEUnknown; HRESULT st = S_OK;
+    if (SUCCEEDED(hr) && ev) { ev->GetType(&t); ev->GetStatus(&st); }
+    if (ev) ev->Release();
+    {
+      std::lock_guard<std::mutex> lk(sh->m);
+      if (FAILED(hr)) { sh->ended = true; if (hr != MF_E_SHUTDOWN) sh->err = hr; }
+      else { if (FAILED(st) && SUCCEEDED(sh->err)) sh->err = st; sh->events.push_back(t); }
+    }
+    sh->cv.notify_all();
+    if (SUCCEEDED(hr) && FAILED(gen->BeginGetEvent(this, nullptr))) {
+      { std::lock_guard<std::mutex> lk(sh->m); sh->ended = true; }
+      sh->cv.notify_all();
+    }
+    return S_OK;
+  }
+};
+
+static bool mf_vendor_has_encoder(UINT vendorId) {
+  return vendorId == 0x8086 || vendorId == 0x1002 || vendorId == 0x1022;
+}
+
+// Whether this engine may encode through Media Foundation: Intel by default, AMD only with
+// SEEK2MP4_MF=1 (not measured yet), never with SEEK2MP4_MF=0.
+static bool mf_vendor_allowed(UINT vendorId) {
+  char b[8] = {};
+  DWORD n = GetEnvironmentVariableA("SEEK2MP4_MF", b, sizeof(b));
+  if (n > 0 && b[0] == '0') return false;
+  if (vendorId == 0x8086) return true;
+  if (vendorId == 0x1002 || vendorId == 0x1022) return n > 0 && b[0] == '1';
+  return false;
+}
+
+static bool dxgi_adapter_of(ID3D11Device* dev, LUID& luid, UINT& vendorId) {
+  bool ok = false;
+  IDXGIDevice* dxgiDev = nullptr;
+  if (dev && SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev) {
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+      DXGI_ADAPTER_DESC ad = {};
+      if (SUCCEEDED(adapter->GetDesc(&ad))) { luid = ad.AdapterLuid; vendorId = ad.VendorId; ok = true; }
+      adapter->Release();
+    }
+    dxgiDev->Release();
+  }
+  return ok;
+}
+
+typedef HRESULT (WINAPI *PFN_MFTEnum2)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+                                       IMFAttributes*, IMFActivate***, UINT32*);
+
+// Friendly name of the hardware NV12 -> H.264 encoder MFT of the adapter with this LUID ("" if none);
+// *outAct (optional) receives its activation object. MFTEnum2 (Windows 10 1703+) is looked up at run
+// time so the addon still loads where it is missing.
+static std::string mf_find_h264_encoder(const LUID& luid, IMFActivate** outAct) {
+  if (outAct) *outAct = nullptr;
+  HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  (void)hrCo;
+  if (!ensure_mf_started()) return "";
+  HMODULE mfplat = GetModuleHandleW(L"mfplat.dll");
+  auto pEnum2 = mfplat ? (PFN_MFTEnum2)GetProcAddress(mfplat, "MFTEnum2") : nullptr;
+  if (!pEnum2) return "";
+  MFT_REGISTER_TYPE_INFO inT = { MFMediaType_Video, MFVideoFormat_NV12 };
+  MFT_REGISTER_TYPE_INFO outT = { MFMediaType_Video, MFVideoFormat_H264 };
+  IMFAttributes* ea = nullptr;
+  if (FAILED(MFCreateAttributes(&ea, 1)) || !ea) return "";
+  ea->SetBlob(MFT_ENUM_ADAPTER_LUID, (const UINT8*)&luid, sizeof(LUID));
+  IMFActivate** acts = nullptr; UINT32 n = 0;
+  HRESULT hr = pEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &inT, &outT, ea, &acts, &n);
+  ea->Release();
+  std::string name;
+  if (SUCCEEDED(hr) && acts && n > 0) {
+    WCHAR* nm = nullptr; UINT32 len = 0;
+    if (SUCCEEDED(acts[0]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &nm, &len)) && nm) {
+      // ASCII only, like the DXGI renderer names ("Intel(R) HD Graphics 630"): consoles with an
+      // OEM code page print the UTF-8 registered sign as junk.
+      for (const WCHAR* c = nm; *c; c++) {
+        if (*c == 0x00AE) name += "(R)";
+        else if (*c == 0x2122) name += "(TM)";
+        else if (*c >= 0x20 && *c < 0x7F) name += (char)*c;
+      }
+      CoTaskMemFree(nm);
+    }
+    if (name.empty()) name = "Hardware H.264 encoder MFT";
+    if (outAct) { *outAct = acts[0]; acts[0]->AddRef(); }
+  }
+  if (acts) { for (UINT32 i = 0; i < n; i++) if (acts[i]) acts[i]->Release(); CoTaskMemFree(acts); }
+  return name;
+}
+
+// Whether an Annex-B access unit holds a coded picture (NAL type 1 or 5), not only parameter sets.
+static bool annexb_has_vcl(const uint8_t* p, size_t n) {
+  for (size_t i = 0; i + 3 < n; i++) {
+    if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1) {
+      uint8_t t = p[i + 3] & 0x1Fu;
+      if (t == 1 || t == 5) return true;
+      i += 2;
+    }
+  }
+  return false;
+}
+
 struct GpuInfoEntry { std::string name; int nvencEngines = 0; int vramMiB = 0; };
 struct GpuCaps {
   std::string gpuRenderer;
@@ -952,6 +1136,8 @@ struct GpuCaps {
   std::vector<GpuInfoEntry> gpus;
   bool nvofAvailable = false;
   std::string nvofApiVersion;
+  unsigned adapterVendorId = 0;
+  std::string mfEncoder; // hardware H.264 encoder MFT of the render adapter (Intel/AMD), "" if none
 };
 
 struct SharedGpu {
@@ -972,6 +1158,7 @@ struct SharedGpu {
   std::string gpuRenderer;
   std::string adapterName;
   int adapterVramMiB = 0;
+  unsigned adapterVendorId = 0;
   LUID adapterLuid = {};
   bool hasAdapterLuid = false;
   std::mutex nvofMtx; // NVOF lifecycle (create/init/register/unregister/destroy) across engines
@@ -1049,6 +1236,7 @@ struct SharedGpu {
           adapterName = nameBuf;
           adapterVramMiB = (int)(ad.DedicatedVideoMemory / (1024ULL * 1024ULL));
           gpuRenderer = std::string("D3D11 Native (") + nameBuf + ")";
+          adapterVendorId = ad.VendorId;
           adapterLuid = ad.AdapterLuid;
           hasAdapterLuid = true;
         }
@@ -1058,6 +1246,11 @@ struct SharedGpu {
     }
     if (gpuRenderer.empty()) gpuRenderer = "D3D11 Native Hardware GPU";
     ready = true;
+  }
+
+  bool isNvidiaOrUnknownAdapter() {
+    std::lock_guard<std::mutex> lk(initMtx);
+    return adapterVendorId == 0 || adapterVendorId == 0x10de;
   }
 
   std::string getRendererName() {
@@ -1188,9 +1381,23 @@ struct SharedGpu {
       caps.gpuRenderer = d3dOk ? gpuRenderer : "";
       caps.vramMiB = d3dOk ? adapterVramMiB : 0;
     }
+    if (d3dOk) {
+      LUID luid = {}; UINT vendor = 0;
+      if (dxgi_adapter_of(tmpDev, luid, vendor)) {
+        caps.adapterVendorId = vendor;
+        UINT sup = 0;
+        tmpDev->CheckFormatSupport(DXGI_FORMAT_NV12, &sup);
+        if (mf_vendor_has_encoder(vendor) && (sup & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+          caps.mfEncoder = mf_find_h264_encoder(luid, nullptr);
+      }
+    }
     caps.physicalCores = detect_physical_cpu_cores();
-    caps.nvencAvailable = ensureNvencApi();
-    caps.nvofAvailable = d3dOk ? ensureNvofApi(tmpDev, tmpCtx) : false;
+    // ensureNvencApi() only verifies nvEncodeAPI64.dll loads; leftover driver files on an
+    // AMD/Intel render adapter would otherwise report phantom NVENC support. Direct NVENC and
+    // NVOF stay on the render adapter, so gate both on NVIDIA (unknown vendor 0 keeps old behaviour).
+    const bool nvidiaAdapter = caps.adapterVendorId == 0 || caps.adapterVendorId == 0x10de;
+    caps.nvencAvailable = d3dOk && nvidiaAdapter && ensureNvencApi();
+    caps.nvofAvailable = (d3dOk && nvidiaAdapter) ? ensureNvofApi(tmpDev, tmpCtx) : false;
     if (tmpCtx) tmpCtx->Release();
     if (tmpDev) tmpDev->Release();
     {
@@ -1587,6 +1794,21 @@ struct Engine {
   NV_ENC_REGISTERED_PTR nvReg[NVENC_RING] = {};
   NV_ENC_OUTPUT_PTR nvBs[NVENC_RING] = {};
   ID3D11Query* nvReadyQuery[NVENC_RING] = {};
+  // Still-frame check with a direct encoder (the frames never reach JavaScript): a digest of each
+  // NV12 frame until one differs from the first. See stillDigestSlot / stillCollect.
+  ID3D11ComputeShader* csStillDigest = nullptr;
+  ID3D11Buffer* stillCb = nullptr;
+  ID3D11Buffer* stillBuf = nullptr;
+  ID3D11Buffer* stillZero = nullptr;
+  ID3D11UnorderedAccessView* stillUav = nullptr;
+  ID3D11Buffer* stillStg[NVENC_RING] = {};
+  ID3D11ShaderResourceView* nvSrvY[NVENC_RING] = {};
+  ID3D11ShaderResourceView* nvSrvUV[NVENC_RING] = {};
+  bool stillPending[NVENC_RING] = {};
+  int stillInit = 0; // 0 not tried, 1 ready, -1 unavailable
+  bool stillVaries = false;
+  uint32_t stillFrames = 0;
+  uint64_t stillFirst = 0;
   std::thread nvThread;
   bool nvThreadStarted = false;
   std::mutex nvMtx;
@@ -1598,6 +1820,27 @@ struct Engine {
   std::string nvThreadErr;
   int nvFrameIdx = 0;
   int nvSegCount = 0;
+  // Which encoder drains the NV12 ring: 0 = Direct NVENC, 1 = Media Foundation hardware MFT.
+  int encBackend = 0;
+  IMFActivate* mfAct = nullptr;
+  IMFTransform* mfT = nullptr;
+  ICodecAPI* mfApi = nullptr;
+  IMFMediaEventGenerator* mfGen = nullptr;
+  MfEventCb* mfCb = nullptr;
+  std::shared_ptr<MfShared> mfSh;
+  IMFDXGIDeviceManager* mfEncMgr = nullptr;
+  UINT mfEncToken = 0;
+  DWORD mfInId = 0, mfOutId = 0;
+  bool mfStarted = false;      // START_OF_STREAM sent since activation
+  ULONG_PTR mfMarkerSeq = 0;
+  bool mfProvidesSamples = false;
+  DWORD mfOutCb = 0;
+  std::string mfEncoderName;
+  // SEEK2MP4_MF_TRACE=<file>: append "segment frame hash" of every NV12 frame given to the encoder
+  // (diagnostics: tells capture differences from encoder differences).
+  FILE* mfTraceFp = nullptr;
+  ID3D11Texture2D* mfTraceStg = nullptr;
+  int mfTraceSeg = -1;
   FILE* outFp = nullptr;
   std::vector<char> outFileBuf;
   // Output modes: 0 = legacy (.h264 if outFp else V8 Buffer), 1 = direct-file stream, 2 = direct-shm
@@ -1977,11 +2220,19 @@ struct Engine {
     return true;
   }
 
-  bool initEngineDevice(bool needMkDev, std::string& errOut) {
+  bool initEngineDevice(bool needMkDev, std::string& errOut, bool videoSupport = false) {
     D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
     D3D_FEATURE_LEVEL flReq[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
-                                   D3D11_SDK_VERSION, &dev, &flOut, &ctx);
+    // The Media Foundation encoder needs a device created for video (ID3D11VideoDevice).
+    HRESULT hr = E_FAIL;
+    if (videoSupport) {
+      hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, flReq, 2,
+                             D3D11_SDK_VERSION, &dev, &flOut, &ctx);
+    }
+    if (FAILED(hr) || !dev) {
+      hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, flReq, 2,
+                             D3D11_SDK_VERSION, &dev, &flOut, &ctx);
+    }
     if (FAILED(hr) || !dev) { errOut = "Engine D3D11CreateDevice failed"; return false; }
     if (FAILED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) || !dev1) {
       errOut = "Engine ID3D11Device1 unavailable"; return false;
@@ -2072,7 +2323,8 @@ struct Engine {
         !create_cs_dxbc(dev, kNvofBlurNv12CsDxbc, sizeof(kNvofBlurNv12CsDxbc), &csNvofBlurNv12, errOut) ||
         !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut) ||
         !create_cs_dxbc(dev, kCompositeVideoNv12CsDxbc, sizeof(kCompositeVideoNv12CsDxbc), &csCompositeVideoNv12, errOut) ||
-        !create_cs_dxbc(dev, kCompositeVideoBgraCsDxbc, sizeof(kCompositeVideoBgraCsDxbc), &csCompositeVideoBgra, errOut)) return false;
+        !create_cs_dxbc(dev, kCompositeVideoBgraCsDxbc, sizeof(kCompositeVideoBgraCsDxbc), &csCompositeVideoBgra, errOut) ||
+        !create_cs_dxbc(dev, kStillDigestCsDxbc, sizeof(kStillDigestCsDxbc), &csStillDigest, errOut)) return false;
 #else
     if (!compile_cs(dev, kAccumCsHlsl, &csAccum, errOut) ||
         !compile_cs(dev, kPackYuvSumCsHlsl, &csPackYuvSum, errOut) ||
@@ -2085,7 +2337,8 @@ struct Engine {
         !compile_cs(dev, kNvofBlurNv12CsHlsl, &csNvofBlurNv12, errOut) ||
         !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut) ||
         !compile_cs(dev, kCompositeVideoNv12CsHlsl, &csCompositeVideoNv12, errOut) ||
-        !compile_cs(dev, kCompositeVideoBgraCsHlsl, &csCompositeVideoBgra, errOut)) return false;
+        !compile_cs(dev, kCompositeVideoBgraCsHlsl, &csCompositeVideoBgra, errOut) ||
+        !compile_cs(dev, kStillDigestCsHlsl, &csStillDigest, errOut)) return false;
 #endif
     return true;
   }
@@ -2330,10 +2583,8 @@ struct Engine {
     return true;
   }
 
-  void nvWorkerLoop() {
-    set_thread_name(L"seek2mp4-nvThread");
-    std::deque<PendingNvenc> inFlight;
-    auto flushCmafChunk = [&]() {
+  // Encoder output (NVENC and the Media Foundation encoder): announce the pending CMAF chunk.
+  void flushCmafChunk() {
       if (nvOutMode != 3 || nvChunkSizes.empty() || !chunkTsfn || !p_call_tsfn) return;
       if (shmDirectActive) {
         // Core v4.2: NALs already live in the per-segment SHM -> announce the [start, written) slice only.
@@ -2393,9 +2644,10 @@ struct Engine {
       nvChunkSizes.clear(); nvChunkSyncs.clear(); nvChunkBuf.clear();
       nvChunkCounter++;
       if (p_call_tsfn(chunkTsfn, ce, napi_tsfn_nonblocking) != 0) delete ce;
-    };
+  }
 
-    auto appendAvcc = [&](const uint8_t* ptr, size_t len) -> size_t {
+  // One encoded access unit (Annex-B) -> AVCC sample in the segment's output; returns its bytes.
+  size_t appendAvcc(const uint8_t* ptr, size_t len) {
       // Core v4.2: CRT memchr (SSE2/AVX2) skips straight to candidate 0x00 bytes; same candidate set
       // [pos, len - 2) and same match rule as the former byte loop -> identical NAL split positions.
       auto findSC = [&](size_t pos, size_t& scLen) -> size_t {
@@ -2469,8 +2721,11 @@ struct Engine {
         }
       }
       return sampleBytes;
-    };
+  }
 
+  void nvWorkerLoop() {
+    set_thread_name(L"seek2mp4-nvThread");
+    std::deque<PendingNvenc> inFlight;
     auto drainFront = [&](bool writeOutput) {
       if (inFlight.empty()) return;
       PendingNvenc p = inFlight.front();
@@ -2598,6 +2853,475 @@ struct Engine {
     }
   }
 
+  // ---- Media Foundation hardware encoder (encBackend 1) ----
+  bool mfSetTypes() {
+    IMFMediaType* ot = nullptr;
+    if (FAILED(MFCreateMediaType(&ot)) || !ot) return false;
+    ot->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    ot->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    ot->SetUINT32(MF_MT_AVG_BITRATE, 20000000); // required by some encoders; rate control is constant QP
+    MFSetAttributeSize(ot, MF_MT_FRAME_SIZE, (UINT32)W, (UINT32)H);
+    MFSetAttributeRatio(ot, MF_MT_FRAME_RATE, (UINT32)std::max(1, fps), 1);
+    MFSetAttributeRatio(ot, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    ot->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    ot->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    ot->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    ot->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    ot->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    ot->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    HRESULT hr = mfT->SetOutputType(mfOutId, ot, 0);
+    ot->Release();
+    if (FAILED(hr)) return false;
+    IMFMediaType* it = nullptr;
+    for (DWORD i = 0; ; i++) {
+      if (FAILED(mfT->GetInputAvailableType(mfInId, i, &it)) || !it) { it = nullptr; break; }
+      GUID sub = {};
+      it->GetGUID(MF_MT_SUBTYPE, &sub);
+      if (sub == MFVideoFormat_NV12) break;
+      it->Release(); it = nullptr;
+    }
+    if (!it) return false;
+    MFSetAttributeSize(it, MF_MT_FRAME_SIZE, (UINT32)W, (UINT32)H);
+    MFSetAttributeRatio(it, MF_MT_FRAME_RATE, (UINT32)std::max(1, fps), 1);
+    MFSetAttributeRatio(it, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    it->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    it->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    it->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    it->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    it->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    hr = mfT->SetInputType(mfInId, it, 0);
+    it->Release();
+    return SUCCEEDED(hr);
+  }
+
+  // Start of a segment (or an abort): drop everything and set the media types again. The encoder
+  // then writes the same bytes as a newly created one, so a segment does not depend on which worker
+  // encoded the segments before it (a forced keyframe alone differed by one byte).
+  // The first segment only starts the stream: a flush right after a start raced with the requests
+  // of that start, and the Intel encoder failed the input that answered a stale request with E_FAIL
+  // (not MF_E_NOTACCEPTING). Later resets send a marker before the new start: every request that
+  // comes before the marker belongs to the flushed stream. Returns 1 when a marker was sent.
+  int mfResetStream() {
+    if (!mfT || !mfSh) return -1;
+    int marker = 0;
+    if (mfStarted) {
+      mfT->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+      mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+      {
+        std::lock_guard<std::mutex> lk(mfSh->m);
+        mfSh->events.clear();
+        if (!mfSh->ended) mfSh->err = S_OK;
+      }
+      if (SUCCEEDED(mfT->ProcessMessage(MFT_MESSAGE_COMMAND_MARKER, (ULONG_PTR)++mfMarkerSeq))) marker = 1;
+      if (!mfSetTypes()) return -1;
+      if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return -1;
+    }
+    if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return -1;
+    mfStarted = true;
+    std::lock_guard<std::mutex> lk(mfSh->m);
+    return mfSh->ended ? -1 : marker;
+  }
+
+  void destroyMf() {
+    if (mfT) {
+      mfT->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+      mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+      IMFShutdown* sd = nullptr;
+      if (SUCCEEDED(mfT->QueryInterface(__uuidof(IMFShutdown), (void**)&sd)) && sd) { sd->Shutdown(); sd->Release(); }
+    }
+    if (mfApi) { mfApi->Release(); mfApi = nullptr; }
+    if (mfGen) { mfGen->Release(); mfGen = nullptr; }
+    if (mfT) { mfT->Release(); mfT = nullptr; }
+    if (mfCb) { mfCb->Release(); mfCb = nullptr; }
+    if (mfAct) { mfAct->ShutdownObject(); mfAct->Release(); mfAct = nullptr; }
+    if (mfEncMgr) { mfEncMgr->Release(); mfEncMgr = nullptr; }
+    if (mfTraceStg) { mfTraceStg->Release(); mfTraceStg = nullptr; }
+    if (mfTraceFp) { fclose(mfTraceFp); mfTraceFp = nullptr; }
+    mfSh.reset();
+    if (encBackend == 1) encBackend = 0;
+  }
+
+  bool initMfSession() {
+    if (!dev) return false;
+    UINT sup = 0;
+    dev->CheckFormatSupport(DXGI_FORMAT_NV12, &sup);
+    if ((sup & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0) return false;
+    LUID luid = {}; UINT vendor = 0;
+    if (!dxgi_adapter_of(dev, luid, vendor) || !mf_vendor_allowed(vendor)) return false;
+    mfEncoderName = mf_find_h264_encoder(luid, &mfAct);
+    if (!mfAct) return false;
+    for (int i = 0; i < NVENC_RING; i++) {
+      D3D11_TEXTURE2D_DESC td = {};
+      td.Width = (UINT)W; td.Height = (UINT)H; td.MipLevels = 1; td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+      ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+      D3D11_QUERY_DESC nqd = {}; nqd.Query = D3D11_QUERY_EVENT;
+      bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &nvTex[i]));
+      ud.Format = DXGI_FORMAT_R8_UNORM;
+      ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavY[i]));
+      ud.Format = DXGI_FORMAT_R8G8_UNORM;
+      ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(nvTex[i], &ud, &nvUavUV[i]));
+      ok = ok && SUCCEEDED(dev->CreateQuery(&nqd, &nvReadyQuery[i]));
+      if (!ok) {
+        for (int j = 0; j <= i; j++) {
+          if (nvUavY[j]) { nvUavY[j]->Release(); nvUavY[j] = nullptr; }
+          if (nvUavUV[j]) { nvUavUV[j]->Release(); nvUavUV[j] = nullptr; }
+          if (nvTex[j]) { nvTex[j]->Release(); nvTex[j] = nullptr; }
+          if (nvReadyQuery[j]) { nvReadyQuery[j]->Release(); nvReadyQuery[j] = nullptr; }
+        }
+        destroyMf();
+        return false;
+      }
+    }
+    mfSh = std::make_shared<MfShared>();
+    outFileBuf.resize(1024 * 1024);
+    nvDirectBuf.reserve(1024 * 1024);
+    nvFreeSlots.clear(); nvTasks.clear(); nvThreadErr.clear(); nvEosDone = false;
+    for (int i = 0; i < NVENC_RING; i++) nvFreeSlots.push_back(i);
+    {
+      wchar_t tp[MAX_PATH] = {};
+      DWORD tn = GetEnvironmentVariableW(L"SEEK2MP4_MF_TRACE", tp, MAX_PATH);
+      if (tn > 0 && tn < MAX_PATH) mfTraceFp = _wfopen(tp, L"a");
+    }
+    // The encoder thread activates the MFT (mfActivate) before its first task: that takes ~210 ms
+    // on an HD 630 and now overlaps the page load and the first frames.
+    encBackend = 1;
+    nvThread = std::thread(&Engine::mfWorkerLoop, this);
+    nvThreadStarted = true;
+    nvencActive = true; nvSegCount = 0;
+    return true;
+  }
+
+  // Activates the MFT found by initMfSession and starts its stream. Runs on the encoder thread.
+  // Returns the failed step, or nullptr. destroyMf (after the thread is joined) releases what was made.
+  const char* mfActivate() {
+    if (FAILED(mfAct->ActivateObject(__uuidof(IMFTransform), (void**)&mfT)) || !mfT) return "ActivateObject";
+    IMFAttributes* at = nullptr;
+    if (FAILED(mfT->GetAttributes(&at)) || !at) return "GetAttributes";
+    UINT32 isAsync = 0;
+    at->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync);
+    if (isAsync) at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+    at->SetUINT32(MF_LOW_LATENCY, TRUE);
+    at->Release();
+    if (!isAsync) return "asynchronous mode"; // hardware encoder MFTs are asynchronous; this thread is event-driven
+    if (FAILED(MFCreateDXGIDeviceManager(&mfEncToken, &mfEncMgr)) || !mfEncMgr ||
+        FAILED(mfEncMgr->ResetDevice(dev, mfEncToken))) return "DXGI device manager";
+    if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)mfEncMgr))) return "SET_D3D_MANAGER";
+    HRESULT hr = mfT->GetStreamIDs(1, &mfInId, 1, &mfOutId);
+    if (hr == E_NOTIMPL) { mfInId = 0; mfOutId = 0; }
+    else if (FAILED(hr)) return "GetStreamIDs";
+    if (FAILED(mfT->QueryInterface(__uuidof(ICodecAPI), (void**)&mfApi)) || !mfApi) return "ICodecAPI";
+    auto setVal = [&](const GUID& g, VARTYPE vt, ULONGLONG v) -> bool {
+      VARIANT var; memset(&var, 0, sizeof(var)); var.vt = vt;
+      if (vt == VT_UI4) var.ulVal = (ULONG)v;
+      else if (vt == VT_UI8) var.ullVal = v;
+      else var.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
+      return SUCCEEDED(mfApi->SetValue(&g, &var));
+    };
+    // Constant QP and no B-frames, as with Direct NVENC; an encoder that refuses them is not used.
+    if (!setVal(CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_Quality) ||
+        !setVal(CODECAPI_AVEncVideoEncodeQP, VT_UI8, (ULONGLONG)qp) ||
+        !setVal(CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0)) return "constant QP without B-frames";
+    setVal(CODECAPI_AVEncMPVGOPSize, VT_UI4, 250);
+    setVal(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
+    // --preset fast | balanced | quality: Intel maps 0-33 / 34-66 / 67-100 to target usage 7 / 4 / 1.
+    setVal(CODECAPI_AVEncCommonQualityVsSpeed, VT_UI4, presetMode == 1 ? 0 : (presetMode == 2 ? 100 : 50));
+    setVal(CODECAPI_AVEncH264CABACEnable, VT_BOOL, 1);
+    // Low-power encoding (Intel VDENC): the fixed-function encoder instead of motion search on the
+    // EUs of the 3D engine, which Chromium composites on. HD 630, 1080x1920@60: renders 12-18% faster at
+    // the same QP, about half the bytes, 0.15 dB lower PSNR. SEEK2MP4_MF_LOWPOWER=0 turns it off; an encoder
+    // that rejects the media types with it is retried without.
+    bool lowPower = false;
+    {
+      char lp[8] = {0};
+      DWORD ln = GetEnvironmentVariableA("SEEK2MP4_MF_LOWPOWER", lp, sizeof(lp));
+      bool off = ln > 0 && ln < sizeof(lp) && lp[0] == '0';
+      if (!off && mfEncoderName.find("Intel") != std::string::npos &&
+          mfApi->IsSupported(&CODECAPI_AVEncLowPowerEncoder) == S_OK)
+        lowPower = setVal(CODECAPI_AVEncLowPowerEncoder, VT_UI4, 1);
+    }
+    if (!mfSetTypes()) {
+      if (!lowPower) return "media types";
+      setVal(CODECAPI_AVEncLowPowerEncoder, VT_UI4, 0);
+      if (!mfSetTypes()) return "media types";
+    }
+    MFT_OUTPUT_STREAM_INFO osi = {};
+    if (FAILED(mfT->GetOutputStreamInfo(mfOutId, &osi))) return "GetOutputStreamInfo";
+    mfProvidesSamples = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    mfOutCb = osi.cbSize;
+    if (FAILED(mfT->QueryInterface(__uuidof(IMFMediaEventGenerator), (void**)&mfGen)) || !mfGen) return "IMFMediaEventGenerator";
+    mfCb = new MfEventCb();
+    mfCb->gen = mfGen; mfGen->AddRef();
+    mfCb->sh = mfSh;
+    // The stream starts at the first segment (mfResetStream).
+    mfStarted = false;
+    if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
+        FAILED(mfGen->BeginGetEvent(mfCb, nullptr))) return "start of stream";
+
+    return nullptr;
+  }
+
+  // Encoder thread for the Media Foundation MFT: takes the same tasks as nvWorkerLoop (0 encode slot,
+  // 1 end of segment, 2 stop, 3 flush) plus the MFT's events, and writes through appendAvcc.
+  void mfWorkerLoop() {
+    set_thread_name(L"seek2mp4-mfThread");
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::shared_ptr<MfShared> sh = mfSh;
+    std::deque<NvTask> pending;  // frames waiting for METransformNeedInput
+    std::deque<NvTask> inFlight; // frames given to the encoder, oldest first (no B-frames: output order)
+    int credits = 0;
+    int drainState = 0;          // 1 = end of segment asked, 2 = drain sent
+    bool failed = false;
+    bool awaitMarker = false;    // requests before the reset marker belong to the flushed stream
+    int skippedReq = 0;          // requests skipped while waiting for the marker
+    double markerSentAt = 0;
+    const LONGLONG dur = 10000000LL / std::max(1, fps);
+    // Diagnostics for a failed ProcessInput: inputs and NeedInput events since the last reset.
+    int dgInputs = 0, dgNeed = 0, dgResets = 0;
+    double dgResetAt = now_ms();
+    auto setErr = [&](const char* m) {
+      { std::lock_guard<std::mutex> lk(nvMtx); if (nvThreadErr.empty()) nvThreadErr = m; }
+      failed = true;
+      nvFreeCv.notify_all();
+    };
+    auto setErrHr = [&](const char* what, HRESULT hr) {
+      char m[160]; snprintf(m, sizeof(m), "Media Foundation encoder (%s): %s failed (0x%08lx)", mfEncoderName.c_str(), what, (unsigned long)hr);
+      setErr(m);
+    };
+    auto freeSlot = [&](int slot) {
+      { std::lock_guard<std::mutex> lk(nvMtx); nvFreeSlots.push_back(slot); }
+      nvFreeCv.notify_one();
+    };
+    auto releaseAllSlots = [&]() {
+      for (auto& t : pending) freeSlot(t.slot);
+      for (auto& t : inFlight) freeSlot(t.slot);
+      pending.clear(); inFlight.clear();
+    };
+    auto segmentDone = [&](bool writeOutput) {
+      if (writeOutput && !failed) {
+        if (nvOutMode == 3) flushCmafChunk();
+        if (nvOutMode == 1 && !flushDirectBuf()) setErr("Direct MP4 final flush WriteFile failed");
+      }
+      { std::lock_guard<std::mutex> lk(nvMtx); nvEosDone = true; }
+      nvFreeCv.notify_all();
+    };
+    auto traceFrame = [&](const NvTask& t) {
+      if (!mfTraceFp) return;
+      if (!mfTraceStg) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = (UINT)W; td.Height = (UINT)H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &mfTraceStg))) return;
+      }
+      ctx->CopyResource(mfTraceStg, nvTex[t.slot]);
+      D3D11_MAPPED_SUBRESOURCE m = {};
+      if (FAILED(ctx->Map(mfTraceStg, 0, D3D11_MAP_READ, 0, &m))) return;
+      uint64_t h = 1469598103934665603ull;
+      const uint8_t* base = (const uint8_t*)m.pData;
+      for (int y = 0; y < H + H / 2; y++) {
+        const uint8_t* row = base + (size_t)y * m.RowPitch;
+        for (int x = 0; x < W; x++) { h ^= row[x]; h *= 1099511628211ull; }
+      }
+      ctx->Unmap(mfTraceStg, 0);
+      fprintf(mfTraceFp, "%d %d %016llx\n", nvSegCount, t.frameIdx, (unsigned long long)h);
+      fflush(mfTraceFp);
+    };
+    auto submitPending = [&]() {
+      while (!failed && credits > 0 && !pending.empty()) {
+        NvTask t = pending.front();
+        if (nvencSyncMode == 1 && nvFence && nvFenceEvent && t.fenceVal > 0) {
+          if (nvFence->GetCompletedValue() < t.fenceVal) {
+            nvFence->SetEventOnCompletion(t.fenceVal, nvFenceEvent);
+            if (nvFence->GetCompletedValue() < t.fenceVal) WaitForSingleObject(nvFenceEvent, 5000);
+          }
+        } else if (nvencSyncMode == 2 && nvReadyQuery[t.slot]) {
+          BOOL ready = FALSE;
+          while (ctx->GetData(nvReadyQuery[t.slot], &ready, sizeof(ready), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) SwitchToThread();
+        }
+        traceFrame(t);
+        IMFMediaBuffer* buf = nullptr;
+        IMFSample* smp = nullptr;
+        HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nvTex[t.slot], 0, FALSE, &buf);
+        if (SUCCEEDED(hr)) {
+          IMF2DBuffer* b2 = nullptr; DWORD clen = 0;
+          if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), (void**)&b2)) && b2) { b2->GetContiguousLength(&clen); b2->Release(); }
+          buf->SetCurrentLength(clen);
+          hr = MFCreateSample(&smp);
+        }
+        if (SUCCEEDED(hr)) hr = smp->AddBuffer(buf);
+        if (SUCCEEDED(hr)) {
+          smp->SetSampleTime((LONGLONG)t.frameIdx * dur);
+          smp->SetSampleDuration(dur);
+          hr = mfT->ProcessInput(mfInId, smp, 0);
+        }
+        if (smp) smp->Release();
+        if (buf) buf->Release();
+        if (hr == MF_E_NOTACCEPTING) { credits = 0; break; } // a stale request: wait for the next one
+        if (FAILED(hr)) {
+          char m[256];
+          snprintf(m, sizeof(m), "Media Foundation encoder (%s): ProcessInput failed (0x%08lx) [frame %d, input %d and request %d since reset %d %.0f ms ago, credits %d, in flight %zu]",
+                   mfEncoderName.c_str(), (unsigned long)hr, t.frameIdx, dgInputs, dgNeed, dgResets, now_ms() - dgResetAt, credits, inFlight.size());
+          setErr(m); releaseAllSlots(); break;
+        }
+        dgInputs++;
+        credits--;
+        pending.pop_front();
+        inFlight.push_back(t);
+      }
+      if (!failed && drainState == 1 && pending.empty()) {
+        HRESULT hr = mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, mfInId);
+        if (SUCCEEDED(hr)) hr = mfT->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, mfInId);
+        if (FAILED(hr)) { setErrHr("drain", hr); releaseAllSlots(); drainState = 0; segmentDone(false); }
+        else drainState = 2;
+      }
+    };
+    auto takeOutput = [&]() {
+      MFT_OUTPUT_DATA_BUFFER odb = {};
+      odb.dwStreamID = mfOutId;
+      if (!mfProvidesSamples) {
+        IMFMediaBuffer* mb = nullptr; IMFSample* own = nullptr;
+        DWORD cap = std::max<DWORD>(mfOutCb, (DWORD)((size_t)W * (size_t)H * 3u / 2u + 65536u));
+        if (FAILED(MFCreateMemoryBuffer(cap, &mb)) || !mb || FAILED(MFCreateSample(&own)) || !own) {
+          if (mb) mb->Release();
+          if (own) own->Release();
+          setErr("Media Foundation encoder: output buffer allocation failed");
+          return;
+        }
+        own->AddBuffer(mb); mb->Release();
+        odb.pSample = own;
+      }
+      DWORD status = 0;
+      HRESULT hr = mfT->ProcessOutput(0, 1, &odb, &status);
+      if (odb.pEvents) { odb.pEvents->Release(); odb.pEvents = nullptr; }
+      if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        // First output of a stream: the encoder publishes its final output type (with SPS/PPS).
+        IMFMediaType* nt = nullptr;
+        if (SUCCEEDED(mfT->GetOutputAvailableType(mfOutId, 0, &nt)) && nt) { mfT->SetOutputType(mfOutId, nt, 0); nt->Release(); }
+        if (odb.pSample) odb.pSample->Release();
+        return;
+      }
+      if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) { if (odb.pSample) odb.pSample->Release(); return; }
+      if (FAILED(hr)) { if (odb.pSample) odb.pSample->Release(); setErrHr("ProcessOutput", hr); releaseAllSlots(); return; }
+      size_t bytes = 0;
+      bool picture = false;
+      IMFMediaBuffer* cb = nullptr;
+      if (odb.pSample && SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&cb)) && cb) {
+        BYTE* data = nullptr; DWORD n = 0;
+        if (SUCCEEDED(cb->Lock(&data, nullptr, &n))) {
+          if (n > 0) {
+            picture = annexb_has_vcl(data, n);
+            if (nvOutMode == 1 || nvOutMode == 2 || nvOutMode == 3 || nvInMemory) bytes = appendAvcc(data, n);
+            else if (outFp) { fwrite(data, 1, n, outFp); bytes = n; }
+          }
+          cb->Unlock();
+        }
+        cb->Release();
+      }
+      if (odb.pSample) odb.pSample->Release();
+      if (!picture) return; // parameter sets only: the input frame is still being encoded
+      if (inFlight.empty()) { setErr("Media Foundation encoder returned more pictures than it was given"); return; }
+      NvTask t = inFlight.front();
+      inFlight.pop_front();
+      double dt = now_ms() - t.queuedAt;
+      {
+        std::lock_guard<std::mutex> lk(nvMtx);
+        nvBytesWritten += bytes;
+        nvEncodeMs += dt;
+        readMs += dt;
+        nvFreeSlots.push_back(t.slot);
+      }
+      nvFreeCv.notify_one();
+    };
+
+    // A start error is reported again on every frame and segment end: beginSegment clears the
+    // error of the previous segment.
+    std::string startErr;
+    if (const char* step = mfActivate()) {
+      char m[256];
+      snprintf(m, sizeof(m), "Media Foundation encoder (%s) could not start: %s failed. Set SEEK2MP4_MF=0 to encode through ffmpeg.", mfEncoderName.c_str(), step);
+      startErr = m;
+      setErr(m);
+    }
+    while (true) {
+      NvTask task = {};
+      bool haveTask = false, haveEv = false;
+      MediaEventType ev = MEUnknown;
+      HRESULT shErr = S_OK;
+      {
+        std::unique_lock<std::mutex> lk(sh->m);
+        auto ready = [&]() { return !sh->tasks.empty() || !sh->events.empty() || (!failed && (FAILED(sh->err) || sh->ended)); };
+        if (awaitMarker && !pending.empty()) {
+          // An encoder that takes the marker but never answers it: after 2 s, count the requests that
+          // were skipped, as before markers were used.
+          double left = 2000.0 - (now_ms() - markerSentAt);
+          if (left <= 0 || !sh->cv.wait_for(lk, std::chrono::milliseconds((long long)left), ready)) {
+            awaitMarker = false;
+            credits += skippedReq;
+            skippedReq = 0;
+            lk.unlock();
+            submitPending();
+            continue;
+          }
+        } else {
+          sh->cv.wait(lk, ready);
+        }
+        if (!sh->events.empty()) { ev = sh->events.front(); sh->events.pop_front(); haveEv = true; }
+        else if (!sh->tasks.empty()) { task = sh->tasks.front(); sh->tasks.pop_front(); haveTask = true; }
+        shErr = sh->err;
+      }
+      if (!haveEv && !haveTask) {
+        if (FAILED(shErr)) setErrHr("event", shErr);
+        else setErr("Media Foundation encoder stopped sending events");
+        releaseAllSlots();
+        if (drainState) { drainState = 0; segmentDone(false); }
+        continue;
+      }
+      if (haveEv) {
+        if (failed) continue;
+        if (ev == METransformMarker) { awaitMarker = false; skippedReq = 0; continue; }
+        if (ev == METransformNeedInput) { if (awaitMarker) { skippedReq++; continue; } credits++; dgNeed++; submitPending(); }
+        else if (ev == METransformHaveOutput) takeOutput();
+        else if (ev == METransformDrainComplete) {
+          if (drainState == 2) {
+            if (!inFlight.empty()) { setErr("Media Foundation encoder returned fewer pictures than it was given"); releaseAllSlots(); }
+            drainState = 0;
+            segmentDone(true);
+          }
+        }
+        continue;
+      }
+      if (task.kind == 0) {
+        if (failed) { if (!startErr.empty()) setErr(startErr.c_str()); freeSlot(task.slot); continue; }
+        pending.push_back(task);
+        submitPending();
+      } else if (task.kind == 1) {
+        if (failed) { if (!startErr.empty()) setErr(startErr.c_str()); releaseAllSlots(); segmentDone(false); continue; }
+        drainState = 1;
+        submitPending();
+      } else if (task.kind == 3) {
+        // frameIdx 1: queued by beginSegment without waiting (the caller does not wait for nvEosDone).
+        const bool signal = task.frameIdx != 1;
+        releaseAllSlots();
+        credits = 0; drainState = 0;
+        if (!mfGen) { if (signal) segmentDone(false); continue; } // never started: keep the start error
+        failed = false;
+        dgInputs = 0; dgNeed = 0; dgResets++; dgResetAt = now_ms();
+        int rs = mfResetStream();
+        awaitMarker = rs == 1;
+        skippedReq = 0;
+        markerSentAt = now_ms();
+        if (rs < 0) setErr("Media Foundation encoder reset failed");
+        if (signal) segmentDone(false);
+      } else if (task.kind == 2) {
+        releaseAllSlots();
+        break;
+      }
+    }
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+  }
+
   int acquireNvencSlot(std::string& errOut) {
     std::unique_lock<std::mutex> lk(nvMtx);
     nvFreeCv.wait(lk, [&]() { return !nvFreeSlots.empty() || !nvThreadErr.empty(); });
@@ -2630,19 +3354,118 @@ struct Engine {
     if (f->GetCompletedValue() < val) WaitForSingleObject(ev, 5000);
   }
 
-  void enqueueNvencSlot(int slot, int frameIdx, double tStart, uint64_t fenceVal = 0) {
-    { std::lock_guard<std::mutex> lk(nvMtx); nvTasks.push_back({ 0, slot, frameIdx, tStart, fenceVal }); }
+  // Task for the encoder thread: NVENC's queue, or the Media Foundation thread's (which also waits for MFT events).
+  void pushEncoderTask(const NvTask& t) {
+    if (encBackend == 1 && mfSh) {
+      { std::lock_guard<std::mutex> lk(mfSh->m); mfSh->tasks.push_back(t); }
+      mfSh->cv.notify_all();
+      return;
+    }
+    { std::lock_guard<std::mutex> lk(nvMtx); nvTasks.push_back(t); }
     nvCv.notify_one();
+  }
+
+  void releaseStillCheck() {
+    auto r = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+    for (int i = 0; i < NVENC_RING; i++) { r(stillStg[i]); r(nvSrvY[i]); r(nvSrvUV[i]); stillPending[i] = false; }
+    r(stillUav); r(stillBuf); r(stillZero); r(stillCb);
+    stillInit = 0;
+  }
+
+  bool initStillCheck() {
+    if (stillInit != 0) return stillInit > 0;
+    stillInit = -1;
+    if (!csStillDigest) return false;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &stillCb))) return false;
+    bd = {};
+    bd.ByteWidth = 8 * NVENC_RING; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &stillBuf))) return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = 2 * NVENC_RING; ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(dev->CreateUnorderedAccessView(stillBuf, &ud, &stillUav))) return false;
+    uint8_t zeros[8] = {};
+    D3D11_SUBRESOURCE_DATA zd = { zeros, 0, 0 };
+    bd = {}; bd.ByteWidth = 8; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateBuffer(&bd, &zd, &stillZero))) return false;
+    for (int i = 0; i < NVENC_RING; i++) {
+      if (!nvTex[i]) return false;
+      bd = {}; bd.ByteWidth = 8; bd.Usage = D3D11_USAGE_STAGING; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(dev->CreateBuffer(&bd, nullptr, &stillStg[i]))) return false;
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+      sd.Format = DXGI_FORMAT_R8_UNORM;
+      if (FAILED(dev->CreateShaderResourceView(nvTex[i], &sd, &nvSrvY[i]))) return false;
+      sd.Format = DXGI_FORMAT_R8G8_UNORM;
+      if (FAILED(dev->CreateShaderResourceView(nvTex[i], &sd, &nvSrvUV[i]))) return false;
+    }
+    stillInit = 1;
+    return true;
+  }
+
+  void stillReadSlot(int slot) {
+    if (!stillPending[slot]) return;
+    stillPending[slot] = false;
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(ctx->Map(stillStg[slot], 0, D3D11_MAP_READ, 0, &m))) { stillVaries = true; return; } // unknown: never fail the render
+    uint32_t w[2]; memcpy(w, m.pData, 8);
+    ctx->Unmap(stillStg[slot], 0);
+    uint64_t d = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+    if (stillFrames == 0) stillFirst = d;
+    else if (d != stillFirst) { stillVaries = true; return; }
+    stillFrames++;
+  }
+
+  // Digest of the NV12 frame just written to `slot`, read back when the slot comes round again (or
+  // at the end of the segment). Order does not matter: the check is "all frames are equal". Stops
+  // once two frames differ, so an animated page pays for about one ring of digests per segment.
+  void stillDigestSlot(int slot) {
+    if (stillVaries || !initStillCheck()) return;
+    stillReadSlot(slot);
+    if (stillVaries) return;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(stillCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { stillVaries = true; return; }
+    uint32_t cb[4] = { (uint32_t)W, (uint32_t)H, (uint32_t)slot * 8u, 0u };
+    memcpy(m.pData, cb, sizeof(cb));
+    ctx->Unmap(stillCb, 0);
+    D3D11_BOX zb = { 0, 0, 0, 8, 1, 1 };
+    ctx->CopySubresourceRegion(stillBuf, 0, (UINT)slot * 8u, 0, 0, stillZero, 0, &zb);
+    ID3D11ShaderResourceView* srvs[2] = { nvSrvY[slot], nvSrvUV[slot] };
+    ID3D11ShaderResourceView* nullSrv2[2] = {};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ctx->CSSetShader(csStillDigest, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &stillCb);
+    ctx->CSSetShaderResources(0, 2, srvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, &stillUav, nullptr);
+    ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
+    ctx->CSSetShaderResources(0, 2, nullSrv2);
+    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    D3D11_BOX sb = { (UINT)slot * 8u, 0, 0, (UINT)slot * 8u + 8u, 1, 1 };
+    ctx->CopySubresourceRegion(stillStg[slot], 0, 0, 0, 0, stillBuf, 0, &sb);
+    stillPending[slot] = true;
+  }
+
+  void stillCollect() {
+    if (stillInit <= 0) return;
+    for (int i = 0; i < NVENC_RING; i++) { if (stillVaries) stillPending[i] = false; else stillReadSlot(i); }
+  }
+
+  void stillReset() {
+    for (int i = 0; i < NVENC_RING; i++) stillPending[i] = false;
+    stillVaries = false; stillFrames = 0; stillFirst = 0;
+  }
+
+  void enqueueNvencSlot(int slot, int frameIdx, double tStart, uint64_t fenceVal = 0) {
+    pushEncoderTask({ 0, slot, frameIdx, tStart, fenceVal });
   }
 
   bool flushNvencAsync(bool sendEos, std::string& errOut) {
     if (!nvThreadStarted) return true;
-    {
-      std::lock_guard<std::mutex> lk(nvMtx);
-      nvEosDone = false;
-      nvTasks.push_back({ sendEos ? 1 : 3, -1, 0, 0.0 });
-    }
-    nvCv.notify_one();
+    { std::lock_guard<std::mutex> lk(nvMtx); nvEosDone = false; }
+    pushEncoderTask({ sendEos ? 1 : 3, -1, 0, 0.0 });
     std::unique_lock<std::mutex> lk(nvMtx);
     nvFreeCv.wait(lk, [&]() { return nvEosDone; });
     if (!nvThreadErr.empty()) { errOut = nvThreadErr; return false; }
@@ -2651,8 +3474,7 @@ struct Engine {
 
   void stopNvencThread() {
     if (!nvThreadStarted) return;
-    { std::lock_guard<std::mutex> lk(nvMtx); nvTasks.push_back({ 2, -1, 0, 0.0 }); }
-    nvCv.notify_one();
+    pushEncoderTask({ 2, -1, 0, 0.0 });
     if (nvThread.joinable()) nvThread.join();
     nvThreadStarted = false;
     nvTasks.clear(); nvFreeSlots.clear(); nvThreadErr.clear(); nvEosDone = false;
@@ -2672,6 +3494,8 @@ struct Engine {
       gGpu.nvFn.nvEncDestroyEncoder(nvEnc);
       nvEnc = nullptr;
     }
+    destroyMf();
+    releaseStillCheck();
     for (int i = 0; i < NVENC_RING; i++) {
       if (nvUavY[i]) { nvUavY[i]->Release(); nvUavY[i] = nullptr; }
       if (nvUavUV[i]) { nvUavUV[i]->Release(); nvUavUV[i] = nullptr; }
@@ -3024,6 +3848,7 @@ struct Engine {
       ctx->End(ofSlotDoneQuery[prevSlot]);
     }
     ofSlotBusy[prevSlot] = true;
+    stillDigestSlot(nvSlot);
     uint64_t nvFv = signalNvSlotReady(nvSlot);
     enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
     framesEncoded++;
@@ -3209,6 +4034,7 @@ struct Engine {
         if (coopHelperActive) {
           if (!emitNv12ToCoopShm(slot, errOut)) { srcSrv->Release(); return false; }
         } else {
+          stillDigestSlot(slot);
           uint64_t nvFv = signalNvSlotReady(slot);
           enqueueNvencSlot(slot, nvFrameIdx++, t0, nvFv);
         }
@@ -3271,6 +4097,7 @@ struct Engine {
       if (coopHelperActive) {
         if (!emitNv12ToCoopShm(nvSlot, errOut)) { srcSrv->Release(); return false; }
       } else {
+        stillDigestSlot(nvSlot);
         uint64_t nvFv = signalNvSlotReady(nvSlot);
         enqueueNvencSlot(nvSlot, nvFrameIdx++, tPack, nvFv);
       }
@@ -3744,7 +4571,7 @@ struct Engine {
     rel(nvFence); rel(texFence); rel(mkFence); rel(ofFence);
     rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
     rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
-    rel(csCompositeVideoNv12); rel(csCompositeVideoBgra);
+    rel(csCompositeVideoNv12); rel(csCompositeVideoBgra); rel(csStillDigest);
     rel(linSamp);
     rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
     rel(mkCtx); rel(mkDev1); rel(mkDev);
@@ -3777,12 +4604,12 @@ static int count_free_staging_slots(Engine* e) {
 static std::string format_renderer_label(const Engine* e) {
   std::string label = gGpu.getRendererName();
   if (e && e->nvofActive) label += " + NVOF";
-  if (e && e->nvencActive) label += " + Direct NVENC";
+  if (e && e->nvencActive) label += e->encBackend == 1 ? " + Media Foundation " + e->mfEncoderName : std::string(" + Direct NVENC");
   return label;
 }
 
 static napi_value js_hasNativeNvenc(napi_env env, napi_callback_info) {
-  bool ok = gGpu.probeHardwareD3D11() && gGpu.ensureNvencApi();
+  bool ok = gGpu.probeHardwareD3D11() && gGpu.isNvidiaOrUnknownAdapter() && gGpu.ensureNvencApi();
   napi_value out; p_get_boolean(env, ok, &out); return out;
 }
 
@@ -3805,6 +4632,8 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
   set_prop_int(env, out, "physicalCores", caps.physicalCores);
   set_prop_bool(env, out, "nvofAvailable", caps.nvofAvailable);
   set_prop_str(env, out, "nvofApiVersion", caps.nvofApiVersion.c_str());
+  set_prop_int(env, out, "adapterVendorId", (int)caps.adapterVendorId);
+  set_prop_str(env, out, "mfEncoder", caps.mfEncoder.c_str());
   napi_value arr = nullptr;
   p_create_array_with_length(env, caps.gpus.size(), &arr);
   for (size_t i = 0; i < caps.gpus.size(); i++) {
@@ -3820,13 +4649,14 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
 
 struct EngineInitParams {
   int32_t W = 0, H = 0, sub = 1, fps = 60, qp = 11, cols = 1, rows = 1, blurMode = 0, presetMode = 0;
+  int32_t mfMode = 0; // 1 = encode through the Media Foundation hardware encoder (Intel/AMD)
   uint32_t seed = 1701;
   bool wantNvenc = false;
   double shutterD = 0.5;
 };
 
 static bool parse_init_params(napi_env env, napi_callback_info info, EngineInitParams& p, std::string& errOut) {
-  size_t argc = 12; napi_value args[12];
+  size_t argc = 13; napi_value args[13];
   p_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   if (argc < 4) { errOut = "init requires (W, H, sub, ditherSeed, ...)"; return false; }
   p_get_value_int32(env, args[0], &p.W);
@@ -3841,6 +4671,7 @@ static bool parse_init_params(napi_env env, napi_callback_info info, EngineInitP
   if (argc >= 10) p_get_value_int32(env, args[9], &p.blurMode);
   if (argc >= 11 && p_get_value_double) p_get_value_double(env, args[10], &p.shutterD);
   if (argc >= 12) p_get_value_int32(env, args[11], &p.presetMode);
+  if (argc >= 13) p_get_value_int32(env, args[12], &p.mfMode);
   if (p.cols < 1) p.cols = 1;
   if (p.rows < 1) p.rows = 1;
   int32_t cells = p.cols * p.rows;
@@ -3865,9 +4696,10 @@ static bool init_engine_core(const EngineInitParams& p, std::unique_ptr<Engine>&
   e->yuvBufBytes = (e->yuvBytes + 3) & ~3;
   e->totalWords = e->yuvBufBytes / 4;
 
-  const bool wantAsyncGpu = p.wantNvenc && resolve_async_gpu(p.blurMode == 1);
+  const bool wantMf = !p.wantNvenc && p.mfMode == 1 && p.blurMode != 1;
+  const bool wantAsyncGpu = (p.wantNvenc || wantMf) && resolve_async_gpu(p.blurMode == 1);
   outWantAsyncGpu = wantAsyncGpu;
-  if (!e->initEngineDevice(wantAsyncGpu, errOut)) return false;
+  if (!e->initEngineDevice(wantAsyncGpu, errOut, wantMf)) return false;
   gGpu.populateAdapterInfoFromDevice(e->dev);
 
   D3D11_BUFFER_DESC cbd = {};
@@ -3903,6 +4735,9 @@ static bool init_engine_core(const EngineInitParams& p, std::unique_ptr<Engine>&
 
   if (p.wantNvenc && gGpu.ensureNvencApi() && p.W >= 145 && p.H >= 49) {
     e->initNvencSession();
+  }
+  if (wantMf && !e->nvencActive && p.W >= 64 && p.H >= 64) {
+    e->initMfSession();
   }
 
   if (!e->nvencActive) {
@@ -3961,12 +4796,16 @@ static napi_value register_engine_js(napi_env env, std::unique_ptr<Engine> e, bo
   int yBytes = e->yuvBytes;
   bool nvActive = e->nvencActive;
   bool ofActive = e->nvofActive;
+  int encBackendOut = e->encBackend;
+  std::string encNameOut = e->encBackend == 1 ? e->mfEncoderName : (nvActive ? std::string("NVENC") : std::string());
   std::string label = format_renderer_label(e.get());
   gEngines[id] = std::move(e);
   napi_value out; p_create_object(env, &out);
   set_prop_bool(env, out, "ok", true); set_prop_int(env, out, "id", id);
   set_prop_str(env, out, "gpuRenderer", label.c_str()); set_prop_int(env, out, "yuvBytes", yBytes);
   set_prop_bool(env, out, "nvencActive", nvActive); set_prop_bool(env, out, "nvofActive", ofActive);
+  set_prop_str(env, out, "directEncoder", nvActive ? (encBackendOut == 1 ? "mf" : "nvenc") : "");
+  set_prop_str(env, out, "encoderName", encNameOut.c_str());
   return out;
 }
 
@@ -4124,11 +4963,17 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
       return out;
     }
     std::string drainErr;
-    e->flushNvencAsync(false, drainErr);
+    // Media Foundation: the previous segment was drained by finishNvencSegment, so the reset only has to
+    // run before this segment's frames, which the encoder thread's FIFO guarantees. Not waiting for it lets
+    // the first segment's MFT activation (~190 ms on an HD 630) overlap the warm-up and first frames. It is
+    // queued after the error is cleared so a failed reset still fails this segment's frames.
+    const bool queueMfReset = e->encBackend == 1 && e->nvThreadStarted;
+    if (!queueMfReset) e->flushNvencAsync(false, drainErr);
     { std::lock_guard<std::mutex> lk(e->nvMtx); e->nvThreadErr.clear(); e->nvBytesWritten = 0; e->nvEncodeMs = 0.0; e->readMs = 0.0; }
+    if (queueMfReset) e->pushEncoderTask({ 3, -1, 1, 0.0 });
     e->closeOutFile();
     if (outMode != 1) e->closeDirectFile();
-    if (e->nvSegCount > 0) {
+    if (e->nvSegCount > 0 && e->encBackend == 0) {
       NV_ENC_RECONFIGURE_PARAMS rcp = {};
       rcp.version = NVENCAPI_STRUCT_VERSION(1) | (1u << 31);
       rcp.reInitEncodeParams = e->nvInit; rcp.resetEncoder = 1; rcp.forceIDR = 1;
@@ -4207,6 +5052,7 @@ static napi_value js_beginSegment(napi_env env, napi_callback_info info) {
       if (!e->outFileBuf.empty()) setvbuf(e->outFp, e->outFileBuf.data(), _IOFBF, e->outFileBuf.size());
     }
     e->nvSegCount++;
+    e->stillReset();
   }
   set_prop_bool(env, out, "ok", true); set_prop_bool(env, out, "nvencActive", e->nvencActive); set_prop_bool(env, out, "nvofActive", e->nvofActive);
   return out;
@@ -4525,6 +5371,11 @@ static napi_value js_finishNvencSegment(napi_env env, napi_callback_info info) {
   std::string err;
   bool ok = e->flushNvencAsync(true, err);
   e->closeOutFile();
+  // Still-frame check: frames, and the digest they share (-1 when they differ or it is unknown).
+  e->stillCollect();
+  set_prop_int(env, out, "stillFrames", (int32_t)e->stillFrames);
+  set_prop_double(env, out, "stillDigest", (e->stillInit > 0 && !e->stillVaries)
+    ? (double)(uint32_t)e->stillFirst + (double)((e->stillFirst >> 32) & 0x1FFFFFu) * 4294967296.0 : -1.0);
   uint64_t endOffset = e->directPos;
   if (closeDirect) e->closeDirectFile();
   size_t bytes = 0;

@@ -1,0 +1,59 @@
+name: Setup or install problem
+description: npx seek2mp4 setup fails or warns, or render refuses to start (SETUP_REQUIRED).
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The output of `setup --json` answers most of the questions we would otherwise have to ask one at a time, so please paste all of it.
+  - type: textarea
+    id: setup-json
+    attributes:
+      label: Output of `npx -y seek2mp4 setup --json`
+      description: |
+        The whole JSON report from stdout: Node.js, the Electron runtime, the GPU, NVENC, ffmpeg and the self-test. It contains file paths, which may include your user name; edit them out if you prefer.
+        If the command printed no JSON (for example npx itself failed), paste whatever it printed instead.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: seek2mp4 version
+      description: The output of `npx -y seek2mp4 --version`.
+      placeholder: 0.2.3
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Machine
+      options:
+        - Windows, NVIDIA GPU
+        - Windows, Intel or AMD GPU only
+        - Linux desktop, server or VM
+        - Docker or CI
+        - Google Colab
+        - macOS, Apple Silicon
+        - macOS, Intel
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: OS version, CPU and GPU
+      placeholder: Windows 11 24H2, Intel Core i7-1255U, Intel Iris Xe Graphics
+    validations:
+      required: true
+  - type: textarea
+    id: stderr
+    attributes:
+      label: Everything else it printed
+      description: The progress and error lines on stderr, or the output of `npx -y seek2mp4 setup` without `--json`.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: What you tried
+      description: For example, which suggested fixes you ran, or whether you are behind a proxy.

@@ -269,6 +269,26 @@ describe('chromiumArgsFor', () => {
     assert.ok(g.includes('--enable-gpu-rasterization'));
   });
 
+  it('turns GPU rasterization off on Intel GPUs unless SEEK2MP4_GPU_RASTER says otherwise', () => {
+    const prev = process.env.SEEK2MP4_GPU_RASTER;
+    delete process.env.SEEK2MP4_GPU_RASTER;
+    try {
+      const intel = chromiumArgsFor({}, 'gpu', 'win32', 'Intel(R) HD Graphics 630');
+      assert.ok(intel.includes('--disable-gpu-rasterization'));
+      assert.ok(!intel.includes('--enable-gpu-rasterization'));
+      const nv = chromiumArgsFor({}, 'gpu', 'win32', 'NVIDIA GeForce RTX 3060 Laptop GPU');
+      assert.ok(nv.includes('--enable-gpu-rasterization'));
+      assert.ok(!nv.includes('--disable-gpu-rasterization'));
+      assert.ok(chromiumArgsFor({ graphite: true }, 'gpu', 'win32', 'Intel(R) UHD Graphics').includes('--enable-gpu-rasterization'));
+      process.env.SEEK2MP4_GPU_RASTER = '1';
+      assert.ok(chromiumArgsFor({}, 'gpu', 'win32', 'Intel(R) HD Graphics 630').includes('--enable-gpu-rasterization'));
+      process.env.SEEK2MP4_GPU_RASTER = '0';
+      assert.ok(chromiumArgsFor({}, 'gpu', 'win32', 'NVIDIA GeForce RTX 5060').includes('--disable-gpu-rasterization'));
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_GPU_RASTER; else process.env.SEEK2MP4_GPU_RASTER = prev;
+    }
+  });
+
   it('uses software compositing with SwiftShader WebGL on the CPU backend', () => {
     const c = chromiumArgsFor({ graphite: true }, 'cpu', 'linux');
     assert.ok(c.includes('--use-angle=swiftshader-webgl'));
@@ -682,17 +702,59 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     const nvQual = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'quality');
     assert.equal(nvQual[nvQual.indexOf('-preset') + 1], 'p6');
 
-    // CPU backend: 'superfast' without mbtree and lookahead writes files 4-6x larger, so both must
-    // be switched back on.
+    // libx264 with its lookahead thread gave different bytes for the same frames now and then under
+    // CPU load; the lookahead has to run inside the encoding threads on every preset.
+    // On the CPU backend 'superfast' without mbtree and lookahead writes files 4-6x larger, so both
+    // must be switched back on.
     const x264 = (preset, backend) => {
-      const args = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'x264', 14, 16, 'out.mp4', preset, backend);
-      const params = args.indexOf('-x264-params');
-      return [args[args.indexOf('-preset') + 1], params < 0 ? null : args[params + 1]];
+      const x = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'x264', 14, 16, 'out.mp4', preset, backend);
+      assert.equal(x[x.indexOf('-threads') + 1], '3', `${preset} ${backend}`);
+      return [x[x.indexOf('-preset') + 1], x[x.indexOf('-x264-params') + 1]];
     };
-    assert.deepEqual(x264('balanced', 'cpu'), ['superfast', 'mbtree=1:rc-lookahead=10']);
-    assert.deepEqual(x264('fast', 'cpu'), ['superfast', 'mbtree=1:rc-lookahead=10:subme=0']);
-    assert.deepEqual(x264('quality', 'cpu'), ['medium', null]);
-    assert.deepEqual(x264('balanced', 'gpu'), ['medium', null]);
+    for (const [p, name] of [['fast', 'superfast'], ['balanced', 'veryfast'], ['quality', 'medium']]) {
+      assert.deepEqual(x264(p, 'gpu'), [name, 'sync-lookahead=0']);
+    }
+    assert.deepEqual(x264('balanced', 'cpu'), ['superfast', 'sync-lookahead=0:mbtree=1:rc-lookahead=10']);
+    assert.deepEqual(x264('fast', 'cpu'), ['superfast', 'sync-lookahead=0:mbtree=1:rc-lookahead=10:subme=0']);
+    assert.deepEqual(x264('quality', 'cpu'), ['medium', 'sync-lookahead=0']);
+  });
+
+  it('the CPU backend never hands encoding to the native engine, even with NVENC or QuickSync present', async () => {
+    // Windows + NVIDIA + SEEK2MP4_BACKEND=cpu used to pick Direct NVENC, so no worker wrote seg-0000.mp4.
+    const { hasDirectEncoder } = await import('../dist/index.js');
+    const caps = { gpuRenderer: 'x', nvencAvailable: true, nvencEngines: 1, nvencEnginesSource: 'nvml', physicalGpus: 1, vramMiB: 8192,
+      physicalCores: 8, gpus: [], nvofAvailable: true, nvofApiVersion: '5.0', adapterVendorId: 0x8086, mfEncoder: 'Intel(R) Quick Sync Video H.264 Encoder MFT' };
+    const prev = process.env.SEEK2MP4_BACKEND;
+    process.env.SEEK2MP4_BACKEND = 'cpu';
+    try {
+      assert.equal(hasDirectEncoder('nvenc', caps), false);
+      assert.equal(hasDirectEncoder('qsv', caps), false);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prev;
+    }
+  });
+
+  it('never trusts Direct NVENC on a non-NVIDIA render adapter even when nvencAvailable is true', async () => {
+    // Leftover nvEncodeAPI64.dll on an AMD/Intel system makes the native DLL probe report nvencAvailable: true.
+    const { hasDirectEncoder } = await import('../dist/index.js');
+    const base = { gpuRenderer: 'x', nvencAvailable: true, nvencEngines: 1, nvencEnginesSource: 'dxgi', physicalGpus: 0, vramMiB: 8192,
+      physicalCores: 8, gpus: [], nvofAvailable: false, nvofApiVersion: '', adapterVendorId: 0, mfEncoder: '' };
+    const prevBackend = process.env.SEEK2MP4_BACKEND;
+    const prevNvenc = process.env.SEEK2MP4_NVENC;
+    process.env.SEEK2MP4_BACKEND = 'gpu';
+    delete process.env.SEEK2MP4_NVENC;
+    try {
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x1002 }), false);
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x1022 }), false);
+      assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x8086 }), false);
+      if (process.platform === 'win32') {
+        assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0x10de }), true);
+        assert.equal(hasDirectEncoder('nvenc', { ...base, adapterVendorId: 0 }), true);
+      }
+    } finally {
+      if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
+      if (prevNvenc === undefined) delete process.env.SEEK2MP4_NVENC; else process.env.SEEK2MP4_NVENC = prevNvenc;
+    }
   });
 });
 

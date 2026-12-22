@@ -139,7 +139,9 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
   let queue: Promise<void> = Promise.resolve();
 
   const statePath = resolveDaemonStatePath();
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  // The state file holds the token that authorises render requests: only this user may read it
+  // (POSIX modes; on Windows the per-user %LOCALAPPDATA% ACL already does this).
+  fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
 
   const server = net.createServer();
 
@@ -291,7 +293,9 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
     startedAt,
     idleTimeoutMs
   };
-  fs.writeFileSync(statePath, JSON.stringify(state), 'utf8');
+  // Create the file afresh so it never exists with wider permissions, even for a moment.
+  try { fs.unlinkSync(statePath); } catch {}
+  fs.writeFileSync(statePath, JSON.stringify(state), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   resetIdleTimer();
 
   process.on('SIGINT', () => { void shutdown(); });

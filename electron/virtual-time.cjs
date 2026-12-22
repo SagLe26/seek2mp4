@@ -285,9 +285,21 @@ function install(win) {
   let dispatchingSyntheticCssEvent = false;
   let pendingCssEvents = null;
   let deferredNativeCssEnds = null; // [{ kind, type, target, key, elapsedTime, tMs }] for non-FF runAhead determinism
+  // True while a frame is being stepped (stepSingleFrame / stepSingleFrameSync). Blink starts the
+  // ::view-transition-* animations at a rendering update that is not tied to our frame steps; when
+  // the next frame request comes late (a loaded machine), their animationstart fires between two
+  // steps while virtualNow is still the previous frame's time, and pinning them there started the
+  // transition one frame early (w=2 differed from w=1 on macOS CI). They are held at their start
+  // until the next frame step, which gives them that frame's time, as when the request comes on time.
+  let inFrameStep = false;
 
   function isDocTimelineAnim(a) {
     return Boolean(a && win.document && a.timeline === win.document.timeline);
+  }
+
+  function isViewTransitionPseudoAnim(a) {
+    const pe = a && a.effect && a.effect.pseudoElement;
+    return typeof pe === 'string' && pe.startsWith('::view-transition');
   }
 
   function getAnimRate(a) {
@@ -331,6 +343,16 @@ function install(win) {
       if (isPureWaapi) waapiUsed = true;
 
       let birth = animBirthTime.get(a);
+      if (birth === undefined && !inFrameStep && isViewTransitionPseudoAnim(a)) {
+        if (a.playState !== 'paused') a.pause();
+        settingInternalAnimTime = true;
+        try {
+          a.currentTime = 0;
+        } finally {
+          settingInternalAnimTime = false;
+        }
+        return;
+      }
       if (birth === undefined) {
         birth = tMs;
         animBirthTime.set(a, birth);
@@ -1772,6 +1794,15 @@ function install(win) {
       ]);
       if (tid !== null) natives.clearTimeout(tid);
     }
+    inFrameStep = true;
+    try {
+      await stepSingleFrameBody(frameIdx, stepFps);
+    } finally {
+      inFrameStep = false;
+    }
+  }
+
+  async function stepSingleFrameBody(frameIdx, stepFps) {
     const targetMs = (frameIdx / stepFps) * 1000;
     const timersFired = await drainTimersUpTo(targetMs);
     if (messageChannelUsed && timersFired > 0) {
@@ -1797,6 +1828,17 @@ function install(win) {
   }
 
   function stepSingleFrameSync(frameIdx, stepFps) {
+    inFrameStep = true;
+    let res;
+    try {
+      res = stepSingleFrameSyncBody(frameIdx, stepFps);
+    } finally {
+      inFrameStep = false;
+    }
+    return res;
+  }
+
+  function stepSingleFrameSyncBody(frameIdx, stepFps) {
     const targetMs = (frameIdx / stepFps) * 1000;
     virtualNow = targetMs;
     flushRaf(targetMs);
@@ -1804,18 +1846,19 @@ function install(win) {
     if (messageChannelUsed) {
       // A rAF/idle callback just used MessageChannel for the first time; finish asynchronously.
       return yieldMacrotask().then(() => {
-        if (win.document && win.document.documentElement) {
-          void win.document.documentElement.offsetHeight;
+        inFrameStep = true;
+        try {
+          stepSingleFrameSyncTail(frameIdx, targetMs);
+        } finally {
+          inFrameStep = false;
         }
-        syncWaapi(targetMs);
-        syncVirtualAudio(targetMs);
-        if (!isFastForwarding && suppressedClearAfterFrame >= 0 && frameIdx > suppressedClearAfterFrame) {
-          suppressedNativeCssEnds.clear();
-          suppressedClearAfterFrame = -1;
-        }
-        lastSteppedFrame = frameIdx;
       });
     }
+    stepSingleFrameSyncTail(frameIdx, targetMs);
+    return undefined;
+  }
+
+  function stepSingleFrameSyncTail(frameIdx, targetMs) {
     if (win.document && win.document.documentElement) {
       void win.document.documentElement.offsetHeight;
     }
@@ -1826,7 +1869,6 @@ function install(win) {
       suppressedClearAfterFrame = -1;
     }
     lastSteppedFrame = frameIdx;
-    return undefined;
   }
 
   async function seekToAsync(targetFrame, framesToSkip, stepFps) {

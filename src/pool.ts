@@ -582,7 +582,8 @@ export class StillOutputError extends Error {
  * whose rAF loop only moves time while playing, or a page that waits for input, renders its first
  * frame for the whole duration. Returns the error to fail with, or null. Only virtual time is
  * judged (an explicit window.seek that draws a still card is the page's choice), --allow-static
- * accepts the still output, and segments with an unknown state (direct NVENC) skip the check.
+ * accepts the still output, and segments with an unknown state skip the check. With a direct encoder
+ * (Direct NVENC, Media Foundation) the native engine hashes the frames on the GPU.
  */
 export function stillVirtualTimeError(stats: Array<SegmentStats | undefined>, seekMode: string): StillOutputError | null {
   const sep = seekMode.indexOf(':');

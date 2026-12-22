@@ -102,7 +102,8 @@ ipcMain.on('seek2mp4-page-config', (ev) => {
   ev.returnValue = {
     seekMode: pageSeekModes.get(ev.sender.id) || null,
     compositeTransforms: cfg.compositeTransforms !== false,
-    smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0'
+    smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0',
+    testSlowSeek: process.env.SEEK2MP4_TEST_SLOW_SEEK || null
   };
 });
 // On-demand OSR idle pump handlers keyed by webContents.id so sendSync never deadlocks
@@ -180,7 +181,13 @@ const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((re
 
 let detachCleanupRequest = null;
 
-const stripRendererFeatures = (s) => String(s || '').replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '').trim();
+// Drops the engine suffixes (" + NVOF", " + Direct NVENC", " + Media Foundation <encoder name>"):
+// only the adapter part is compared with the cached setup. Media Foundation comes last and runs to
+// the end because the encoder name may contain "+".
+const stripRendererFeatures = (s) => String(s || '')
+  .replace(/\s*\+\s*Media Foundation\b.*$/i, '')
+  .replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '')
+  .trim();
 
 const failAndExit = async (err, workerId) => {
   if (globalClosing) return;
@@ -382,6 +389,18 @@ async function runWorkerSlot(slotId) {
   let segPrevFrameTs = 0;
   let segFrameStep = 1;
   let segAtlasCells = 0;
+  // Acks a frame the native engine took. While overlapping ffmpeg processes (QuickSync) the ack waits
+  // for room in the read-back queue (native-acc whenBacklogRoom), so capture cannot run unboundedly
+  // ahead of the encoder.
+  const sendNativeAck = (res) => {
+    const send = () => {
+      if (slotClosing || globalClosing || wc.isDestroyed()) return;
+      recordFrameAck(res.id);
+      wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+    };
+    if (nativeAcc && typeof nativeAcc.whenBacklogRoom === 'function') nativeAcc.whenBacklogRoom(send);
+    else send();
+  };
   const recordFrameAck = (ackId) => {
     if (!segFrameMs.length || ackId <= 0) return;
     const now = performance.now();
@@ -898,8 +917,7 @@ async function runWorkerSlot(slotId) {
       const res = nativeAcc.processPaint(image.toBitmap(), () => {});
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
@@ -936,8 +954,7 @@ async function runWorkerSlot(slotId) {
       });
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
@@ -1371,8 +1388,7 @@ async function runWorkerSlot(slotId) {
       onPaintResult: (res) => {
         if (!res || slotClosing || globalClosing || wc.isDestroyed()) return;
         if (res.status === 'ok') {
-          recordFrameAck(res.id);
-          wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+          sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
@@ -1793,9 +1809,11 @@ async function runWorkerSlot(slotId) {
   sock.on('error', markIpcEnd);
   sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
+  // Cooperative segments are measured with Direct NVENC only, not with the Media Foundation encoder.
   const isCoopSupported = () => Boolean(
     nativeAcc
     && nativeAcc.nvencActive
+    && nativeAcc.directEncoder === 'nvenc'
     && !atlas
     && cfg.blurMode !== 'optical-flow'
     && !String(currentSeekDriver || '').startsWith('virtual-time')

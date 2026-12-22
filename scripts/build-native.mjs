@@ -47,7 +47,8 @@ const shaderNames = [
   'kNvofBlurNv12CsHlsl',
   'kNvofBlurYuvCsHlsl',
   'kCompositeVideoNv12CsHlsl',
-  'kCompositeVideoBgraCsHlsl'
+  'kCompositeVideoBgraCsHlsl',
+  'kStillDigestCsHlsl'
 ];
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-fxc-'));
 let usePrecompiled = false;

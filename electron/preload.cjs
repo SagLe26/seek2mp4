@@ -174,6 +174,7 @@ const vtInst = vtMod ? vtMod.install(window) : null;
 const nativeRAF = vtInst ? vtInst.natives.raf : ((cb) => requestAnimationFrame(cb));
 const nativePerfNow = vtInst ? vtInst.natives.perfNow : (() => performance.now());
 const nativeSetInterval = vtInst ? vtInst.natives.setInterval : ((fn, ms) => setInterval(fn, ms));
+const nativeSetTimeout = vtInst ? vtInst.natives.setTimeout : ((fn, ms) => setTimeout(fn, ms));
 const nativeClearInterval = vtInst ? vtInst.natives.clearInterval : ((id) => clearInterval(id));
 const nativeMessageChannel = (vtInst && vtInst.natives && vtInst.natives.MessageChannel)
   ? vtInst.natives.MessageChannel
@@ -472,7 +473,16 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         queueMicrotask(() => { tok.active = false; });
       }
     }
-    const res = window.seek(times[idx]);
+    const tSeek = times[idx];
+    let res;
+    if (testSlowSeek && !Array.isArray(tSeek) && Math.abs(Number(tSeek) - testSlowSeek.t) < 1e-4) {
+      // SEEK2MP4_TEST_SLOW_SEEK (tests only): this frame is requested late, as on a loaded machine.
+      const ms = testSlowSeek.ms;
+      testSlowSeek = null;
+      res = new Promise((r) => nativeSetTimeout(r, ms)).then(() => window.seek(tSeek));
+    } else {
+      res = window.seek(tSeek);
+    }
     if (sharedFrames) {
       const waitFrom = nativePerfNow();
       awaitRead(); // before this task ends and Blink can commit what seek() changed
@@ -712,6 +722,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 });
 
 let flushCompositeTransforms = null;
+// SEEK2MP4_TEST_SLOW_SEEK=<t seconds>:<ms> (tests only) delays the seek of the frame at time t by
+// ms of real time, so Blink runs rendering updates between that frame and the previous one.
+let testSlowSeek = null;
 
 // The frame marker has the highest z-index and sits at the end of <html>, so only the top layer
 // (dialogs, popovers, fullscreen), a view transition or an element added after it can be drawn above
@@ -819,6 +832,10 @@ if (typeof window !== 'undefined') {
         window.__seek2mp4FlushCompositeTransforms = promoter.flush;
       }
       if (window === window.top) keepMarkerOnTop = installMarkerGuard(window);
+      if (pageCfg && typeof pageCfg === 'object' && pageCfg.testSlowSeek) {
+        const [t, ms] = String(pageCfg.testSlowSeek).split(':').map(Number);
+        if (Number.isFinite(t) && ms > 0) testSlowSeek = { t, ms };
+      }
     } catch {}
   }
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
