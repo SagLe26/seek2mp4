@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="512" viewBox="0 0 880 512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
 <title id="t">seek2mp4 speed-up over Playwright screenshots + ffmpeg</title>
-<desc id="d">Windows, RTX 5060 desktop (GPU path): DOM page, 6 s 1080x1920 5.0x, 8-subframe motion blur 14.5x, Motion blur with --nvof 31x; Linux cloud VM, 4 vCPU, no GPU: Canvas reel, 15 s 1080p60 1.9x, DOM page, 6 s 1080x1920 2.2x, 8-subframe motion blur, 2 s 3.1x; Google Colab, CPU runtime: DOM page, 6 s 1080x1920 1.7x, 8-subframe motion blur, 2 s 2.7x; Google Colab, T4 runtime: DOM page, 6 s 1080x1920 2.2x, WebGL page, 4 s 14x</desc>
+<desc id="d">Windows, RTX 5060 desktop (GPU path): DOM page, 6 s 1080x1920 5.0x, 8-subframe motion blur 14.5x, Motion blur with --nvof 31x; Linux cloud VM, 4 vCPU, no GPU: Canvas reel, 15 s 1080p60 1.8x, DOM page, 6 s 1080x1920 2.1x, 8-subframe motion blur, 2 s 3.2x; Google Colab, CPU runtime: DOM page, 6 s 1080x1920 1.7x, 8-subframe motion blur, 2 s 2.7x; Google Colab, T4 runtime: DOM page, 6 s 1080x1920 2.2x, WebGL page, 4 s 14x</desc>
 <rect width="880" height="512" rx="8" fill="#ffffff"/>
 <text x="20" y="30" font-size="17" font-weight="600" fill="#1f2328">How much faster than Playwright screenshots + ffmpeg</text>
 <text x="20" y="52" font-size="13" fill="#59636e">Same machine, same page, wall time including start-up. 1x = as fast as Playwright.</text>
@@ -30,14 +30,14 @@
 <text x="760.6" y="160" font-size="13" font-weight="600" fill="#1f2328">31x</text>
 <text x="20" y="196" font-size="13" font-weight="600" fill="#1f2328">Linux cloud VM, 4 vCPU, no GPU</text>
 <text x="32" y="220" font-size="13" fill="#59636e">Canvas reel, 15 s 1080p60</text>
-<path d="M250,209 H276.3 Q280.3,209 280.3,213 V219 Q280.3,223 276.3,223 H250 Z" fill="#257de0"/>
-<text x="288.3" y="220" font-size="13" font-weight="600" fill="#1f2328">1.9x</text>
+<path d="M250,209 H275.6 Q279.6,209 279.6,213 V219 Q279.6,223 275.6,223 H250 Z" fill="#257de0"/>
+<text x="287.6" y="220" font-size="13" font-weight="600" fill="#1f2328">1.8x</text>
 <text x="32" y="246" font-size="13" fill="#59636e">DOM page, 6 s 1080x1920</text>
-<path d="M250,235 H281.8 Q285.8,235 285.8,239 V245 Q285.8,249 281.8,249 H250 Z" fill="#257de0"/>
-<text x="293.8" y="246" font-size="13" font-weight="600" fill="#1f2328">2.2x</text>
+<path d="M250,235 H280.9 Q284.9,235 284.9,239 V245 Q284.9,249 280.9,249 H250 Z" fill="#257de0"/>
+<text x="292.9" y="246" font-size="13" font-weight="600" fill="#1f2328">2.1x</text>
 <text x="32" y="272" font-size="13" fill="#59636e">8-subframe motion blur, 2 s</text>
-<path d="M250,261 H296.3 Q300.3,261 300.3,265 V271 Q300.3,275 296.3,275 H250 Z" fill="#257de0"/>
-<text x="308.3" y="272" font-size="13" font-weight="600" fill="#1f2328">3.1x</text>
+<path d="M250,261 H298.1 Q302.1,261 302.1,265 V271 Q302.1,275 298.1,275 H250 Z" fill="#257de0"/>
+<text x="310.1" y="272" font-size="13" font-weight="600" fill="#1f2328">3.2x</text>
 <text x="20" y="308" font-size="13" font-weight="600" fill="#1f2328">Google Colab, CPU runtime</text>
 <text x="32" y="332" font-size="13" fill="#59636e">DOM page, 6 s 1080x1920</text>
 <path d="M250,321 H273.7 Q277.7,321 277.7,325 V331 Q277.7,335 273.7,335 H250 Z" fill="#257de0"/>

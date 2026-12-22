@@ -48,15 +48,15 @@ The CPU backend is not as fast as the Windows GPU path: Chromium composites on t
 
 | Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 0.2.3 | seek2mp4, `main` after 0.2.3 | Against Playwright |
 | --- | --- | --- | --- | --- |
-| 6 s, no blur | 8.57 s | 5.53 s | 3.89 s | 2.2x |
-| 12 s, no blur | 16.80 s | 10.41 s | 7.97 s | 2.1x |
-| 2 s, 8-subframe blur | 19.30 s | 8.22 s | 6.24 s | 3.1x |
-| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 14.90 s (4 browsers) | 10.25 s | 7.41 s | 2.0x |
-| 15 s canvas reel, 1920x1080 (`examples/motion-reel`) | 34.77 s | 21.69 s | 18.67 s | 1.9x |
+| 6 s, no blur | 9.19 s | 6.14 s | 4.30 s | 2.1x |
+| 12 s, no blur | 17.20 s | 10.34 s | 7.91 s | 2.2x |
+| 2 s, 8-subframe blur | 19.60 s | 8.38 s | 6.13 s | 3.2x |
+| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 16.45 s (4 browsers) | 11.01 s | 8.34 s | 2.0x |
+| 15 s canvas reel, 1920x1080 (`examples/motion-reel`) | 37.94 s | 23.22 s | 20.84 s | 1.8x |
 
 Wall clock including process start-up, mean of 3 runs each, the three programs taking turns on December 22, 2026. The same VM varies by up to ±10% from run to run and from day to day. More numbers, including Colab, are in [benchmarks](benchmarks.md#current-numbers-linux-and-colab-cpu-backend).
 
-What changed after 0.2.3: frames are read from Chromium's shared memory ([below](#shared-memory-capture-linux-x64)), x264 runs `superfast` with lookahead instead of `veryfast`, and clips without blur are cut into 12 pieces instead of 6. An SVG film with heavy filters gained least (12 s: 15.94 s to 14.73 s), because rasterizing the page is most of its cost.
+What changed after 0.2.3: frames are read from Chromium's shared memory ([below](#shared-memory-capture-linux-x64)), x264 runs `superfast` with lookahead instead of `veryfast`, and clips without blur are cut into 12 pieces instead of 6. An SVG film with heavy filters gained almost nothing (12 s: 16.83 s to 16.29 s, within run-to-run noise), because rasterizing the page is most of its cost.
 
 ### Where the time goes
 
@@ -64,12 +64,12 @@ Same VM, default options. The machine is CPU-bound: 88–93% of its 4 vCPUs are 
 
 | Process | `dom-motion`, no blur | `dom-motion`, 8 subframes | Canvas reel | Can seek2mp4 remove it? |
 | --- | --- | --- | --- | --- |
-| ffmpeg (libx264) | 15.8 ms | 20.2 ms | 24.5 ms | Only by trading quality or size (`--preset fast`) |
-| Chromium renderer: the page's JavaScript, layout, raster | 4.6 ms | 27.5 ms | 33.8 ms | No, it is the page |
-| Chromium software compositor (GPU process) | 6.2 ms | 47.1 ms | 5.5 ms | No |
-| Electron's main process: reading frames, blur sums, YUV conversion, pipe, Chromium's browser thread | 9.4 ms | 57.4 ms | 11.1 ms | Partly, see below |
-| Start-up and the rest | 2.6 ms | 10.4 ms | 3.4 ms | |
-| **Total** | **38.6 ms** | **162.6 ms** | **78.3 ms** | |
+| ffmpeg (libx264) | 16.8 ms | 21.5 ms | 25.9 ms | Only by trading quality or size (`--preset fast`) |
+| Chromium renderer: the page's JavaScript, layout, raster | 4.7 ms | 30.9 ms | 34.9 ms | No, it is the page |
+| Chromium software compositor (GPU process) | 6.6 ms | 54.9 ms | 5.8 ms | No |
+| Electron's main process: reading frames, blur sums, YUV conversion, pipe, Chromium's browser thread | 9.9 ms | 62.6 ms | 11.4 ms | Partly, see below |
+| Start-up and the rest | 2.4 ms | 10.9 ms | 3.7 ms | |
+| **Total** | **40.4 ms** | **180.8 ms** | **81.7 ms** | |
 
 In the main process, with one worker and 8 subframes, a capture costs 1.7 ms to read 8 MB and 1.9 ms to add it to the subframe sum or pack it; the rest is Chromium's own browser thread. A native addon could map the region instead of reading it (1.15 ms becomes 0.48 ms in a C test), worth about 2–3% of the total, which does not justify a compiled dependency on Linux.
 

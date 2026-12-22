@@ -138,15 +138,15 @@ Without Windows and Direct3D 11, seek2mp4 uses the [CPU backend](cpu-backend.md)
 
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output | Playwright + ffmpeg, same machine |
 | --- | --- | --- | --- | --- | --- | --- |
-| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU (`main` after 0.2.3) | 3 | libx264 | **18.7 s** (17.9–19.3 s, 3 runs; 0.2.3 in the same session: 21.7 s) | 0.80x | 37.2 MB | 34.8 s with 6 browsers (34.5–35.1 s, 3 runs): seek2mp4 **1.86x** faster |
+| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU (`main` after 0.2.3) | 3 | libx264 | **20.8 s** (20.4–21.2 s, 3 runs; 0.2.3 in the same session: 23.2 s) | 0.72x | 37.2 MB | 37.9 s with 6 browsers (37.0–39.3 s, 3 runs): seek2mp4 **1.82x** faster |
 | Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU (0.2.2, `b2db578`) | 3 | libx264 | **35.6 s** (35.4–40.7 s, 3 runs) | 0.42x | 35.2 MB | 62.7 s with 6 browsers (61.6–63.3 s, 3 runs): seek2mp4 **1.76x** faster |
 | Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB | not run on the reel (on `dom-motion`: 1.7x, below) |
 | Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB | not run on the reel (on `dom-motion`: 2.2x, below) |
 | For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | | |
 
-The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (`window.seek(t)`, two animation frames, JPEG q90 screenshot, libx264 `veryfast` QP 14 per browser, then concat). It spends 55 ms per frame in `seek` and 88 ms in `page.screenshot()` on the VM, and writes a 104 MB file. The gain on the reel (1.9x) is smaller than on `dom-motion` (2.2x) because the reel's own drawing, which both pipelines pay, is a larger share of each frame.
+The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (`window.seek(t)`, two animation frames, JPEG q90 screenshot, libx264 `veryfast` QP 14 per browser, then concat). It spends 55 ms per frame in `seek` and 88 ms in `page.screenshot()` on the VM, and writes a 104 MB file. The gain on the reel (1.8x) is smaller than on `dom-motion` (2.1x) because the reel's own drawing, which both pipelines pay, is a larger share of each frame.
 
-- **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 3.9 s on the VM.
+- **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 4.3 s on the VM.
 - **Colab is one physical core** with two hyperthreads, whatever the runtime. The T4 removes libx264 from that core (127 s to 84 s) but cannot take the page drawing or the frame copies: capture stays on the CPU on Linux. A second worker on the T4 is within run-to-run noise of one (1 worker: 82.9–87.3 s, 8 runs).
 - **NVENC files are larger** at the default constant QP 11 (118 MB against 35 MB for libx264 CRF 16 on this reel). Pass `--qp` for smaller files.
 - Until this round `seek2mp4 bench` picked its worker count with the Windows GPU formula, so on Linux it ran fewer workers than `render` would (2 instead of 3 on the VM, ~5% slower; 1 instead of 2 on the T4). It now leaves the choice to `render()`.
@@ -238,9 +238,9 @@ On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#spe
 
 | Machine | Clip | Playwright + ffmpeg | seek2mp4 | Speed-up |
 | --- | --- | --- | --- | --- |
-| Cloud VM, 4 vCPU, no GPU (`main` after 0.2.3) | 6 s | 8.57 s (6 browsers) | 3.89 s (0.2.3: 5.53 s) | 2.20x |
-| | 12 s | 16.80 s | 7.97 s (0.2.3: 10.41 s) | 2.11x |
-| | 2 s, 8-subframe blur | 19.30 s | 6.24 s (0.2.3: 8.22 s) | 3.09x |
+| Cloud VM, 4 vCPU, no GPU (`main` after 0.2.3) | 6 s | 9.19 s (6 browsers) | 4.30 s (0.2.3: 6.14 s) | 2.14x |
+| | 12 s | 17.20 s | 7.91 s (0.2.3: 10.34 s) | 2.17x |
+| | 2 s, 8-subframe blur | 19.60 s | 6.13 s (0.2.3: 8.38 s) | 3.20x |
 | Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU | 6 s | 13.9–16.6 s (6 browsers; 4 browsers: 14.7–15.1 s) | 9.1–10.3 s | 1.46x |
 | | 12 s | 26.8–27.6 s | 15.3–16.5 s (`bench`) | 1.72x |
 | | 2 s, 8-subframe blur | 31.7–32.8 s | 13.1–14.2 s | 2.40x |
