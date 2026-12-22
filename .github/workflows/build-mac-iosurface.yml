@@ -1,0 +1,66 @@
+name: Build mac-iosurface.node
+
+# Builds the macOS GPU capture addon from its C source on a GitHub runner, so the binary that ships
+# in the npm package never comes from a personal machine. Run it by hand (Actions > this workflow >
+# Run workflow) with the full SHA of a commit you have reviewed, then commit the file from the
+# artifact as electron/mac-iosurface.node.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the reviewed commit to build (a pull request's head commit works too)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require a full commit SHA (a branch could move after the review)
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Pass the full 40-character commit SHA."; exit 1; }
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Build from source
+        run: |
+          rm -f electron/mac-iosurface.node
+          node scripts/build-mac-iosurface.mjs
+      - name: Check that it loads and that pipe() works
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const a = require("./electron/mac-iosurface.node");
+            if (typeof a.copy !== "function") throw new Error("copy() is missing");
+            const [r, w] = a.pipe();
+            fs.writeSync(w, "ok");
+            fs.closeSync(w);
+            if (fs.readFileSync(r, "utf8") !== "ok") throw new Error("pipe() does not work");
+          '
+      - name: Summary
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          {
+            echo "Built from \`$SHA\`"
+            echo '```'
+            shasum -a 256 electron/mac-iosurface.node native/mac-iosurface/iosurface.c
+            lipo -info electron/mac-iosurface.node
+            nm -u electron/mac-iosurface.node
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-iosurface
+          path: electron/mac-iosurface.node
+          if-no-files-found: error
