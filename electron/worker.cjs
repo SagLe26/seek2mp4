@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
+const { createArcAddon } = require('./arc-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 const { resolvePaintRate, collectChromiumSwitches, IDLE_PUMP_PAINT_RATE } = require('./paint-rate.cjs');
 
@@ -27,6 +28,8 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 // electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
 // segments, ffmpeg) is shared with the Windows GPU backend.
 const cpuBackend = cfg.backend === 'cpu';
+// Linux zero-copy path (Chromium Vulkan dma-buf -> VAAPI), a variant of the CPU backend.
+const arcBackend = cpuBackend && process.env.SEEK2MP4_ARC === '1';
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = '1';
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = 'metal';
 
@@ -485,7 +488,7 @@ async function runWorkerSlot(slotId) {
     enableLargerThanScreen: true,
     webPreferences: {
       partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
-      offscreen: cpuBackend ? true : { useSharedTexture: true },
+      offscreen: cpuBackend && !arcBackend ? true : { useSharedTexture: true },
       backgroundThrottling: false,
       contextIsolation: false,
       sandbox: false,
@@ -726,7 +729,7 @@ async function runWorkerSlot(slotId) {
   ipcMain.on('seek2mp4-painted-req', onPaintedReq);
   ipcMain.on('seek2mp4-invalidate', onInvalidate);
 
-  if (cpuBackend) {
+  if (cpuBackend && !arcBackend) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     wc.on('paint', (_e, _dirty, image) => {
       if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
@@ -766,7 +769,7 @@ async function runWorkerSlot(slotId) {
       return;
     }
     if (nativeAcc) {
-      const ntHandle = tex.textureInfo && tex.textureInfo.handle && tex.textureInfo.handle.ntHandle;
+      const ntHandle = arcBackend ? tex.textureInfo : tex.textureInfo && tex.textureInfo.handle && tex.textureInfo.handle.ntHandle;
       if (!ntHandle) {
         releaseCaptureToken(tokenId, 'missingNtHandle');
         return;
@@ -1177,7 +1180,7 @@ async function runWorkerSlot(slotId) {
     const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: cpuBackend ? createCpuAddon() : null,
+      addonOverride: arcBackend ? createArcAddon() : cpuBackend ? createCpuAddon() : null,
       W,
       H,
       sub,

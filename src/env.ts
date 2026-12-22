@@ -69,7 +69,24 @@ export const CPU_BACKEND_METAL_WEBGL_ARGS = [
  * Chromium switches of the CPU backend when WebGL is not moved to an NVIDIA GPU: Metal WebGL on
  * macOS (SEEK2MP4_CPU_WEBGL=swiftshader forces SwiftShader), SwiftShader everywhere else.
  */
+export const isArcZeroCopy = (env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean =>
+  platform === 'linux' && env.SEEK2MP4_ARC === '1';
+
+/** Linux zero-copy (SEEK2MP4_ARC=1): Chromium draws with Vulkan and exports its frames as dma-bufs. */
+export const ARC_ARGS = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=vulkan',
+  '--enable-gpu',
+  '--ignore-gpu-blocklist',
+  '--enable-gpu-rasterization',
+  '--enable-accelerated-2d-canvas',
+  '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan',
+  '--disable-features=StatefulMemoryPressure'
+];
+
 export function cpuBackendArgs(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] {
+  if (isArcZeroCopy(env, platform)) return ARC_ARGS;
   return platform === 'darwin' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader' ? CPU_BACKEND_METAL_WEBGL_ARGS : CPU_BACKEND_ARGS;
 }
 
@@ -159,6 +176,8 @@ export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform =
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
   // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.
+  // Headless Ozone cannot allocate dma-bufs; X11 with DRI3 can (Xvnc -rendernode, or a real display).
+  if (isArcZeroCopy()) return ['--no-sandbox', '--ozone-platform=x11', ...ARC_ARGS];
   return ['--no-sandbox', '--ozone-platform=headless'];
 }
 

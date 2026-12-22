@@ -25,6 +25,7 @@ import {
   DITHER_SEED,
   electronDir,
   electronLaunchArgs,
+  isArcZeroCopy,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
@@ -801,6 +802,7 @@ export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null
 
 /** Whether the native engine encodes this encoder itself (Direct NVENC or Media Foundation), without ffmpeg. */
 export function hasDirectEncoder(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
+  if (isArcZeroCopy()) return encoder === 'qsv';
   if (encoder === 'nvenc') return hasNativeNvencFast(gpuCaps);
   if (encoder === 'qsv' || encoder === 'amf') return nativeMfEncoder(gpuCaps) === encoder;
   return false;
@@ -1334,7 +1336,7 @@ function shouldUseDirectStream(encoder: ResolvedEncoder, gpuCaps?: GpuCapabiliti
 }
 
 function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number, gpuCaps?: GpuCapabilities): boolean {
-  if (!hasDirectEncoder(encoder, gpuCaps)) return false;
+  if (!hasDirectEncoder(encoder, gpuCaps) || isArcZeroCopy()) return false;
   if (String(process.env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
   if (shouldUseDirectStream(encoder, gpuCaps)) return true;
   const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
