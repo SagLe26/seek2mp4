@@ -46,32 +46,36 @@ The CPU backend is not as fast as the Windows GPU path: Chromium composites on t
 
 1080x1920 at 60 fps, `examples/dom-motion.html`, 4-core cloud VM with no GPU, libx264 for both:
 
-| Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 CPU backend (default options) | Speed-up |
-| --- | --- | --- | --- |
-| 6 s, no blur | 7.61 s | 4.85 s | 1.57x |
-| 12 s, no blur | 14.08 s | 8.67 s | 1.62x |
-| 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
-| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 12.81 s (4 browsers) | 8.48 s | 1.5x |
+| Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 0.2.3 | seek2mp4, `main` after 0.2.3 | Against Playwright |
+| --- | --- | --- | --- | --- |
+| 6 s, no blur | 8.57 s | 5.53 s | 3.89 s | 2.2x |
+| 12 s, no blur | 16.80 s | 10.41 s | 7.97 s | 2.1x |
+| 2 s, 8-subframe blur | 19.30 s | 8.22 s | 6.24 s | 3.1x |
+| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 14.90 s (4 browsers) | 10.25 s | 7.41 s | 2.0x |
+| 15 s canvas reel, 1920x1080 (`examples/motion-reel`) | 34.77 s | 21.69 s | 18.67 s | 1.9x |
 
-Wall clock including process start-up, mean of 3 runs each. Numbers for `seek2mp4 bench` (the 15 s 1080p60 canvas reel) on this VM and on Colab are in [benchmarks](benchmarks.md#current-numbers-linux-and-colab-cpu-backend).
+Wall clock including process start-up, mean of 3 runs each, the three programs taking turns on December 22, 2026. The same VM varies by up to ±10% from run to run and from day to day. More numbers, including Colab, are in [benchmarks](benchmarks.md#current-numbers-linux-and-colab-cpu-backend).
 
-Why no-blur clips gain less: about half of the CPU time per frame is libx264, which both pipelines pay. With blur, a frame costs `N` captures but only one encode, so the capture path (where seek2mp4 is faster) dominates.
+What changed after 0.2.3: frames are read from Chromium's shared memory ([below](#shared-memory-capture-linux-x64)), x264 runs `superfast` with lookahead instead of `veryfast`, and clips without blur are cut into 12 pieces instead of 6. An SVG film with heavy filters gained least (12 s: 15.94 s to 14.73 s), because rasterizing the page is most of its cost.
 
 ### Where the time goes
 
-Measured on the same 4-core VM, 1080x1920@60, `dom-motion`, 3 workers: the machine is CPU-bound (3.5 of 4 cores busy during capture), at about 48 ms of CPU per frame:
+Same VM, default options. The machine is CPU-bound: 88–93% of its 4 vCPUs are busy over the whole run, start-up included. CPU time per output frame:
 
-| Stage | CPU per frame | Can seek2mp4 remove it? |
-| --- | --- | --- |
-| libx264 `veryfast` | ~14 ms | Only by trading quality or size (`--preset fast` uses `superfast`: 10 ms, files ~3x larger) |
-| Electron copying each frame twice into fresh 8 MB buffers (OSR backing store, then `toBitmap()`) | ~9-10 ms, most of it kernel page faults (~4,400 per frame) | No: both copies are inside Electron, and its API cannot fill an existing buffer. See the huge-pages tip below |
-| Chromium software compositor and page raster | ~10 ms | No |
-| seek2mp4's YUV conversion (WASM SIMD) and copy into WASM memory | ~3.5 ms | Compute-bound already; a rewrite would save under 1 ms |
-| Pipe to ffmpeg, V8 garbage collection | ~1.5 ms | Not worth it |
+| Process | `dom-motion`, no blur | `dom-motion`, 8 subframes | Canvas reel | Can seek2mp4 remove it? |
+| --- | --- | --- | --- | --- |
+| ffmpeg (libx264) | 15.8 ms | 20.2 ms | 24.5 ms | Only by trading quality or size (`--preset fast`) |
+| Chromium renderer: the page's JavaScript, layout, raster | 4.6 ms | 27.5 ms | 33.8 ms | No, it is the page |
+| Chromium software compositor (GPU process) | 6.2 ms | 47.1 ms | 5.5 ms | No |
+| Electron's main process: reading frames, blur sums, YUV conversion, pipe, Chromium's browser thread | 9.4 ms | 57.4 ms | 11.1 ms | Partly, see below |
+| Start-up and the rest | 2.6 ms | 10.4 ms | 3.4 ms | |
+| **Total** | **38.6 ms** | **162.6 ms** | **78.3 ms** | |
 
-Tried and rejected, with the measurement: cropping the frame into strips under the allocator's 1 MB threshold (slower: `crop()` copies too), glibc malloc tunables (Chromium uses PartitionAlloc), copying only Chromium's dirty rectangle (`toBitmap()` still copies the full frame; at most 0.7 ms saved), and a compact dither table (the kernel is not memory-bound).
+In the main process, with one worker and 8 subframes, a capture costs 1.7 ms to read 8 MB and 1.9 ms to add it to the subframe sum or pack it; the rest is Chromium's own browser thread. A native addon could map the region instead of reading it (1.15 ms becomes 0.48 ms in a C test), worth about 2–3% of the total, which does not justify a compiled dependency on Linux.
 
-**Optional, machine-wide: transparent huge pages.** The page faults above shrink by half when the kernel backs large allocations with 2 MB pages. On a machine dedicated to rendering, `echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` made renders ~5% faster here (sys time 5.1 s -> 3.9 s, output unchanged). It affects every process on the machine (more memory use, occasional latency spikes), so seek2mp4 never changes it; `echo madvise | sudo tee ...` restores the usual default.
+Tried and rejected, with the measurement: a lower paint rate (360 or 180 Hz instead of 720: no change beyond noise), one x264 thread per worker instead of two (4.14 s against 4.15 s), more workers than the default on light pages (~15% slower), and a compact dither table (the kernel is not memory-bound).
+
+**Transparent huge pages** (`/sys/kernel/mm/transparent_hugepage/enabled` set to `always`) made renders ~5% faster in 0.2.3 by halving ~4,400 page faults per frame. Shared-memory capture leaves about 230, so there is little left to gain on Linux x64; it can still help where capture goes through `paint` (Arm).
 
 ## Colab: what to expect
 
@@ -89,13 +93,15 @@ Measured on Google Colab in December 2026 (runtime image `20261216`, Ubuntu 24.0
 | three.js page 4 s | | 18 s (SwiftShader: 63 s) |
 | PixiJS page 4 s | | 18 s (SwiftShader: 69 s) |
 
+These numbers were measured with 0.2.1, before shared-memory capture and the x264 change. Colab is Linux x64, so both apply there, but they have not been measured on it yet.
+
 What decides the speed there:
 
 - **One physical core.** Both runtimes are CPU-bound with a single worker (96-98% busy); a second worker or other segment lengths change nothing, and runs vary by about ±15% from one to the next. Per frame, libx264 costs ~50 ms of CPU, Electron's two frame copies ~40 ms (half of it kernel time: a page fault costs ~3 µs on these VMs) and the compositor ~15 ms.
 - **What the T4 adds.** NVENC takes libx264 off the CPU (CPU runtime 24-31 s, T4 15-17 s for the same clip). Capture stays on the CPU, because the zero-copy path is built on Direct3D 11, which Linux does not have.
 - **WebGL pages.** On the T4 runtime WebGL runs on the GPU, 3.5x to 16x faster than SwiftShader. On the CPU runtime it stays on SwiftShader: keep WebGL pages short there, or use a T4 runtime.
 - **A100.** It has no NVENC, so a render encodes with libx264 like the CPU runtime `[Unverified: not run]`.
-- **Not available on Colab:** transparent huge pages are read-only (`/sys` is mounted read-only), so the tip in [Where the time goes](#where-the-time-goes) does not apply.
+- **Not available on Colab:** transparent huge pages are read-only (`/sys` is mounted read-only).
 
 ## NVIDIA WebGL on Linux
 
@@ -130,8 +136,8 @@ Checks on another Linux machine: `node -v` must print 22.12 or newer, and `ffmpe
 | `--subframes N` motion blur | D3D11 compute | WASM SIMD (JS fallback) | Same rounding and dither: equal inputs give equal bytes |
 | `--nvof`, `--atlas` | yes | rejected with a clear error | Both need D3D11 / NVIDIA Optical Flow |
 | Live fMP4 streaming (`-o -`, `renderStream()`) | NVIDIA only | no: render to a file | Streaming is built on Direct NVENC (same limit as Windows with an Intel or AMD GPU) |
-| x264 preset for `--preset fast / balanced / quality` | medium for all | superfast / veryfast / medium | x264 is the bottleneck on CPU; `veryfast` is 2.85x faster at ~3 dB lower PSNR (52.4 vs 55.5 dB on `dom-motion` at default quality). Pass `--preset quality` for the GPU-path quality |
-| Default segment length | 2 s | `duration / 6`, kept within 1–2 s, without blur; `duration / 12`, kept within max(0.25, 1/N)–2 s, with `--subframes N` (N > 1). A 2 s clip is 2 segments at `--subframes 1` and 8 at `--subframes 4`; 12 s or longer always gets 2 s segments | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
+| x264 settings for `--preset fast / balanced / quality` | medium for all | superfast + mbtree + 10-frame lookahead + `subme=0` / superfast + mbtree + 10-frame lookahead / medium | x264 is the largest single stage on CPU. Against `veryfast` on the same source frames of 8 clips, the default uses 13-40% less CPU per frame, with files 28% smaller to 7% larger and PSNR within -0.20 to +0.29 dB. Pass `--preset quality` for the GPU-path quality |
+| Default segment length | 2 s | `duration / 12`, kept within 1–2 s without blur and within max(0.25, 1/N)–2 s with `--subframes N` (N > 1). A 2 s clip is 2 segments at `--subframes 1` and 8 at `--subframes 4`; 24 s or longer always gets 2 s segments | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
 | Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 and no blur; `cores` with blur or with a hardware encoder through ffmpeg (`h264_nvenc`, QSV, AMF); at most 8 | Only libx264 needs a core of its own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
 | WebGL | hardware | SwiftShader (software); the GPU on Linux with an NVIDIA driver | Heavy WebGL/Three.js pages are much slower on SwiftShader |
 | `<video>` colour | exact BT.709 | blue-difference chroma ~4.6% weaker | Chromium's software YUV→RGB conversion; Playwright on the same machine shows the same shift. Frame timing is unaffected |
@@ -146,6 +152,7 @@ Output is byte-identical across runs and across worker counts on the same machin
 | --- | --- |
 | `SEEK2MP4_BACKEND=cpu` | Use the CPU backend on Windows too (for comparisons, or a GPU driver that will not start). Other values (`native`, `webgl`) choose the accumulator of the GPU backend and are ignored elsewhere |
 | `SEEK2MP4_CPU_WASM=0` | Use the JavaScript kernels instead of WASM SIMD (about 3x slower YUV conversion; same bytes) |
+| `SEEK2MP4_SHM_CAPTURE=0` | Linux x64: capture through Electron's `paint` events instead of [shared memory](#shared-memory-capture-linux-x64) (same bytes, slower) |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | Linux with an NVIDIA driver: run WebGL on the GPU for every page, or never ([NVIDIA WebGL on Linux](#nvidia-webgl-on-linux)) |
 
 ## How it works
@@ -154,7 +161,8 @@ Output is byte-identical across runs and across worker counts on the same machin
 window.seek(t) / virtual time
   → Chromium software compositor paints W x (H+1) into a CPU bitmap (offscreen: true)
       the extra row carries the 8-pixel frame-id marker, as on the GPU path
-  → Electron 'paint' event → image.toBitmap() (BGRA, ~4 ms at 1080x1920)
+  → Linux x64: read from Chromium's shared memory in 64-row strips (next section)
+    elsewhere: Electron 'paint' event → image.toBitmap() (BGRA)
   → marker check: stale frames dropped, out-of-order frames rewound
   → subframes: Uint16 RGB sums (WASM i16x8 adds)
   → pack: rounding divide, PCG3D dither, BT.709 TV-range YUV420p in Q16 fixed point (WASM SIMD)
@@ -163,24 +171,28 @@ window.seek(t) / virtual time
 
 The CPU accumulator (`electron/cpu-acc.cjs`) implements the native addon's interface, so the rest of the pipeline (segments, workers, streaming, audio, the daemon) is shared. The WASM module is built from `native/cpu-pack/pack.c` with `npm run build:cpu-wasm` (needs clang with the wasm32 target); at load time it is checked byte-for-byte against the JavaScript kernels and is not used if they differ.
 
-## Future work: zero-copy software paint in Electron
+## Shared-memory capture (Linux x64)
 
-On the GPU path no frame is ever copied: Electron hands JavaScript a handle to a texture from a pool, and the texture goes back to the pool when the code calls `release()`. On the CPU path, Chromium's software compositor already shares its pixels with the browser process through shared memory. Electron then makes two fresh copies of every frame:
+Chromium's software compositor (viz, in the GPU process) draws straight into a shared memory region that Electron maps in its main process. Electron's `paint` event then makes two fresh copies of every frame:
 
 ```text
 viz shared memory (pixels already there, no copy needed)
   → OffScreenRenderWidgetHostView copies into a newly allocated SkBitmap (backing store)   copy 1, ~2,000 page faults
   → 'paint' event → NativeImage → toBitmap() copies into a newly allocated Buffer       copy 2, ~2,000 page faults
-  → seek2mp4 copies into WASM memory (0.8 ms) and packs YUV
+  → seek2mp4 copies into WASM memory and packs YUV
 ```
 
-Both buffers are 8 MB, above PartitionAlloc's direct-map threshold, so every frame maps fresh pages and the kernel zero-fills them on first touch. That costs ~9-10 ms of CPU per frame, about 20% of the total. The limit is Electron's API, not the CPU: nothing on the CPU prevents two processes from sharing memory without copying.
+Both buffers are 8 MB at 1080x1920, above PartitionAlloc's direct-map threshold, so every frame maps fresh pages and the kernel zero-fills them on first touch: a copy into a fresh buffer takes 2.9 ms on the 4-core VM, into a warm one 0.95 ms.
 
-| Patch to Electron | Size | Expected gain |
-| --- | --- | --- |
-| A: reuse the backing-store bitmap between frames | a few lines | removes the faults of copy 1 (~4 ms/frame) |
-| B: a software-paint mode with the same contract as `useSharedTexture`: a Buffer view into a pooled shared-memory region plus `release()` | ~100-200 lines | removes both copies and their faults: ~20% less CPU per frame, ~1.9-2x over Playwright without blur instead of 1.57x |
+On Linux x64 seek2mp4 skips all of that. During a segment it stops Electron's painting (`webContents.stopPainting()`: viz keeps drawing, Electron stops copying) and reads the finished frame from the region itself, 64 rows at a time into a small buffer that stays in the CPU's L2 cache, where it is packed or added to the subframe sum at once.
 
-Not done for now. Shipping a patched Electron means building Chromium for every platform, hosting the binaries, and rebasing the patch on each Electron release (about every 8 weeks). The way to get it is a pull request to Electron upstream, worth doing once real users render at volume on CPU machines. Patch B also has to handle a frame that JavaScript keeps without calling `release()`: the pool must then allocate a new buffer or drop frames, and must never write into a buffer that JavaScript still holds.
+- **Finding the region.** By its exact size in `/proc/self/maps`, read through `/proc/self/mem` of its own process: no privileges, no native addon, nothing that depends on Electron's object layout. The region is used only after its bytes matched a real `paint` bitmap; otherwise capture stays on `paint`.
+- **Knowing that a frame is finished.** viz draws back to front on one thread, and the frame marker is the topmost layer of the page, so it is written last. x86-64 keeps the order of stores (Arm does not promise it, hence x64 only). Halfway through a frame the marker's pixels show the page background, so the marker is the frame id plus its inverse, and only the frame being waited for is accepted.
+- **Keeping the next frame out.** The page works out frame N + 1 while frame N is drawn and read, then waits: no main frame of the page finishes before N has been read. seek2mp4 already runs Chromium so that every draw waits for a main frame (`--run-all-compositor-stages-before-draw`, `--disable-threaded-animation`), so a CSS animation that `seek` does not control cannot redraw the picture in the middle of a read either. If Chromium does not draw for 3 s, or the region disappears (its GPU process restarted), capture goes back to `paint` and the render continues.
+- **When that is not enough, `paint` takes over by itself**, before the frame in question and without losing one:
+  - something may be drawn above the marker: a modal dialog, a popover, fullscreen, a view transition, an element added after it;
+  - something draws without the page's main frames: `<video>`, an `OffscreenCanvas` in a worker, an iframe, or an animated image (GIF, and animated WebP, APNG or AVIF, told apart by the first bytes of the file). Animated images keep the worker on `paint` for the rest of the render.
 
-Rejected shortcut: a native addon that reads the SkBitmap pointer inside a NativeImage. It depends on Electron's internal object layout, which has no stable ABI, so it would break silently on updates.
+The output is byte-identical to capture through `paint`; such pages render at the speed of 0.2.3's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off.
+
+macOS keeps the `paint` path. A patched Electron would remove the copies there too (reuse the backing bitmap between frames, or a software paint mode with the same `release()` contract as `useSharedTexture`), but that means building Chromium for every release, so it only makes sense as a pull request to Electron.

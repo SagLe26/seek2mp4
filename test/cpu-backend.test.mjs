@@ -12,6 +12,8 @@ import { CPU_BACKEND_ARGS, electronLaunchArgs, resolveBackend } from '../dist/en
 
 const require = createRequire(import.meta.url);
 const cpuAcc = require('../electron/cpu-acc.cjs');
+const { findSharedRegions, isFrameMarker, shmCaptureSupported } = require('../electron/shm-frames.cjs');
+const { isAnimatedImage, hasAnimatedDataUrl } = require('../electron/animated-image.cjs');
 
 describe('resolveBackend', () => {
   it('uses the GPU backend on Windows and the CPU backend everywhere else', () => {
@@ -69,12 +71,13 @@ describe('CPU backend defaults', () => {
     assert.equal(cpuCanonicalSegmentSeconds(2, 8), 0.25);
     assert.equal(cpuCanonicalSegmentSeconds(6, 8), 0.5);
     assert.equal(cpuCanonicalSegmentSeconds(1, 2), 0.5);
-    // Reported on 0.2.0: 2 s at 30 fps gave 8 segments with --subframes 4, 22 s gave 11 and 24 s gave 12.
+    // Reported on 0.2.0: 2 s at 30 fps gave 8 segments with --subframes 4 and 24 s gave 12.
     assert.equal(cpuCanonicalSegmentSeconds(2, 4), 0.25);
     assert.equal(cpuCanonicalSegmentSeconds(2, 1), 1);
-    assert.equal(cpuCanonicalSegmentSeconds(22, 1), 2);
+    assert.equal(cpuCanonicalSegmentSeconds(15, 1), 1.25); // 12 pieces, so a heavy middle is shared between workers
     assert.equal(cpuCanonicalSegmentSeconds(24, 1), 2);
-    assert.equal(cpuCanonicalSegmentSeconds(9, 1), 1.5);
+    assert.equal(cpuCanonicalSegmentSeconds(9, 1), 1);
+    assert.equal(cpuCanonicalSegmentSeconds(18, 1), 1.5);
   });
 });
 
@@ -246,6 +249,127 @@ describe('seek2mp4 bench', () => {
       assert.equal(benchWorkers, renderWorkers, `bench ${benchWorkers} vs render ${renderWorkers} workers\n${b.stdout}`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('shared-memory capture', () => {
+  it('is on for Linux x64 only, and SEEK2MP4_SHM_CAPTURE=0 turns it off', () => {
+    assert.equal(shmCaptureSupported({}, 'linux', 'x64'), true);
+    assert.equal(shmCaptureSupported({ SEEK2MP4_SHM_CAPTURE: '0' }, 'linux', 'x64'), false);
+    assert.equal(shmCaptureSupported({}, 'linux', 'arm64'), false); // no store-order guarantee
+    assert.equal(shmCaptureSupported({}, 'darwin', 'arm64'), false);
+    assert.equal(shmCaptureSupported({}, 'win32', 'x64'), false);
+  });
+
+  it('finds writable shared mappings of exactly the frame size, rounded up to a page', () => {
+    const bytes = 1080 * 1921 * 4; // 8,298,720 bytes -> 2,027 pages (0x7eb000)
+    const line = (start, size, perms, off, inode) =>
+      `${start.toString(16)}-${(start + size).toString(16)} ${perms} ${off} 00:01 ${inode}   /memfd:shared-memory-region (deleted)`;
+    const maps = [
+      '00400000-00452000 r-xp 00000000 08:02 173521      /usr/bin/node',
+      line(0x7f0000000000, 0x7eb000, 'rw-s', '00000000', 11),
+      line(0x7f1000000000, 0x7eb000, 'r--s', '00000000', 12), // read-only
+      line(0x7f2000000000, 0x7ec000, 'rw-s', '00000000', 13), // one page too large
+      line(0x7f3000000000, 0x7eb000, 'rw-s', '00001000', 14), // part of a larger file
+      line(0x7f4000000000, 0x7eb000, 'rw-p', '00000000', 15), // private
+      ''
+    ].join('\n');
+    assert.deepEqual(findSharedRegions(maps, bytes), [{ addr: 0x7f0000000000, inode: '11' }]);
+  });
+
+  it('tells animated images from static ones by their first bytes', () => {
+    const chunk = (type, len = 0) => Buffer.concat([Buffer.from([0, 0, len >> 8, len & 255]), Buffer.from(type), Buffer.alloc(len + 4)]);
+    const png = (...chunks) => Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), chunk('IHDR', 13), ...chunks]);
+    const webp = (kind, flags) => Buffer.concat([Buffer.from('RIFF\0\0\0\0WEBP' + kind + '\x0a\0\0\0', 'latin1'), Buffer.from([flags]), Buffer.alloc(9)]);
+    const avif = (brands) => Buffer.concat([Buffer.from([0, 0, 0, 8 + brands.length]), Buffer.from('ftyp' + brands)]);
+    const animated = {
+      gif: Buffer.from('GIF89a'), apng: png(chunk('iCCP', 700), chunk('acTL', 8), chunk('IDAT')), webp: webp('VP8X', 2), avif: avif('avis\0\0\0\0avifavis')
+    };
+    const still = {
+      png: png(chunk('iCCP', 700), chunk('IDAT'), chunk('acTL', 8)), webp: webp('VP8 ', 2), 'webp with alpha': webp('VP8X', 0x10),
+      avif: avif('avif\0\0\0\0mif1miaf'), jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0]), svg: Buffer.from('<svg xmlns='), empty: Buffer.alloc(0), 'cut png': png().subarray(0, 20)
+    };
+    for (const [name, b] of Object.entries(animated)) assert.equal(isAnimatedImage(b), true, name);
+    for (const [name, b] of Object.entries(still)) assert.equal(isAnimatedImage(b), false, name);
+    const css = (b) => `.a { background: url("data:image/x-y;charset=utf-8;base64,${b.toString('base64')}") }`;
+    assert.equal(hasAnimatedDataUrl(css(still.png) + css(animated.apng)), true);
+    assert.equal(hasAnimatedDataUrl(css(still.png) + css(still.webp)), false);
+    assert.equal(hasAnimatedDataUrl('GIF89a url(data:image/svg+xml,<svg>)'), false);
+  });
+
+  it('takes a marker row only for the awaited frame, never for page pixels', () => {
+    const row = (...cells) => {
+      const b = Buffer.alloc(24 * 4, 255);
+      cells.forEach((rgb, c) => { for (let i = 0; i < 8; i++) b.writeUInt32LE((0xff000000 | rgb) >>> 0, (c * 8 + i) * 4); });
+      return b;
+    };
+    // Frame 5 of epoch 1: raw 0x100005, the low byte is red, so the pixel is rgb(5, 0, 16).
+    const id = 0x050010, inverse = 0xfaffef;
+    assert.equal(isFrameMarker(row(id, 0, inverse), 5, 1), true);
+    assert.equal(isFrameMarker(row(id, 0, inverse), 6, 1), false);
+    assert.equal(isFrameMarker(row(id, 0, inverse), 5, 2), false);
+    // Read halfway through a frame, the marker's pixels show the page background. #111827 decodes to
+    // frame 464913 of epoch 2, and was once taken for a frame from the future: "cannot rewind".
+    assert.equal(isFrameMarker(row(0x111827, 0x111827, 0x111827), 464913, 2), false);
+    assert.equal(isFrameMarker(row(id, id, id), 5, 1), false);
+    const half = row(id, 0, inverse);
+    half.writeUInt32LE(0xff111827, 23 * 4);
+    assert.equal(isFrameMarker(half, 5, 1), false);
+  });
+
+  const W3 = 66, H3 = 150; // taller than two 64-row strips, with a partial last strip
+  const frameBytes = W3 * (H3 + 1) * 4;
+  const picture = (seed, id = 1) => {
+    const b = Buffer.alloc(frameBytes);
+    for (let i = 0; i < b.length; i++) b[i] = (Math.imul(i + 7919 * seed, 2654435761) >>> 24) & 255;
+    // 8 marker pixels, BGRA, frame id with its low byte in red
+    for (let i = 0; i < 8; i++) b.set([id >>> 16, (id >>> 8) & 255, id & 255, 255], W3 * H3 * 4 + i * 4);
+    return b;
+  };
+  const sharedFrame = (bmp, onRead = () => {}) => ({
+    marker: bmp.subarray(W3 * H3 * 4, W3 * H3 * 4 + 32),
+    readInto: (dst, off, len, pos) => dst.set(bmp.subarray(pos, pos + len), off),
+    onRead
+  });
+
+  for (const [name, create] of [['JS', cpuAcc.createJsKernels], ['WASM', cpuAcc.createWasmKernels]]) {
+    it(`${name} kernels give the same bytes from strips of a shared frame as from a whole bitmap`, (t) => {
+      const whole = create(W3, H3, 1, 7), strips = create(W3, H3, 1, 7);
+      if (!whole) { t.skip('electron/cpu-pack.wasm not built or SEEK2MP4_CPU_WASM=0'); return; }
+      const want = Buffer.from(whole.packBgra(picture(3)));
+      assert.ok(want.equals(Buffer.from(strips.packShared(sharedFrame(picture(3))))), 'pack');
+      const a = create(W3, H3, 4, 7), b = create(W3, H3, 4, 7);
+      for (let i = 0; i < 4; i++) { a.accumulate(picture(i), i === 0); b.accumulateShared(sharedFrame(picture(i)), i === 0); }
+      assert.ok(Buffer.from(a.packSum()).equals(Buffer.from(b.packSum())), 'accumulate');
+    });
+  }
+
+  it('frames that wait for a free ffmpeg buffer keep their own pixels', () => {
+    for (const sub of [1, 2]) {
+      const run = (wrap) => {
+        const addon = cpuAcc.createCpuAddon();
+        const made = addon.init(W3, H3, sub, 7);
+        assert.ok(made.ok, JSON.stringify(made));
+        addon.beginSegment(made.id, 3, 0);
+        const acks = [];
+        for (let i = 0; i < 3 * sub; i++) {
+          const res = addon.processTexture(made.id, wrap(picture(i, i + 1), (r) => acks.push([r.id, r.done])));
+          assert.equal(res.status, 'ok');
+        }
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const buf = Buffer.alloc(made.yuvBytes);
+          assert.ok(addon.readYuvFrame(made.id, buf));
+          out.push(buf);
+        }
+        return { out: Buffer.concat(out), acks };
+      };
+      const plain = run((bmp) => bmp);
+      const shared = run(sharedFrame);
+      assert.ok(shared.out.equals(plain.out), `sub=${sub}`);
+      // Every subframe is acked once, in order, and only the last one says the segment is done.
+      assert.deepEqual(shared.acks, Array.from({ length: 3 * sub }, (_, i) => [i + 1, i === 3 * sub - 1]));
     }
   });
 });

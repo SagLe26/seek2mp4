@@ -435,19 +435,19 @@ function validateOptions(opts: RenderOptions): void {
  * Default segment length on the CPU backend. Each segment starts with an IDR frame, so segment
  * boundaries must not depend on the worker count or the output would differ between machines
  * (README: byte-identical across worker counts). 2 s segments left workers idle on short clips
- * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into a fixed number of
- * pieces instead: 6 for sub=1 (balances 1, 2, 3 and 6 workers), 12 with subframe blur, where a
- * frame costs `sub` captures and per-segment overhead (~60 ms) matters less. A segment is never
- * longer than 2 s, nor shorter than max(0.25, 1/sub) s: 1 s without blur, where frames are cheap.
- * So a 2 s clip is 2 segments at sub=1 and 8 at sub=4; 12 s and longer is 2 s segments. Pass
- * segmentSeconds: 'auto' to split by worker count instead (~6-9% faster, smaller file, output then
- * depends on the worker count).
+ * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into 12 pieces instead
+ * (balances 1, 2, 3, 4 and 6 workers). A segment is never longer than 2 s, nor shorter than
+ * max(0.25, 1/sub) s: 1 s without blur, where frames are cheap. So a 2 s clip is 2 segments at
+ * sub=1 and 8 at sub=4; 24 s and longer is 2 s segments. Until 0.2.3 sub=1 used 6 pieces: on the
+ * 15 s canvas reel, whose middle costs ~4x the rest per frame, two 2 s segments then kept two
+ * workers busy to the end while the third ran dry (21.0 s, against 19.0 s with 12 pieces and +1.6%
+ * file size; dom-motion 12 s: same time, -15% size). Pass segmentSeconds: 'auto' to split by worker
+ * count instead (output then depends on the worker count).
  */
 export function cpuCanonicalSegmentSeconds(duration: number, subframes: number): number {
   const sub = Math.max(1, Math.floor(subframes) || 1);
-  const pieces = sub > 1 ? 12 : 6;
   const minLen = Math.max(0.25, 1 / sub);
-  return Math.min(2, Math.max(minLen, duration / pieces));
+  return Math.min(2, Math.max(minLen, duration / 12));
 }
 
 /**
@@ -685,11 +685,12 @@ export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilitie
 
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   if (input.backend === 'cpu') {
-    // CPU backend: each worker is a single-threaded capture loop (Electron main thread ~14 ms per
-    // 1080x1920 paint) plus compositor, renderer and 2 x264 threads, so throughput scales with cores
-    // until they saturate. Measured on 4 cores, dom-motion 1080x1920: sub=1 best at 3 workers
-    // (x264 needs the spare core), sub=8 best at 4. No NVENC or GPU start-up cost to amortize, so
-    // there is no short-clip cap; render() splits short clips evenly ('auto' segments) instead.
+    // CPU backend: each worker is a single-threaded capture loop (Electron main thread) plus
+    // compositor, renderer and 2 x264 threads, so throughput scales with cores until they saturate.
+    // Measured on 4 cores, dom-motion 1080x1920, with shared-memory capture: sub=1 best at 3 workers
+    // (3.9 s; 4 workers 4.5 s), sub=8 best at 4. The canvas reel (15 s) is the same at 3 and 4. No
+    // NVENC or GPU start-up cost to amortize, so there is no short-clip cap; short clips are cut into
+    // shorter segments instead (cpuCanonicalSegmentSeconds).
     const logical = Math.max(1, Number(input.logicalCores) || 1);
     // Leave a core for libx264 only when it runs on the CPU. A hardware encoder through ffmpeg
     // (h264_nvenc on a Colab/cloud NVIDIA GPU, QSV, AMF) frees it: simulated on 2 cores with a
@@ -908,13 +909,16 @@ export function buildFfmpegArgs(
       '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
     ];
   } else {
-    // On the CPU backend libx264 competes with page compositing for the same cores, and 'medium'
-    // (~19 ms per 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline.
-    // --preset picks the trade-off there: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
-    const x264Preset = backend === 'cpu'
-      ? (preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast')
-      : 'medium';
-    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '2'];
+    // On the CPU backend libx264 competes with page compositing for the same cores and is the
+    // largest single stage. 'superfast' alone turns off macroblock-tree rate control and lookahead,
+    // which costs 4-6x the bits; with both back on (10 frames) it beats 'veryfast'. Same source
+    // frames, 8 clips (DOM, blur, SVG film, canvas reel, slides, Lottie, three.js, CSS effects):
+    // 13-40% less CPU per frame, size -28% to +7%, PSNR -0.20 to +0.29 dB.
+    const cpuTune = ['-preset', 'superfast', '-x264-params'];
+    const x264Preset = backend !== 'cpu' || preset === 'quality'
+      ? ['-preset', 'medium']
+      : [...cpuTune, preset === 'fast' ? 'mbtree=1:rc-lookahead=10:subme=0' : 'mbtree=1:rc-lookahead=10'];
+    codecArgs = ['-c:v', 'libx264', ...x264Preset, '-crf', String(crf), '-threads', '2'];
   }
 
   return [

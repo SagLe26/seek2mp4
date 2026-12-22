@@ -681,6 +681,18 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     assert.equal(nvFast[nvFast.indexOf('-preset') + 1], 'p1');
     const nvQual = buildFfmpegArgs('ffmpeg', 1280, 720, 30, 'nvenc', 14, 16, 'out.mp4', 'quality');
     assert.equal(nvQual[nvQual.indexOf('-preset') + 1], 'p6');
+
+    // CPU backend: 'superfast' without mbtree and lookahead writes files 4-6x larger, so both must
+    // be switched back on.
+    const x264 = (preset, backend) => {
+      const args = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'x264', 14, 16, 'out.mp4', preset, backend);
+      const params = args.indexOf('-x264-params');
+      return [args[args.indexOf('-preset') + 1], params < 0 ? null : args[params + 1]];
+    };
+    assert.deepEqual(x264('balanced', 'cpu'), ['superfast', 'mbtree=1:rc-lookahead=10']);
+    assert.deepEqual(x264('fast', 'cpu'), ['superfast', 'mbtree=1:rc-lookahead=10:subme=0']);
+    assert.deepEqual(x264('quality', 'cpu'), ['medium', null]);
+    assert.deepEqual(x264('balanced', 'gpu'), ['medium', null]);
   });
 });
 
