@@ -56,7 +56,7 @@ try {
 }
 ```
 
-Warm renders are byte-identical to cold ones. After more than about 1.5 s of idle time, the GPU clocks down, and the next render pays about 0.2–0.5 s to clock back up ([research, round 17](PERFORMANCE-RESEARCH.md#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu)).
+Warm renders are byte-identical to cold ones. After more than about 1.5 s of idle time, the GPU clocks down, and the next render pays about 0.2–0.5 s to clock back up ([research, round 17](research/rounds/r17.md)).
 
 ## `renderStream()`: live fragmented MP4
 
