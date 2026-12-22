@@ -193,6 +193,6 @@ On Linux x64 seek2mp4 skips all of that. During a segment it stops Electron's pa
   - something may be drawn above the marker: a modal dialog, a popover, fullscreen, a view transition, an element added after it;
   - something draws without the page's main frames: `<video>`, an `OffscreenCanvas` in a worker, an iframe, or an animated image (GIF, and animated WebP, APNG or AVIF, told apart by the first bytes of the file). Animated images keep the worker on `paint` for the rest of the render.
 
-The output is byte-identical to capture through `paint`; pages that go back to `paint` render at the speed of 0.2.9's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off.
+The output is byte-identical to capture through `paint`; pages that go back to `paint` render at the speed of 0.2.9's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off. On its own it makes `dom-motion` 1.2x faster without blur (6 s: 4.84 s to 4.06 s) and 1.4x faster with 8 subframes (2 s: 7.90 s to 5.69 s); the rest of the gain over 0.2.9 comes from the x264 settings and the segment length.
 
 macOS keeps the `paint` path. A patched Electron would remove the copies there too (reuse the backing bitmap between frames, or a software paint mode with the same `release()` contract as `useSharedTexture`), but that means building Chromium for every release, so it only makes sense as a pull request to Electron.

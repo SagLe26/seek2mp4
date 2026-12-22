@@ -40,6 +40,9 @@ Cách làm việc trong đợt này là một vòng lặp giữa người và ag
 | `dom-motion` 6 s có blur, **RTX 3060 Laptop** | Playwright 6 trình duyệt JPEG + `tmix`: 44,59 s (PSNR 30,9 dB) | **0,53 s** (`--nvof`, 679 fps, warm) | Cùng lưu ý: lạnh so với ấm |
 | `dom-motion` 6 s, **RTX 5060, cả hai bên đều lạnh, cùng QP 14** ([bảng đầy đủ](benchmarks.md#compared-with-playwright-screenshots--ffmpeg)) | Playwright ×6 JPEG: 4,50 s · PNG: 13,75 s · JPEG + `tmix` 8: 27,56 s | **1,07 s** không blur · **2,25 s** `sub=8` · **1,18 s** `--nvof` | Nhanh hơn 4,2× / 12,9× / 12,2× (23× với `--nvof`). Đây là con số công bằng nên trích dẫn |
 | Live fMP4, `motion-reel` 15 s | không có | 1,49 s, **TTFB 68 ms** | `--stream --chunk-frames 8` |
+| `dom-motion` 6 s không blur, **Linux 4 vCPU, không GPU**, cả hai bên đều lạnh | Playwright ×6 JPEG: 8,01 s · 0.2.9: 5,19 s | **3,72 s** (97 fps) | Vòng 61, nhanh hơn 2,15× / 1,40× |
+| `dom-motion` 2 s `sub=8`, cùng máy Linux | Playwright ×6 JPEG: 17,38 s · 0.2.9: 7,36 s | **5,06 s** | Vòng 61, nhanh hơn 3,43× / 1,45× |
+| `motion-reel` canvas 15 s, 1920×1080@60, cùng máy Linux | Playwright ×6 JPEG: 34,91 s · 0.2.9: 20,40 s | **19,43 s** | Vòng 61, nhanh hơn 1,80× / 1,05× |
 
 ¹ Đo lúc máy đang có app khác chiếm ~2,3 GB VRAM. Khi máy rảnh hơn, cùng workload đầu đợt mất 7,4–8,1 s wall.
 
@@ -1708,8 +1711,10 @@ Render nguyên clip trên backend CPU (runner, 1080x1920@60 6 s, 4 lần xen k�
 | Reel canvas 15 s | 20,40 s | 19,43 s | 1,05× (hai phiên trước, so với 0.2.3: 1,16× và 1,11×) | 34,91 s | 1,80× |
 | Phim SVG 12 s (feTurbulence) | 14,15 s | 13,48 s | 1,05× (sát mức nhiễu) | không đo | |
 
+- **Phần nào đến từ đâu:** cùng một bản, tắt và bật `SEEK2MP4_SHM_CAPTURE` (4 lượt xen kẽ, output trùng từng byte): `dom-motion` 6 s 4,84 → 4,06 s (1,19×), 2 s blur 8 7,90 → 5,69 s (1,39×). Đây là phần của việc bỏ hai bản copy; phần còn lại so với 0.2.9 đến từ x264 và cách chia đoạn. Blur lợi nhiều hơn vì mỗi frame output là 8 lần chụp nhưng chỉ 1 lần encode.
 - **Đã chạm trần phần cứng chưa:** máy bận 88–93% cả lượt chạy, tính cả khởi động. CPU mỗi frame (không blur / blur 8 / reel): x264 14,9 / 19,1 / 23,2 ms, trang tự vẽ 4,0 / 25,2 / 31,7 ms, compositor của Chromium 5,7 / 44,5 / 5,2 ms, tiến trình chính của Electron 8,5 / 52,8 / 10,0 ms. Phần code của dự án (đọc, cộng, pack) khoảng 3,6 ms mỗi lần chụp ở 1 worker. Còn gỡ được: `memcpy` thẳng từ vùng nhớ thay cho `/proc/self/mem` (1,15 → 0,48 ms trong bài đo C), lợi 2–3% nhưng cần addon native, chưa làm. Phần còn lại là việc của x264, Chromium và chính trang.
 - **Kiểm chứng:** 17 trang (corpus `ai-pages`, `bench/pages`, reel, canvas, phim SVG, intro, `seek` bất đồng bộ) trùng từng byte giữa đường cũ và mới. 16 lượt render, 4 lượt cùng lúc (12 worker trên 4 nhân, load 15), 1080×1920, `sub` 1/2/4: trùng byte hết, không đoạn nào phải lùi. Giết tiến trình GPU của Chromium giữa lúc render: cả hai đường đều chạy xong, không nhầm hay lặp frame, đường mới lùi về `paint` ở đúng đoạn đó. Đóng băng tiến trình GPU 5 s (`SIGSTOP`): lùi về `paint` ở một đoạn, output trùng byte với bản chạy bình thường.
+- **Sau khi gộp với 0.2.9** (`main` đi từ 0.2.3 tới 0.2.9 trong lúc làm vòng này): 13 trang trùng byte giữa hai đường, 18/18 lượt virtual-time đạt khi chạy 6 render cùng lúc, `npm test` 200 đạt, 0 lỗi, 17 bỏ qua. CI Linux (Node 22.12 và 22) xanh. **Chưa chạy:** macOS (GitHub không cấp được máy), đường GPU Windows, Colab.
 - **Lỗi có sẵn tìm thấy khi viết test:** trang gọi `showModal()` làm render treo 30 s rồi fail (`stream stalled`), từ 0.2.9 trở về trước (thử trên 0.2.3; đoạn code đó không đổi tới 0.2.9). `::backdrop` phủ màu lên cả hàng marker nên không bao giờ đọc được mã frame. Đã sửa: marker vào top layer, nằm trên dialog. Trên đường GPU Windows dùng chung đoạn code này nhưng chưa chạy thử ở đó.
 
 ## 5. Các giả thuyết đã bị bác bỏ
@@ -1807,6 +1812,13 @@ Render nguyên clip trên backend CPU (runner, 1080x1920@60 6 s, 4 lần xen k�
 | Byte lệch hiếm trên CI Linux do capture của Chromium (tile raster lại) | Frame YUV đưa vào ffmpeg giống hệt (0/120 khác) ở cả hai lần lệch bắt được; lệch nằm trong libx264 | 59 |
 | `weightp=0` làm frame thread của x264 tất định | Vẫn lệch 0,1–0,6%; chỉ `sync-lookahead=0` (hoặc slice, hoặc 1 luồng) bỏ được | 59 |
 | `-threads 1` là cách rẻ nhất để x264 tất định | Chậm hơn 25–30% khi x264 là nút thắt (render GPU `--encoder x264`) | 59 |
+| Không vá Electron thì không bỏ được hai bản copy frame trên backend CPU (kết luận của vòng 50 và 52) | Vùng nhớ viz vẽ vào đã map sẵn trong tiến trình chính; đọc thẳng từ đó, output trùng từng byte | 61 |
+| `superfast` của x264 luôn kém `veryfast` về dung lượng | Đúng với mặc định (to gấp 4–6 lần), vì nó tắt mbtree và lookahead. Bật lại: CPU −13 đến −40%, dung lượng −28 đến +7%, PSNR lệch tối đa 0,29 dB | 61 |
+| Đọc đúng màu marker là đủ biết frame đã vẽ xong | Giữa frame, ô marker hiện màu nền trang; nền `#111827` giải ra một mã frame hợp lệ. Phải kèm mã đảo bit và chỉ nhận đúng frame đang chờ | 61 |
+| Chỉ cần trang không nộp frame mới là vùng nhớ đứng yên | CSS animation ngoài `seek` và GIF vẫn vẽ lại, làm lọt lớp nền ra output | 61 |
+| `--disable-threaded-compositing` chặn được GIF tự chạy | OSR không vẽ frame nào | 61 |
+| Cho trang chạy lockstep (đọc xong N mới tính N+1) là đủ | Reel canvas chậm đi: 7,71 s so với 6,53 s của `paint`. Phải tính N+1 trong lúc chờ đọc N: 6,21 s | 61 |
+| Giảm nhịp paint (360, 240, 180 Hz) hoặc thêm worker trên trang nhẹ giúp backend CPU | Nhịp paint: không đổi ngoài nhiễu. Quá 3 worker trên 4 vCPU: chậm ~15% | 61 |
 
 ## 6. Các thay đổi không làm nhanh hơn
 
@@ -1870,6 +1882,18 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | `dom-motion` 12 s 1080x1920, Direct QuickSync low-power, 1 worker | CPU 2 nhân (77% của 4 luồng: GPU process 81%, renderer 80%, process chính 63%, kernel 48% một luồng); 3D 59%, VDENC 56% | ~112 fps (6,4 s); vòng 57: ~90 fps; qua ffmpeg: 63 fps | CPU nhiều nhân hơn (kiểm tra 2 worker trên CPU 4 nhân trở lên); bớt page fault của Chromium |
 | Canvas reel 15 s 1080p (`bench`) | CPU: GPU process của Chromium ~95% một luồng, kernel (`MiRebuildLargePages`) ~95% một luồng do ~33.000 demand-zero fault/s của canvas 2D tăng tốc; 3D 42–50% | 34 fps (26,5 s) | Vá Chromium (canvas 2D dùng lại bộ nhớ); không điều khiển được từ seek2mp4 |
 
+### 7.5. Linux chỉ có CPU (4 vCPU Xeon 2,3 GHz, không GPU; vòng 61)
+
+Không khối nào chờ khối nào: cả CPU bận 88–93% suốt lượt chạy, tính cả khởi động. Vì vậy câu hỏi không phải "khối nào chặn" mà là "CPU tiêu vào đâu" (ms CPU mỗi frame output):
+
+| Workload | Tốc độ | x264 | Trang tự vẽ | Compositor Chromium | Tiến trình chính Electron | Muốn nhanh hơn |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `dom-motion` 12 s, không blur | 104 fps | **14,9** (42%) | 4,0 | 5,7 | 8,5 | Encode rẻ hơn (`--preset fast`), encoder phần cứng, thêm nhân |
+| `dom-motion`, blur 8 | 24 fps | 19,1 | 25,2 | 44,5 | **52,8** (35%) | Giảm số subframe, thêm nhân |
+| Reel canvas 15 s | 46 fps | 23,2 | **31,7** (43%) | 5,2 | 10,0 | Trang vẽ nhẹ hơn, thêm nhân |
+
+Trong code của dự án chỉ còn khoảng 2–3% gỡ được (`memcpy` qua addon native, xem mục 8). "Hết mức" ở đây là với cấu hình này: đổi preset x264 ở vòng 61 vẫn lấy được 13–40% CPU của khâu encode trong khi máy đã bận ~90% từ trước.
+
 ---
 
 ## 8. Việc còn bỏ ngỏ
@@ -1898,6 +1922,11 @@ Những thay đổi này vẫn giữ lại vì code sạch hơn hoặc có lợi
 | Đo A100 và L4 trên Colab | Vòng 51 mới đo runtime CPU và T4; A100 không có NVENC | Xác nhận A100 encode bằng libx264 |
 | Compositor GPU tất định trên Linux NVIDIA | Chế độ GL đầy đủ nhanh hơn (`dom` 2 s: 4,9 s so với 7,3 s) nhưng ~4% frame mất canvas WebGL (vòng 51); cần tìm chỗ đua giữa WebGL và compositor trong viz | Trang không WebGL trên T4 nhanh ~1,5× |
 | Capture GPU trên Linux (dmabuf / shared texture + Vulkan/EGL) | Hiện Linux luôn capture bằng CPU kể cả khi có GPU NVIDIA | Mang đường zero-copy sang server Linux có GPU; cần kiểm tra Electron có hỗ trợ OSR shared texture trên Linux không |
+| Đo lại Colab (CPU và T4) với vòng 61 | Số Colab trong tài liệu là của 0.2.1. Colab là Linux x64 nên cả đường shared memory lẫn cấu hình x264 mới đều áp dụng | Trên T4, hai bản copy là khâu lớn nhất (30 ms/frame, vòng 52), nên có thể lợi nhiều hơn máy 4 vCPU. Chưa đo |
+| Chạy vòng 61 trên Windows có GPU và trên macOS | `preload.cjs` và `worker.cjs` là code dùng chung. Đường GPU chưa chạy lại; job CI macOS của commit `3c9afce` bị hủy vì GitHub không cấp được máy | Xác nhận không hồi quy; xác nhận bản sửa `showModal()` trên đường GPU |
+| Đọc vùng nhớ của viz bằng addon native (`mmap` + `memcpy`) thay cho `/proc/self/mem` | 1,15 → 0,48 ms mỗi lần đọc 8 MB trong bài đo C (vòng 61) | 2–3% trên Linux; đổi lại phải build và phát hành addon cho Linux |
+| Đường shared memory cho Linux Arm và macOS | Arm không hứa thứ tự ghi nên marker không chứng minh được frame đã vẽ xong; macOS không có `/proc` | Bỏ hai bản copy như trên Linux x64; cần cách khác để biết frame đã xong |
+| Trang có GIF, `<video>`, iframe hoặc canvas trong worker vẫn đi qua `paint` trên Linux | Những thứ này vẽ mà không cần main frame của trang (vòng 61) | 1,2× không blur, 1,4× khi blur 8 (đo trên `dom-motion`, vòng 61); cần cách giữ compositor đứng yên lúc đọc |
 
 Ngoài phạm vi "1 máy": phân tán segment qua nhiều GPU/máy (segment đã độc lập và cho kết quả trùng từng byte), replay display list trên GPU, ghép ở tầng bitstream.
 
@@ -1939,6 +1968,16 @@ Mốc tham chiếu (warm, GPU sạch; reel và `--nvof` đo ở QP 14 trừ khi 
 3. Đo lại bằng chính công cụ đã phát hiện vấn đề (ví dụ đếm lại BMF bằng Perfetto).
 4. Gỡ code đo tạm, đối chiếu hash file native với bản sao lưu.
 5. Cập nhật tài liệu này: thêm vòng mới, thêm giả thuyết bác bỏ vào [mục 5](#5-các-giả-thuyết-đã-bị-bác-bỏ).
+
+### 9.4. Bất biến của capture shared memory (Linux x64)
+
+Đọc trước khi sửa `electron/preload.cjs`, `worker.cjs`, `shm-frames.cjs` hoặc các cờ Chromium. Vỡ một điều là output rách hình mà không có lỗi nào:
+
+1. Trang chỉ nộp frame trong callback rAF của mình, và mỗi lượt rAF chờ (`awaitRead`) tới khi frame đã gửi được đọc xong.
+2. `--run-all-compositor-stages-before-draw` và `--disable-threaded-animation` phải còn: nhờ chúng mà mỗi lần vẽ đều cần một main frame.
+3. Marker là thứ được vẽ cuối cùng. Thứ gì có thể nằm trên nó phải làm trang quay về `paint` trước khi nộp frame đó (`installMarkerGuard`).
+4. Thứ gì vẽ mà không cần main frame của trang (ảnh động, `<video>`, iframe, canvas trong worker) cũng phải quay về `paint`.
+5. Test giữ các điều này: nhóm `shared-memory capture` trong `test/render.test.mjs`. Khi thêm một nguồn vẽ mới, thêm một dòng vào bảng `REDRAWS` ở đó. So SHA-256 với `SEEK2MP4_SHM_CAPTURE=0` không đủ, vì trang mà mọi chuyển động đi qua `seek` không lộ lỗi rách.
 
 ---
 

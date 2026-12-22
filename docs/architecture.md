@@ -32,6 +32,7 @@
    - Before each segment the slot seeks to its first frame and waits for two page frames. Slots in one host take turns for their first warm-up: twice, two slots starting within ~30 ms left one page's compositor stalled for good. If that wait or the reset between segments produces no frame for 30 s, the worker fails with a `stalled` error instead of waiting forever.
    - **WebGL2 fallback path (`electron/acc.html`, used when `SEEK2MP4_BACKEND=webgl` or native addon is unavailable)**:
      - Hidden WebGL2 `BrowserWindow` receiving shared textures over a serialized FIFO `sharedTexture.sendSharedTexture` chain, using async PBO marker/YUV readbacks with `node:timers` fence polling and a direct `sub === 1` YUV shader.
+   - **CPU backend (Linux, macOS, or `SEEK2MP4_BACKEND=cpu`; `electron/cpu-acc.cjs`, `native/cpu-pack/pack.c` → `cpu-pack.wasm`):** Chromium composites in software; frames are accumulated, dithered and converted to YUV in WASM SIMD, then piped to `ffmpeg`. On Linux x64, `electron/shm-frames.cjs` reads each finished frame from the shared memory Chromium draws into; elsewhere, and for pages that cannot be read that way, frames come from `paint` events and `image.toBitmap()`. `electron/animated-image.cjs` tells animated images apart by their first bytes, because they are one reason to go back to `paint`. Details and limits: [cpu-backend.md](cpu-backend.md#shared-memory-capture-linux-x64).
 
 3. **Source renderer (`electron/preload.cjs`, `electron/media-seek.cjs`)** — uses demand-driven `requestAnimationFrame` (Core v4.3: schedules rAF only while `inFlight < effectiveInFlight` and checks stalls on a 250 ms timer, eliminating idle Blink `BeginMainFrame` calls) paired with a `720 Hz` non-atlas / `480 Hz` atlas OSR paint cadence (`SEEK2MP4_PAINT_RATE`):
    - Runs a bounded, adaptive `requestAnimationFrame`-pipelined run-ahead controller (`maxInFlight = 3`, cap 8) that commits at most one `window.seek(t)` per `BeginMainFrame` with AIMD rewind backoff down to lockstep when needed.
@@ -44,6 +45,8 @@ Chromium's offscreen `paint` events can arrive out of order, duplicate a prior f
 
 - The marker encodes a 4-bit `epoch` and a 20-bit 1-based `seqId` in the RGB channels of `#__mk` (`8x1` px at `y = H`).
 - Marker decoding requires exact RGB consensus across all 8 pixels; any disagreement rejects the frame as stale.
+- Shared-memory capture (Linux x64) can look at a frame while it is being drawn, when the marker's pixels show the page background. There the marker is followed by a second cell, 16 px to the right, with the bitwise inverse, and only the id being waited for is accepted (`isFrameMarker()` in `electron/shm-frames.cjs`).
+- When the page opens a modal dialog, the marker joins the top layer as well: otherwise the dialog's `::backdrop` tints it and no frame can be recognized.
 - If `id < nextExpected` or `ep !== epoch`, the frame is ignored.
 - If `id > nextExpected`, the accumulator discards the partial frame, increments `epoch = (epoch + 1) & 0xf`, and sends a `rewind` message to `src` to restart the current frame cleanly.
 
