@@ -2,6 +2,18 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## Unreleased
+
+A faster CPU backend, mostly on Linux x64, and pages that open a modal dialog.
+
+- **Linux x64 reads frames straight from Chromium's shared memory.** Electron copies every software-rendered frame twice into new 8 MB buffers before seek2mp4 sees it. The CPU backend now reads the finished frame from the memory Chromium draws into, so both copies are gone; no patched Electron, native addon or extra privileges are needed. Output bytes are the same as with the old capture. On a 4 vCPU VM without a GPU, against 0.2.9 in the same session: `dom-motion` 1080x1920@60 6 s 5.19 → 3.72 s (2.2x faster than Playwright screenshots, was 1.5x), 2 s with 8-subframe blur 7.36 → 5.06 s (3.4x, was 2.4x). Pages that spend most of their time drawing themselves gain little: canvas reel 15 s 20.40 → 19.43 s, close to run-to-run noise. These times include the x264 and segment changes below; the new capture alone is worth 1.2x without blur and 1.4x with 8 subframes.
+  - Pages with a GIF or another animated image, a `<video>`, an iframe, a canvas drawn in a worker, or an open modal dialog, popover or view transition go back to the old capture by themselves, because Chromium can redraw or cover them while a frame is being read. `--stats` prints how many segments used shared memory; `SEEK2MP4_SHM_CAPTURE=0` turns it off.
+- **New libx264 settings on the CPU backend (Linux, macOS, Colab).** The default is now `superfast` with macroblock-tree rate control and a 10-frame lookahead instead of `veryfast`; `--preset fast` uses the same with `subme=0`, and `--preset quality` keeps `medium`. On the same source frames of 8 clips it takes 13–40% less CPU per frame, with files from 28% smaller to 7% larger and PSNR within -0.20 to +0.29 dB. The Windows GPU path is unchanged.
+- **Shorter default segments on the CPU backend without blur:** `duration / 12`, kept within 1–2 s (was `duration / 6`), so that one slow part of a page does not leave the other workers idle at the end. Clips of 24 s or longer still get 2 s segments.
+- **Output bytes of the CPU backend differ from 0.2.9** because of these two changes. They still do not depend on the worker count, apart from the known limits in `docs/pages.md`.
+- **A page that calls `showModal()` renders.** The dialog's backdrop tinted the row seek2mp4 uses to recognize frames, so the render stalled for 30 s and failed. A test covers it on the CPU backend; the Windows GPU path shares the fix but has not been run with it yet.
+- **Not measured yet:** Colab and macOS with these changes. The Colab numbers in the docs are from 0.2.1. Measurements, rejected options and the rules that keep the new capture from tearing are in research round 61 of `docs/PERFORMANCE-RESEARCH.md`.
+
 ## 0.2.9 - 2026-12-21
 
 AMD and Intel GPUs on Windows machines with leftover NVIDIA driver files.
