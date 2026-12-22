@@ -1699,18 +1699,18 @@ Render nguyên clip trên backend CPU (runner, 1080x1920@60 6 s, 4 lần xen k�
 - **Thử mà không đổi gì:** `-threads 1` cho x264 (4,14 so với 4,15 s), nhịp paint 360, 240 hoặc 180 thay vì 720, nhiều hơn 3 worker trên trang nhẹ (chậm đi ~15%).
 - **Kết quả** (đo xen kẽ, trung bình 3 lượt, tính cả khởi động; Playwright 6 trình duyệt, riêng 2 nhân là 4):
 
-| Clip | 0.2.3 | Sau vòng này | Nhanh hơn 0.2.3 | Playwright | Nhanh hơn Playwright |
+| Clip | 0.2.9 | Sau vòng này | Nhanh hơn 0.2.9 | Playwright | Nhanh hơn Playwright |
 | --- | --- | --- | --- | --- | --- |
-| `dom-motion` 6 s | 6,14 s | 4,30 s | 1,43× | 9,19 s | 2,14× |
-| `dom-motion` 12 s | 10,34 s | 7,91 s | 1,31× | 17,20 s | 2,17× |
-| `dom-motion` 2 s, blur 8 | 8,38 s | 6,13 s | 1,37× | 19,60 s | 3,20× |
-| `dom-motion` 6 s, 2 nhân | 11,01 s | 8,34 s | 1,32× | 16,45 s | 1,97× |
-| Reel canvas 15 s | 23,22 s | 20,84 s | 1,11× | 37,94 s | 1,82× |
-| Phim SVG 12 s (feTurbulence) | 16,83 s | 16,29 s | 1,03× (trong khoảng nhiễu) | không đo | |
+| `dom-motion` 6 s | 5,19 s | 3,72 s | 1,40× | 8,01 s | 2,15× |
+| `dom-motion` 12 s | 9,66 s | 6,95 s | 1,39× | 15,69 s | 2,26× |
+| `dom-motion` 2 s, blur 8 | 7,36 s | 5,06 s | 1,45× | 17,38 s | 3,43× |
+| `dom-motion` 6 s, 2 nhân | 10,06 s | 7,22 s | 1,39× | 13,87 s | 1,92× |
+| Reel canvas 15 s | 20,40 s | 19,43 s | 1,05× (hai phiên trước, so với 0.2.3: 1,16× và 1,11×) | 34,91 s | 1,80× |
+| Phim SVG 12 s (feTurbulence) | 14,15 s | 13,48 s | 1,05× (sát mức nhiễu) | không đo | |
 
-- **Đã chạm trần phần cứng chưa:** máy bận 88–93% cả lượt chạy, tính cả khởi động. CPU mỗi frame (không blur / blur 8 / reel): x264 16,8 / 21,5 / 25,9 ms, trang tự vẽ 4,7 / 30,9 / 34,9 ms, compositor của Chromium 6,6 / 54,9 / 5,8 ms, tiến trình chính của Electron 9,9 / 62,6 / 11,4 ms. Phần code của dự án (đọc, cộng, pack) khoảng 3,6 ms mỗi lần chụp ở 1 worker. Còn gỡ được: `memcpy` thẳng từ vùng nhớ thay cho `/proc/self/mem` (1,15 → 0,48 ms trong bài đo C), lợi 2–3% nhưng cần addon native, chưa làm. Phần còn lại là việc của x264, Chromium và chính trang.
+- **Đã chạm trần phần cứng chưa:** máy bận 88–93% cả lượt chạy, tính cả khởi động. CPU mỗi frame (không blur / blur 8 / reel): x264 14,9 / 19,1 / 23,2 ms, trang tự vẽ 4,0 / 25,2 / 31,7 ms, compositor của Chromium 5,7 / 44,5 / 5,2 ms, tiến trình chính của Electron 8,5 / 52,8 / 10,0 ms. Phần code của dự án (đọc, cộng, pack) khoảng 3,6 ms mỗi lần chụp ở 1 worker. Còn gỡ được: `memcpy` thẳng từ vùng nhớ thay cho `/proc/self/mem` (1,15 → 0,48 ms trong bài đo C), lợi 2–3% nhưng cần addon native, chưa làm. Phần còn lại là việc của x264, Chromium và chính trang.
 - **Kiểm chứng:** 17 trang (corpus `ai-pages`, `bench/pages`, reel, canvas, phim SVG, intro, `seek` bất đồng bộ) trùng từng byte giữa đường cũ và mới. 16 lượt render, 4 lượt cùng lúc (12 worker trên 4 nhân, load 15), 1080×1920, `sub` 1/2/4: trùng byte hết, không đoạn nào phải lùi. Giết tiến trình GPU của Chromium giữa lúc render: cả hai đường đều chạy xong, không nhầm hay lặp frame, đường mới lùi về `paint` ở đúng đoạn đó. Đóng băng tiến trình GPU 5 s (`SIGSTOP`): lùi về `paint` ở một đoạn, output trùng byte với bản chạy bình thường.
-- **Lỗi có sẵn tìm thấy khi viết test:** trang gọi `showModal()` làm render treo 30 s rồi fail (`stream stalled`), từ 0.2.3 trở về trước. `::backdrop` phủ màu lên cả hàng marker nên không bao giờ đọc được mã frame. Đã sửa: marker vào top layer, nằm trên dialog. Trên đường GPU Windows dùng chung đoạn code này nhưng chưa chạy thử ở đó.
+- **Lỗi có sẵn tìm thấy khi viết test:** trang gọi `showModal()` làm render treo 30 s rồi fail (`stream stalled`), từ 0.2.9 trở về trước (thử trên 0.2.3; đoạn code đó không đổi tới 0.2.9). `::backdrop` phủ màu lên cả hàng marker nên không bao giờ đọc được mã frame. Đã sửa: marker vào top layer, nằm trên dialog. Trên đường GPU Windows dùng chung đoạn code này nhưng chưa chạy thử ở đó.
 
 ## 5. Các giả thuyết đã bị bác bỏ
 

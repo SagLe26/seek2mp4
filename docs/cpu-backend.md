@@ -46,17 +46,17 @@ The CPU backend is not as fast as the Windows GPU path: Chromium composites on t
 
 1080x1920 at 60 fps, `examples/dom-motion.html`, 4-core cloud VM with no GPU, libx264 for both:
 
-| Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 0.2.3 | seek2mp4, `main` after 0.2.3 | Against Playwright |
+| Clip | Playwright + ffmpeg (6 browsers) | seek2mp4 0.2.9 | seek2mp4, `main` after 0.2.9 | Against Playwright |
 | --- | --- | --- | --- | --- |
-| 6 s, no blur | 9.19 s | 6.14 s | 4.30 s | 2.1x |
-| 12 s, no blur | 17.20 s | 10.34 s | 7.91 s | 2.2x |
-| 2 s, 8-subframe blur | 19.60 s | 8.38 s | 6.13 s | 3.2x |
-| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 16.45 s (4 browsers) | 11.01 s | 8.34 s | 2.0x |
-| 15 s canvas reel, 1920x1080 (`examples/motion-reel`) | 37.94 s | 23.22 s | 20.84 s | 1.8x |
+| 6 s, no blur | 8.01 s | 5.19 s | 3.72 s | 2.2x |
+| 12 s, no blur | 15.69 s | 9.66 s | 6.95 s | 2.3x |
+| 2 s, 8-subframe blur | 17.38 s | 7.36 s | 5.06 s | 3.4x |
+| 6 s, no blur, 2 cores (`taskset -c 0,1`) | 13.87 s (4 browsers) | 10.06 s | 7.22 s | 1.9x |
+| 15 s canvas reel, 1920x1080 (`examples/motion-reel`) | 34.91 s | 20.40 s | 19.43 s | 1.8x |
 
 Wall clock including process start-up, mean of 3 runs each, the three programs taking turns on December 22, 2026. The same VM varies by up to ±10% from run to run and from day to day. More numbers, including Colab, are in [benchmarks](benchmarks.md#current-numbers-linux-and-colab-cpu-backend).
 
-What changed after 0.2.3: frames are read from Chromium's shared memory ([below](#shared-memory-capture-linux-x64)), x264 runs `superfast` with lookahead instead of `veryfast`, and clips without blur are cut into 12 pieces instead of 6. An SVG film with heavy filters gained almost nothing (12 s: 16.83 s to 16.29 s, within run-to-run noise), because rasterizing the page is most of its cost.
+What changed after 0.2.9: frames are read from Chromium's shared memory ([below](#shared-memory-capture-linux-x64)), x264 runs `superfast` with lookahead instead of `veryfast`, and clips without blur are cut into 12 pieces instead of 6. Pages whose own drawing is most of the cost gain little: the canvas reel 5% here (11% and 16% in two earlier sessions), an SVG film with heavy filters 5% (12 s: 14.15 s to 13.48 s), both close to run-to-run noise.
 
 ### Where the time goes
 
@@ -64,18 +64,18 @@ Same VM, default options. The machine is CPU-bound: 88–93% of its 4 vCPUs are 
 
 | Process | `dom-motion`, no blur | `dom-motion`, 8 subframes | Canvas reel | Can seek2mp4 remove it? |
 | --- | --- | --- | --- | --- |
-| ffmpeg (libx264) | 16.8 ms | 21.5 ms | 25.9 ms | Only by trading quality or size (`--preset fast`) |
-| Chromium renderer: the page's JavaScript, layout, raster | 4.7 ms | 30.9 ms | 34.9 ms | No, it is the page |
-| Chromium software compositor (GPU process) | 6.6 ms | 54.9 ms | 5.8 ms | No |
-| Electron's main process: reading frames, blur sums, YUV conversion, pipe, Chromium's browser thread | 9.9 ms | 62.6 ms | 11.4 ms | Partly, see below |
-| Start-up and the rest | 2.4 ms | 10.9 ms | 3.7 ms | |
-| **Total** | **40.4 ms** | **180.8 ms** | **81.7 ms** | |
+| ffmpeg (libx264) | 14.9 ms | 19.1 ms | 23.2 ms | Only by trading quality or size (`--preset fast`) |
+| Chromium renderer: the page's JavaScript, layout, raster | 4.0 ms | 25.2 ms | 31.7 ms | No, it is the page |
+| Chromium software compositor (GPU process) | 5.7 ms | 44.5 ms | 5.2 ms | No |
+| Electron's main process: reading frames, blur sums, YUV conversion, pipe, Chromium's browser thread | 8.5 ms | 52.8 ms | 10.0 ms | Partly, see below |
+| Start-up and the rest | 2.0 ms | 8.8 ms | 2.8 ms | |
+| **Total** | **35.1 ms** | **150.4 ms** | **72.9 ms** | |
 
 In the main process, with one worker and 8 subframes, a capture costs 1.7 ms to read 8 MB and 1.9 ms to add it to the subframe sum or pack it; the rest is Chromium's own browser thread. A native addon could map the region instead of reading it (1.15 ms becomes 0.48 ms in a C test), worth about 2–3% of the total, which does not justify a compiled dependency on Linux.
 
 Tried and rejected, with the measurement: a lower paint rate (360 or 180 Hz instead of 720: no change beyond noise), one x264 thread per worker instead of two (4.14 s against 4.15 s), more workers than the default on light pages (~15% slower), and a compact dither table (the kernel is not memory-bound).
 
-**Transparent huge pages** (`/sys/kernel/mm/transparent_hugepage/enabled` set to `always`) made renders ~5% faster in 0.2.3 by halving ~4,400 page faults per frame. Shared-memory capture leaves about 230, so there is little left to gain on Linux x64; it can still help where capture goes through `paint` (Arm).
+**Transparent huge pages** (`/sys/kernel/mm/transparent_hugepage/enabled` set to `always`) made renders ~5% faster in 0.2.9 and earlier by halving ~4,400 page faults per frame. Shared-memory capture leaves about 230, so there is little left to gain on Linux x64; it can still help where capture goes through `paint` (Arm).
 
 ## Colab: what to expect
 
@@ -193,6 +193,6 @@ On Linux x64 seek2mp4 skips all of that. During a segment it stops Electron's pa
   - something may be drawn above the marker: a modal dialog, a popover, fullscreen, a view transition, an element added after it;
   - something draws without the page's main frames: `<video>`, an `OffscreenCanvas` in a worker, an iframe, or an animated image (GIF, and animated WebP, APNG or AVIF, told apart by the first bytes of the file). Animated images keep the worker on `paint` for the rest of the render.
 
-The output is byte-identical to capture through `paint`; such pages render at the speed of 0.2.3's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off.
+The output is byte-identical to capture through `paint`; pages that go back to `paint` render at the speed of 0.2.9's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off.
 
 macOS keeps the `paint` path. A patched Electron would remove the copies there too (reuse the backing bitmap between frames, or a software paint mode with the same `release()` contract as `useSharedTexture`), but that means building Chromium for every release, so it only makes sense as a pull request to Electron.
