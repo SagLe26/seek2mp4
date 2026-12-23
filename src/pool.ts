@@ -957,6 +957,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     };
   };
   let detachedCleanupActive = false;
+  // Arguments of electron/detach-cleanup.cjs after the PID, per Electron process.
+  const cleanerTargets = new Map<ChildProcess, { userDataDir: string; cfgPath: string; lease: CacheLease | null }>();
   const releaseCacheOnExit = (proc: ChildProcess, lease: CacheLease | null) => {
     if (!lease) return;
     if (typeof proc.pid === 'number' && proc.pid > 0) {
@@ -2136,6 +2138,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       ...spawnGroupOptions()
     });
     releaseCacheOnExit(proc, profile.lease);
+    cleanerTargets.set(proc, { userDataDir, cfgPath, lease: profile.lease });
     for (const id of workerIds) {
       const slot: WorkerSlot = {
         id, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
@@ -2167,6 +2170,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         ...spawnGroupOptions()
       });
       releaseCacheOnExit(proc, profile.lease);
+      cleanerTargets.set(proc, { userDataDir, cfgPath, lease: profile.lease });
       const slot: WorkerSlot = {
         id, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
         exited: false, stderr: '', gpuRenderer: '', loadedUrl: currentUrl, loadedSeekMode: currentSeekMode,
@@ -2465,9 +2469,28 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (closed) return;
     closed = true;
     detachedCleanupActive = true;
+    // Windows: Node puts Electron in a job that dies with this process, and the CLI exits right after
+    // this. Electron was then sometimes killed before it could start its cleanup helper (the profile
+    // stayed in the temp folder) or in the middle of it (a node.exe that never ran stayed too), so the
+    // helpers start from here. A detached child is not in that job.
+    const cleanerStarted = process.platform === 'win32';
+    if (cleanerStarted) {
+      for (const [proc, t] of cleanerTargets) {
+        if (!proc.pid) continue;
+        try {
+          const cleaner = spawn(process.execPath, [
+            path.join(electronDir(), 'detach-cleanup.cjs'), String(proc.pid), t.userDataDir, t.cfgPath, cleanupTmpDir || '',
+            t.lease?.lockPath || '', t.lease ? `${proc.pid}:${t.lease.rand}` : ''
+          ], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+          cleaner.on('error', () => {});
+          cleaner.unref();
+        } catch {}
+      }
+    }
     const payload = JSON.stringify({
       type: 'shutdown',
       detachCleanup: true,
+      cleanerStarted,
       tmpDir: cleanupTmpDir || ''
     }) + '\n';
     const writeFlushes: Array<Promise<void>> = [];

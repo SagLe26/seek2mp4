@@ -2190,7 +2190,8 @@ async function runWorkerSlot(slotId) {
     if (!cmd || cmd.type === 'shutdown') {
       if (cmd && cmd.detachCleanup) {
         detachCleanupRequest = {
-          tmpDir: typeof cmd.tmpDir === 'string' ? cmd.tmpDir : ''
+          tmpDir: typeof cmd.tmpDir === 'string' ? cmd.tmpDir : '',
+          cleanerStarted: Boolean(cmd.cleanerStarted) // Windows: the pool started detach-cleanup.cjs itself
         };
       }
       break;
@@ -2643,7 +2644,7 @@ app.whenReady().then(async () => {
       try { await tracing.stopRecording(path.join(traceDir, `trace-${process.pid}.pftrace`)); } catch {}
     }
     globalClosing = true;
-    if (detachCleanupRequest) {
+    if (detachCleanupRequest && !detachCleanupRequest.cleanerStarted) {
       try { fs.rmSync(cfgPath, { force: true }); } catch {}
       const lockToken = cfg.cacheLockRand ? `${process.pid}:${cfg.cacheLockRand}` : '';
       const nodeBin = cfg.nodeExecPath || 'node';
