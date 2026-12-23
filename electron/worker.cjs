@@ -8,6 +8,7 @@ const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
 const { createVtAddon } = require('./vt-acc.cjs');
+const { createArcAddon } = require('./arc-acc.cjs');
 const { shmCaptureSupported, isFrameMarker, createShmFrameSource } = require('./shm-frames.cjs');
 const { HEADER_BYTES, isAnimatedImage } = require('./animated-image.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
@@ -30,8 +31,6 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 // electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
 // segments, ffmpeg) is shared with the Windows GPU backend.
 const cpuBackend = cfg.backend === 'cpu';
-// Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
-const shmCapture = cpuBackend && shmCaptureSupported();
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) {
   process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = process.env.SEEK2MP4_CPU_WEBGL_VENDOR || '1';
 }
@@ -42,6 +41,12 @@ const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs 
 // --encoder vt skips that copy: the IOSurface goes to Metal and VideoToolbox (electron/vt-acc.cjs), on
 // the shared-texture path of the Windows engine.
 const macVt = macGpu && cfg.encoder === 'vt';
+// Linux Arc zero-copy (env.ts ARC_ARGS): Chromium composites on the GPU and paints into a dma-buf;
+// the fd goes straight to VA-API (electron/arc-acc.cjs).
+const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).includes('--use-angle=vulkan');
+const gpuEngine = macVt || arcCapture;
+// Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
+const shmCapture = cpuBackend && !arcCapture && shmCaptureSupported();
 const macSurface = macGpu && !macVt ? require('./mac-iosurface.node') : null;
 
 app.setPath('userData', cfg.userDataDir);
@@ -542,7 +547,7 @@ async function runWorkerSlot(slotId) {
       ...(cfg.transparent ? { transparent: true, backgroundColor: '#00000000' } : {}),
       webPreferences: {
         partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
-        offscreen: cpuBackend && !macGpu ? true : { useSharedTexture: true },
+        offscreen: cpuBackend && !macGpu && !arcCapture ? true : { useSharedTexture: true },
         backgroundThrottling: false,
         contextIsolation: false,
         sandbox: false,
@@ -998,7 +1003,7 @@ async function runWorkerSlot(slotId) {
   };
 
   let onCpuPaint = null;
-  if (cpuBackend && !macVt) {
+  if (cpuBackend && !gpuEngine) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
     const macPool = [];
@@ -1040,10 +1045,19 @@ async function runWorkerSlot(slotId) {
       }
     };
   }
+  let gotTexture = false;
   const onGpuPaint = (e) => {
-    if (cpuBackend && !macVt) return; // the CPU backend's handler above takes macOS GPU textures too
+    if (cpuBackend && !gpuEngine) return; // the CPU backend's handler above takes macOS GPU textures too
     const tex = e.texture;
-    if (!tex) return;
+    if (!tex) {
+      // Without DRI3 no paint ever has a texture: say so now instead of after the 30 s watchdog. Later on, an
+      // overloaded GPU can miss one; the page asks for that frame again.
+      if (arcCapture && !gotTexture && accReady && capturing && !slotClosing && !globalClosing) {
+        triggerFatal('Arc zero-copy: Chromium painted without a shared texture (no DRI3 on this display?)');
+      }
+      return;
+    }
+    gotTexture = true;
     if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {
       if (onDroppedPaintProbe && !slotClosing && !globalClosing) onDroppedPaintProbe(performance.now());
       try { tex.release(); } catch {}
@@ -1060,9 +1074,11 @@ async function runWorkerSlot(slotId) {
     }
     if (nativeAcc) {
       const handle = tex.textureInfo && tex.textureInfo.handle;
-      const ntHandle = macVt
-        ? (handle && handle.ioSurface && { ioSurface: handle.ioSurface, ...tex.textureInfo.visibleRect })
-        : (handle && handle.ntHandle);
+      const ntHandle = arcCapture
+        ? tex.textureInfo
+        : (macVt
+            ? (handle && handle.ioSurface && { ioSurface: handle.ioSurface, ...tex.textureInfo.visibleRect })
+            : (handle && handle.ntHandle));
       if (!ntHandle) {
         releaseCaptureToken(tokenId, 'missingNtHandle');
         return;
@@ -1559,7 +1575,7 @@ async function runWorkerSlot(slotId) {
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
     if (cfg.encoder === 'vt' && !macVt) throw new Error('--encoder vt needs macOS GPU capture, which is off for this render.');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null),
+      addonOverride: arcCapture ? createArcAddon() : (macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null)),
       W,
       H,
       sub,
@@ -2438,7 +2454,7 @@ async function runWorkerSlot(slotId) {
         epoch: segEpoch,
         maxInFlight: segMaxInFlight,
         sharedMemory: segFrames > 0,
-        canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
+        canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !gpuEngine),
         lockstepFirstFrame: isVtSegment
       });
     } finally {

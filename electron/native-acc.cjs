@@ -122,7 +122,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
 }
 
 // `addonOverride` swaps in another engine with the same API: electron/cpu-acc.cjs on the CPU backend,
-// electron/vt-acc.cjs for --encoder vt on macOS.
+// electron/vt-acc.cjs for --encoder vt on macOS, electron/arc-acc.cjs for SEEK2MP4_ARC=1 on Linux.
 async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, holdFrames = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
   const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
@@ -368,6 +368,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
       const releaseFn = heldTextureCallbacks.shift();
       try { releaseFn(); } catch {}
     }
+    const err = addon.lastError ? addon.lastError(engineId) : null;
+    if (err) failFatal(err);
   };
 
   const drainYuv = (blockingOne = false) => {
@@ -602,6 +604,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
     if (r.status === 'ok') {
       pendingYuvCount = r.pendingYuv || 0;
       drainTexReleases(false);
+      if (fatalError) return { status: 'fatal', error: fatalError };
       if (!nvencActive) drainYuv(false);
       if (r.emitted) {
         const now = performance.now();

@@ -1,0 +1,54 @@
+#version 450
+// Compares the page's RGB, so it answers "did the page change", not "did the encoder input change".
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InPixels {
+  uint px[];
+};
+
+layout(std430, set = 0, binding = 1) buffer OutHash {
+  uint h0;
+  uint h1;
+} out_hash;
+
+layout(push_constant) uniform PC {
+  uint offsetWords;
+  uint strideWords;
+  uint width;
+  uint height;
+} pc;
+
+shared uint s_h0;
+shared uint s_h1;
+
+uint pcg(uint v) {
+  uint state = v * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) {
+    s_h0 = 0u;
+    s_h1 = 0u;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x < pc.width && y < pc.height) {
+    uint rgb = px[pc.offsetWords + y * pc.strideWords + x] & 0x00FFFFFFu;
+    uint a = pcg(rgb ^ pcg(x * 73856093u ^ y * 19349663u));
+    uint b = pcg(rgb + pcg(x * 83492791u + y * 2971215073u));
+    atomicAdd(s_h0, a);
+    atomicAdd(s_h1, b);
+  }
+  memoryBarrierShared();
+  barrier();
+
+  if (gl_LocalInvocationIndex == 0u) {
+    atomicAdd(out_hash.h0, s_h0);
+    atomicAdd(out_hash.h1, s_h1);
+  }
+}

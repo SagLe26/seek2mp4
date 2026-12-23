@@ -83,6 +83,58 @@ export const MAC_GPU_ARGS = [
   '--disable-features=StatefulMemoryPressure'
 ];
 
+/**
+ * Linux zero-copy (SEEK2MP4_ARC=1): Chromium composites with Vulkan and paints into dma-bufs, which
+ * electron/arc-acc.cjs hands to a VA-API encoder. The worker recognises this mode by --use-angle=vulkan.
+ */
+export const ARC_ARGS: string[] = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=vulkan',
+  '--enable-gpu',
+  '--ignore-gpu-blocklist',
+  '--enable-gpu-rasterization',
+  '--enable-accelerated-2d-canvas',
+  '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan',
+  '--disable-features=StatefulMemoryPressure'
+];
+
+export interface ArcPlan {
+  /** Render node that composites and encodes, or null when the CPU backend renders. */
+  device: string | null;
+  reason: string;
+}
+
+/**
+ * Whether a render takes the zero-copy path, or why not; null unless SEEK2MP4_ARC=1 on Linux. This only looks at
+ * what is cheap to check: a display without DRI3 or a driver that refuses the frames shows up when
+ * the render starts, and render() then falls back to the CPU backend too.
+ */
+export function arcPlan(
+  job: { oneShot?: boolean; fps: number; subframes: number; transparent: boolean; encoder: string },
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc')
+): ArcPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_ARC !== '1') return null;
+  if (!job.oneShot) return { device: null, reason: 'only render() to an MP4 file uses it' };
+  if (job.transparent) return { device: null, reason: 'it has no alpha output' };
+  if (job.subframes > 1) return { device: null, reason: 'it has no motion blur' };
+  if (!Number.isInteger(job.fps)) return { device: null, reason: 'it needs a whole number of frames per second' };
+  if (job.encoder !== 'auto' && job.encoder !== 'vaapi') {
+    return { device: null, reason: `--encoder ${job.encoder} was asked for` };
+  }
+  if (arch !== 'x64') return { device: null, reason: 'it needs Linux x64' };
+  if (!fs.existsSync(path.join(helperDir, 'arcenc')) || !fs.existsSync(path.join(helperDir, 'dmabuf.node'))) {
+    return { device: null, reason: 'native/arc is not built (bash native/arc/build.sh)' };
+  }
+  if (!env.DISPLAY) return { device: null, reason: 'it needs an X display with DRI3 (DISPLAY is not set)' };
+  const device = findVaapiDevice(env, platform);
+  if (!device) return { device: null, reason: 'no VA-API render node is accessible' };
+  return { device, reason: '' };
+}
+
 export function macGpuCapture(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
   return platform === 'darwin' && env.SEEK2MP4_MAC_GPU !== '0' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader'
     && fs.existsSync(fileURLToPath(new URL('../electron/mac-iosurface.node', import.meta.url)));
@@ -287,8 +339,14 @@ export function resolveBackend(env: NodeJS.ProcessEnv = process.env, platform: N
  * Switches that must be on Electron's real command line (before the app script): they are read
  * before worker.cjs runs, so app.commandLine.appendSwitch() would be too late for them.
  */
-export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform = process.platform): string[] {
+export function electronLaunchArgs(
+  backend: Backend,
+  platform: NodeJS.Platform = process.platform,
+  chromiumArgs: string[] = []
+): string[] {
   if (backend !== 'cpu' || platform !== 'linux') return [];
+  // Zero-copy (ARC_ARGS): headless Ozone cannot allocate dma-bufs, X11 with DRI3 can.
+  if (chromiumArgs.includes('--use-angle=vulkan')) return ['--no-sandbox', '--ozone-platform=x11'];
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
   // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.
