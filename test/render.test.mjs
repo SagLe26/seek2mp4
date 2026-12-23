@@ -2269,9 +2269,19 @@ app.whenReady().then(async () => {
     // The stall is a Blink timer (>= 1,000 ms), but one render's run-to-run noise reaches 500 ms or more (on a macOS
     // runner: pump on 1.9-2.9 s, so pump off 3.36 s once sat only 658 ms above it). Noise only ever adds time, so
     // compare with the fastest of the four same-sized, same-length renders above rather than with one of them.
-    const fastestBase = Math.min(plain.ms, w1.ms, fastOff.ms, pumpOn.ms);
+    // The base can be slow in all four too (752 ms on a macOS runner, 580 ms on a loaded laptop), so a miss is
+    // measured again on both sides, and the fastest run of each side counts.
+    let fastestBase = Math.min(plain.ms, w1.ms, fastOff.ms, pumpOn.ms);
+    let fastestOff = pumpOff.ms;
     t.diagnostic(`ms: plain ${Math.round(plain.ms)}, w1 ${Math.round(w1.ms)}, fast0 ${Math.round(fastOff.ms)}, pump on ${Math.round(pumpOn.ms)}, pump off ${Math.round(pumpOff.ms)}`);
-    assert.ok(pumpOff.ms - fastestBase >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(pumpOff.ms)} ms) must show idle stall vs the fastest comparable render (${Math.round(fastestBase)} ms; pump on ${Math.round(pumpOn.ms)} ms)`);
+    for (let again = 0; again < 3 && fastestOff - fastestBase < 800; again++) {
+      const on = runOne(optOutHtml, 'idle-optout-on.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '1' });
+      const off = runOne(optOutHtml, 'idle-optout-off.mp4', ['--workers', '1'], { SEEK2MP4_TOBLOB_FAST: '0', SEEK2MP4_IDLE_PUMP: '0' });
+      t.diagnostic(`again: pump on ${Math.round(on.ms)}, pump off ${Math.round(off.ms)}`);
+      fastestBase = Math.min(fastestBase, on.ms);
+      fastestOff = Math.min(fastestOff, off.ms);
+    }
+    assert.ok(fastestOff - fastestBase >= 800, `SEEK2MP4_IDLE_PUMP=0 (${Math.round(fastestOff)} ms) must show idle stall vs the fastest comparable render (${Math.round(fastestBase)} ms)`);
   });
 });
 
