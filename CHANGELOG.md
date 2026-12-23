@@ -2,7 +2,7 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
-## Unreleased
+## 0.2.10 - 2026-12-24
 
 HyperFrames projects render directly, with sound; AMD GPUs encode without leaving the GPU; transparent video for overlays; a faster CPU backend on Linux x64; GPU capture on macOS; motion blur that samples every subframe. Thanks to everyone who sent a pull request, a report or a measurement for this release: @kyozxx, @ndntran14, @neyako, @SagLe26 and @viettranx.
 
