@@ -36,16 +36,15 @@ Trade-offs:
 
 ## Hardware optical-flow blur (`--nvof`)
 
-On NVIDIA RTX 20 series and newer and on AMD GPUs on Windows, `--nvof` (`blurMode: 'optical-flow'`) synthesizes directional motion blur from **one capture per frame** (plus one look-ahead frame per segment). NVIDIA uses its Optical Flow Accelerator (`nvofapi64.dll`); AMD uses a built-in D3D11 compute-shader optical flow feeding the same cleaning, dilation, and directional blur shaders. Intel, macOS, and Linux return a clear error.
+On NVIDIA RTX 20 series and newer, `--nvof` (`blurMode: 'optical-flow'`) synthesizes directional motion blur from **one capture per frame** (plus one look-ahead frame per segment). It uses NVIDIA's Optical Flow Accelerator and a compute shader. Other GPUs, AMD included, return a clear error: use `--subframes 8` there.
 
 ```powershell
 seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10 --nvof --shutter 0.5
 ```
 
 - **Works with any page**, including `http(s)://` URLs and `<video>` pages, without multiplying page copies or decoders.
-- **Close to real blur:** about 48.5 dB (NVIDIA OFA) and 47.1–47.2 dB (AMD compute flow with confidence weighting that suppresses broken rings/cuts) PSNR against real 8-subframe blur on `dom-motion` 4 s, keeping static text sharp.
-- **Deterministic:** flow resets at segment boundaries, so output is byte-identical across worker counts (`w=1, 2, 4`).
-- **Source label:** `--stats` and the result line show whether hardware `NVOF` or `Compute Flow` ran. On NVIDIA, `SEEK2MP4_FLOW_SOURCE=compute` forces the compute-shader path for comparison and testing.
+- **Close to real blur:** about 47 dB PSNR against real 8-subframe blur on `dom-motion`.
+- **Deterministic:** flow resets at segment boundaries, so output is byte-identical across worker counts.
 - **The OFA speed level follows `--preset`:** `fast` uses `NV_OF_PERF_LEVEL_FAST`; `balanced` and `quality` use `MEDIUM`. FAST costs about 0.35 dB and cuts OFA load from about 73% to 55–64%. `SEEK2MP4_NVOF_PERF` overrides it.
 
 Implementation details: [internals](internals.md#optical-flow-blur).

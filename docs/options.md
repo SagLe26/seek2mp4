@@ -21,7 +21,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | — | `--daemon` | off | Render through the warm background daemon ([features](features.md#warm-renderer-and-daemon)) |
 | `subframes` | `--subframes` | `1` | Motion-blur subframes per frame (`1..16`) |
 | `shutter` | `--shutter` | `0.5` | Shutter angle fraction (`0..1`) |
-| `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (NVIDIA hardware OFA or AMD D3D11 compute flow) |
+| `blurMode` | `--blur-mode` / `--nvof` | `'subframe'` | `'subframe'` or `'optical-flow'` (NVIDIA only) |
 | `atlas` | `--atlas` | off | Paint several subframes or frames per Chromium paint (local files only; use only on very light pages — 2–2.8x slower on heavy DOM/CSS pages) |
 | `graphite` | `--graphite` | off | Experimental: rasterize with Chromium's Skia Graphite. Faster on heavy canvas 2D and CSS effects, 8–16% slower on heavy DOM/SVG; output is not byte-repeatable on heavy pages |
 | `compositeTransforms` | `--no-composite-transforms` / `--composite-transforms` | **on** (`true`) | Automatically add `will-change: transform` to JS-animated elements (inline `style.transform !== 'none'`) so Chromium composites cached GPU tiles instead of re-rasterizing every frame (~3.2× faster on `motion-dom`, ~1.5× on `effects`, lower peak VRAM). Guards skip/demote elements scaled `>1.25×`, `<0.5×`, zoomed `>1.25×` above promoted scale (keeping promotion for smooth-only empty gradient/shadow/blur layers while still demoting text, images, borders, and child subtrees; opt-out via `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0`), 3D `perspective`/`preserve-3d`/`rotateX`/`rotateY`/`rotate3d`, and cap total promoted layer area (32 Mpx/worker) to protect VRAM. Pass `--no-composite-transforms` (`compositeTransforms: false`) to disable and force per-frame DOM re-rasterization |
@@ -118,8 +118,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVENC_PRESET=p1..p7` | Override the NVENC preset level |
 | `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | NVENC tuning |
 | `SEEK2MP4_NVENC_ENGINES=<n>` | Override the detected NVENC engine count |
-| `SEEK2MP4_FLOW_SOURCE=compute` | Force the D3D11 compute-shader optical flow on NVIDIA (AMD always uses it; Intel/macOS/Linux keep returning an error) |
-| `SEEK2MP4_ADAPTIVE_WORKERS=0\|1` | Override adaptive worker scaling while rendering using critical-path finish time (default on for AMD, capped at 6 workers; opt-in on NVIDIA). Ignored when `--workers` is explicit or on short clips (`duration × subframes <= 8 s`) |
+| `SEEK2MP4_FLOW_SOURCE=compute` | Experimental: run `--nvof` with a compute-shader optical flow, on NVIDIA or AMD. Not recommended: letter edges tear on fast zooms ([r67](research/rounds/r67.md)) |
+| `SEEK2MP4_ADAPTIVE_WORKERS=1` | Windows GPU path: let the render add workers while it runs, when it estimates that they pay for their start-up (off by default; at most 6 workers on AMD). Worth trying on long, heavy pages: on an RX 9060 XT, `canvas-reel` 60 s went from 7.26 to 6.31 s cold, but `motion-dom` 15 s from 2.54 to 2.68 s ([r67](research/rounds/r67.md)). Ignored when `--workers` is explicit or on short clips (`duration × subframes <= 8 s`) |
 | `SEEK2MP4_COOP_MULTI=0\|1` | Split a straggler segment across all idle helpers in one `truncate` pass (default `1`); `0` falls back to one-helper-at-a-time halving |
 | `SEEK2MP4_ADAPTIVE_LOG=1` | Print adaptive scaling and cooperative steal decisions to `stderr` |
 | `SEEK2MP4_NVOF_PERF=slow\|medium\|fast` | Optical Flow Accelerator level (overrides `--preset`) |

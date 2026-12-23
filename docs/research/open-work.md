@@ -4,6 +4,8 @@
 
 | Việc | Lý do | Lợi ích dự kiến |
 | --- | --- | --- |
+| `canvas-reel` đôi khi ra byte khác (AMD lúc lạnh, NVIDIA lúc máy bận) | Chưa biết nguyên nhân ([vòng 67](rounds/r67.md), mục 4). Đo: băm texture NV12 của từng khung ngay trước encoder (có sẵn `kStillDigestCsHlsl`), lặp `canvas-reel` 15 s lạnh tới khi ra hash khác thường lệ (RTX 3060 Laptop: `d62eefc8…`, RX 9060 XT: `7f509e5755b0`), rồi so hai lượt. Tái hiện được trên NVIDIA khi máy bận, không cần thuê AMD. Texture khác: do Chromium hoặc capture. Texture giống mà gói H.264 khác: do encoder | Tất định |
+| **AMD:** thêm hai worker cùng lúc | Tự thêm worker đang tắt vì `motion-dom` 15 s lạnh chậm đi 5,6% và `canvas-reel` 15 s lạnh không lời ([vòng 67](rounds/r67.md)). Mở từng worker với 350 ms nghỉ là quá chậm cho clip 15 s. Cần GPU AMD | `canvas-reel` 15 s ấm: 3,12 → ~2,72 s (mức của 6 worker cố định) |
 | Gỡ phạt DVFS sau khi nghỉ (vòng 17b) | Mỗi lần render sau > ~1,5 s nghỉ chậm thêm 204–486 ms | 15–25% với clip 15 s, gần 2× với clip ngắn. Kích tải ngắn bằng copy D3D11 đã thử và thất bại (vòng 18); còn lại: kích tải qua engine video (encode vài frame rỗng), giữ GPU ấm có timeout, profile driver |
 | OFA trên ảnh nửa độ phân giải cho `--nvof` | `--nvof` balanced bị OFA chặn (89%); probe cho thấy sức chứa OFA ×2,8 ở 704×960 | `--nvof` balanced có thể nhanh thêm tới ~1,5×; cần kiểm PSNR so với `sub=8` |
 | Quét vách QP trên NVENC Ada | QP 11 đã kiểm trên RTX 3060 Laptop và RTX 5060 Blackwell ([vòng 15](rounds/r15.md)); trên Intel HD 630 ([vòng 57](rounds/r57.md)) và AMD RX 9060 XT ([vòng 64](rounds/r64.md)), QP 8–22 phẳng, giữ QP 14. Riêng Ada chưa đo | Có thể cần QP mặc định theo từng đời NVENC |

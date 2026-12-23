@@ -62,7 +62,7 @@ Trong code của dự án chỉ còn khoảng 2–3% gỡ được (`memcpy` qua
 | `dom-motion` 12 s / 15 s (1080p60), Direct AMF | VCN 5.0 Video Codec Engine (96,6%: 95,1% seek2mp4 + 1,5% tải nền `nvhost.exe`); 3D 19%, Copy 17%, CPU 27% | 748–760 fps ấm (12,5–12,7× realtime; vượt trần 638 fps của `ffmpeg h264_amf` vì bỏ copy PCIe) | Gần chạm trần vật lý VCN 5.0 (~775–790 fps); render lạnh còn ~70–115 ms `mfActivate()` |
 | `webgl` 15 s, `motion-dom` 15 s, `effects` 15 s (ấm, 4 worker) | `webgl`: VCN; `motion-dom` / `effects`: Chromium raster | 1,25 s (719 fps) / 1,58 s (569 fps) / 1,63 s (551 fps) | Thêm worker cho `motion-dom` / `effects` hoặc giảm tải raster |
 | Canvas reel 15 s (`bench`), Direct AMF + `coopSteal` | Chromium Skia CPU path raster trên `s3`–`s4` (khung hạt 150–327 ms); CPU 51% → 18,5% ở đuôi | w=4: 3,48 s ấm (best 3,37 s), 4,22 s lạnh; w=6 ấm: **2,65 s** (340 fps); w=8 ấm: **2,58 s** (350 fps) | Nâng trần 4 worker cho warm renderer / clip dài trên máy nhiều nhân; tối ưu trang canvas |
-| `dom-motion` 6 s `--subframes 8` (3 worker) | Capture/composite Chromium (~1.933 subframe/s ở 3 worker) | 1,87 s lạnh (14,4× Playwright), 1,49 s ấm | Motion blur 1 khung kiểu optical flow (AMD chưa có tương đương `--nvof`) |
+| `dom-motion` 6 s `--subframes 8` (3 worker) | Capture/composite Chromium (~1.933 subframe/s ở 3 worker) | 1,87 s lạnh (14,4× Playwright), 1,49 s ấm | Motion blur 1 khung kiểu optical flow (đã thử compute flow ở [vòng 66](rounds/r66.md)–[67](rounds/r67.md), hình không đạt) |
 
 ## 1.2. Giới hạn theo workload trên RTX 3060 Laptop (vòng 14–16)
 

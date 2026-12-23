@@ -11,7 +11,7 @@ Trang này trả lời hai câu: đã thử những gì, và kết quả ra sao.
 
 **Hiện trạng (12/2026).** Mỗi frame đi qua hai nửa. Nửa ống dẫn (texture → encoder → MP4) đã sát trần NVENC trên trang nhẹ. Nửa Chromium (JS, layout, raster) là nút thắt trên trang nặng. Máy không có NVIDIA thì bị chặn bởi CPU. "Sát trần" chỉ đúng với máy và cài đặt đã đo: đã nhiều lần kết luận "hết mức" rồi vòng sau lại nhanh hơn (r00, r14, r50, r52).
 
-r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
+r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64–r67 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
 
 ## Đã thử gì, theo chủ đề
 
@@ -149,8 +149,8 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [r58](research/rounds/r58.md) ✅ | Nút thắt chuyển sang engine 3D: encode low-power (VDENC) | `dom-motion` 6 s: 4,08 → 3,49 s, file nhỏ một nửa | 2.9k |
 | [r64](research/rounds/r64.md) ✅ | Media Foundation (`AMDh264Encoder`) trên RX 9060 XT: bỏ marker treo 2 s, tắt cờ low-latency nối tiếp hoá, mở `coopSteal` cho AMD MF (không Intel), bật mặc định (trần 775–790 fps là suy diễn) | `dom-motion` 6 s: 3,67 → 0,90 s lạnh (4,7× Playwright), 0,48 s ấm (748 fps, 96,6% VCN); `canvas-reel`: 6,16 → 4,22 s lạnh, 2,65 s ấm (w=6) | 3.3k |
 | [r65](research/rounds/r65.md) ✅ | Direct AMF (`amfrt64.dll`) mặc định trên AMD + `QueryTimeout` poller + fallback AMF→MF→ffmpeg + `CoCreateInstance` sửa `0x80070057` + khảo sát D3D11 flow blur | `canvas-reel`: −237 ms lạnh (4,18 s) / −78 ms ấm (3,34 s) vs MF; pixel & byte khớp MF; 254/254 test AMD pass, 60/60 soak sạch; D3D11 flow blur 0,70 ms/khung (+1,91 dB vs sub1) | 3.8k |
-| [r66](research/rounds/r66.md) ⚠️ | D3D11 compute-shader optical flow (`--nvof`) giữ chữ sắc trên AMD + worker tự động (mặc định AMD, trần 6) + cướp việc nhanh hơn + giải thích lệch byte `w=8` | `dom-motion` 6 s `--nvof`: **49,08 dB**, **0,99 s** lạnh / **0,52 s** ấm; ⚠️ r67: `canvas-reel` vỡ vòng ở f295–298 & rule worker chưa chạy trên `cr15` | 3.9k |
-| [r67](research/rounds/r67.md) ✅ | Kiểm chứng stall (0/124 lượt), đường găng E2 + chia nhiều worker E3, lọc tin cậy compute flow E4, tìm ra E5 (`s3` f361/362 & `s7` f840+ trên VCN 5.0), sửa `close()` treo | `cr60` **−18,3%** ấm (`6270→5125 ms`) / **−13,1%** lạnh; `cr15` ấm **−11,8%** (`3539→3122 ms`, `w=5`); blur `effects`/`motion-dom` **0/360** xấu (RTX), `dom-motion` 47,07–47,18 dB; `cold40` 0 lỗi | 4.6k |
+| [r66](research/rounds/r66.md) ⚠️ | D3D11 compute-shader optical flow cho AMD (**đã bỏ ở r67 vì rách viền chữ**) + worker tự động (tuỳ chọn từ r67, trần 6) + cướp việc nhanh hơn + giải thích lệch byte `w=8` | `dom-motion` 6 s `--nvof`: **49,08 dB**, **0,99 s** lạnh / **0,52 s** ấm; ⚠️ r67: `canvas-reel` vỡ vòng ở f295–298 & rule worker chưa chạy trên `cr15` | 3.9k |
+| [r67](research/rounds/r67.md) ⚠️ | Kiểm chứng stall (0/124 lượt), đường găng E2 + chia nhiều worker E3, compute flow E4 không đạt nên **bỏ `--nvof` trên AMD**, định vị E5 (`s3` f361/362 & `s7` f840+, **chưa rõ nguyên nhân**), sửa `close()` treo; tự thêm worker **mặc định tắt** vì `motion-dom` 15 s lạnh +5,6% | `cr60` **−18,3%** ấm (`6270→5125 ms`) / **−13,1%** lạnh; `cr15` ấm **−11,8%** (`3539→3122 ms`, `w=5`); blur `effects`/`motion-dom` **0/360** xấu (RTX), `dom-motion` 47,07–47,18 dB; `cold40` 0 lỗi | 4.6k |
 
 - **Đã bác bỏ:** phần cứng QuickSync là trần, cờ khởi tạo QSV, nhiều lệnh ghi pipe, 2 worker trên 2 nhân, đọc về NV12 (r56); capture là nút thắt, kích hoạt encoder sớm, kernel bận do driver đồ hoạ (r58); `MF_LOW_LATENCY`/`AVLowLatencyMode` có lợi hoặc vô hại trên AMD, AMD có vách QP như NVENC, `h264_mf` chậm hơn `h264_amf` là do phần cứng MFT chứ không phải cờ low-latency (r64). [Bằng chứng](research/refuted.md#intel-igpu)
 - **Còn mở:** page fault của canvas 2D trong Chromium trên Intel 2 nhân; ICQ cho Intel; iGPU Intel mới hơn; nâng trần 4 worker cho máy mạnh khi chạy ấm.
@@ -197,7 +197,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 
 ## Thêm một vòng
 
-1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r66), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
+1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r68), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
 2. Thêm **một dòng** vào bảng chủ đề ở trang này: đã thử gì, kết quả bằng số, giá token (số byte / 3).
 3. Ý tưởng bị bác bỏ: thêm một hàng vào [refuted.md](research/refuted.md) và vài chữ vào dòng **Đã bác bỏ**.
 4. Vòng mới lật kết luận cũ: ghi "Về sau" ở đầu file vòng cũ và ⚠️ ở dòng của nó.

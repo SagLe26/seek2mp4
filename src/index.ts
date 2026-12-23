@@ -206,7 +206,7 @@ export interface GpuCapabilities {
   gpus: GpuDeviceCapability[];
   nvofAvailable: boolean;
   nvofApiVersion: string;
-  /** Compute-shader optical flow available on AMD or NVIDIA D3D11 adapters. */
+  /** Compute-shader optical flow can run here (experimental, only with SEEK2MP4_FLOW_SOURCE=compute). */
   computeFlowAvailable?: boolean;
   /** Active optical-flow source on this machine ("nvof", "compute", or ""). */
   opticalFlowSource?: string;
@@ -731,7 +731,7 @@ function sanitizeNvencForVendor(caps: GpuCapabilities): GpuCapabilities {
       nvofAvailable: false,
       nvofApiVersion: '',
       ...(isAmd && caps.computeFlowAvailable
-        ? { computeFlowAvailable: true, opticalFlowSource: 'compute' }
+        ? { computeFlowAvailable: true }
         : {})
     };
   }
@@ -2311,18 +2311,13 @@ function resolveRuntimeConfig(opts: {
       throw new Error('blurMode "optical-flow" (--nvof) requires the native D3D11 backend (unset SEEK2MP4_BACKEND=webgl).');
     }
     const forceCompute = /^(?:compute|cs)$/i.test(String(process.env.SEEK2MP4_FLOW_SOURCE || '').trim());
-    const hasOpticalFlow = (c: GpuCapabilities) => {
-      const isAmd = c.adapterVendorId === 0x1002 || c.adapterVendorId === 0x1022;
-      const isNv = c.adapterVendorId === 0x10de || (c.adapterVendorId === 0 && c.nvofAvailable);
-      if (isAmd && c.computeFlowAvailable) return true;
-      if (forceCompute && isNv && c.computeFlowAvailable) return true;
-      return Boolean(c.nvofAvailable);
-    };
+    // Compute-shader flow (r66, r67) tears letter edges on fast zooms, so it only runs when asked for by name.
+    const hasOpticalFlow = (c: GpuCapabilities) => Boolean(c.nvofAvailable || (forceCompute && c.computeFlowAvailable));
     if (!hasOpticalFlow(gpuCaps) && usedCachedGpuCaps) {
       ({ caps: gpuCaps, fromSetupCache: usedCachedGpuCaps } = resolveGpuCapabilitiesInternal(true));
     }
     if (!hasOpticalFlow(gpuCaps)) {
-      throw new Error('blurMode "optical-flow" (--nvof) requires an NVIDIA Turing+ GPU with nvofapi64.dll or an AMD GPU on Windows.');
+      throw new Error('blurMode "optical-flow" (--nvof) requires an NVIDIA Turing+ GPU with nvofapi64.dll (NVOF unavailable on this machine). Use subframes (--subframes 8) for motion blur instead.');
     }
   }
 
@@ -2385,10 +2380,8 @@ function resolveRuntimeConfig(opts: {
     subframes
   });
   const requestedWorkers = opts.workers ?? defaultWorkers;
-  const isAmdGpu = gpuCaps.adapterVendorId === 0x1002 || gpuCaps.adapterVendorId === 0x1022;
-  const adaptiveEnv = String(process.env.SEEK2MP4_ADAPTIVE_WORKERS ?? '').trim();
-  // Default on for AMD; on NVIDIA, opt in with SEEK2MP4_ADAPTIVE_WORKERS=1 until verified on >6-core hosts.
-  const adaptiveOn = adaptiveEnv === '1' || (adaptiveEnv !== '0' && isAmdGpu);
+  // Opt-in: 13-18% faster on 60 s canvas-reel (RX 9060 XT), but cold 15 s motion-dom lost 5.6% (r67).
+  const adaptiveOn = String(process.env.SEEK2MP4_ADAPTIVE_WORKERS ?? '').trim() === '1';
   const maxWorkers = (opts.workers !== undefined || !adaptiveOn || backend !== 'gpu')
     ? requestedWorkers
     : Math.max(requestedWorkers, computeMaxWorkers({
@@ -2515,7 +2508,7 @@ function assertBackendSupports(opts: { atlas?: boolean; blurMode?: BlurMode }): 
     ? 'SEEK2MP4_BACKEND=cpu is set'
     : `this machine runs ${process.platform}, which has no Direct3D 11`;
   if (opts.blurMode === 'optical-flow') {
-    throw new Error(`blurMode "optical-flow" (--nvof) needs the Windows GPU backend with an NVIDIA or AMD GPU (${where}). Use subframes (--subframes N) for motion blur instead.`);
+    throw new Error(`blurMode "optical-flow" (--nvof) needs the Windows GPU backend with an NVIDIA GPU (${where}). Use subframes (--subframes N) for motion blur instead.`);
   }
   if (opts.atlas) {
     throw new Error(`--atlas needs the Windows GPU backend (${where}).`);
