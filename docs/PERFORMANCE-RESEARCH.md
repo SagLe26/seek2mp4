@@ -104,7 +104,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [r47](research/rounds/r47.md) ✅ | Tua nhanh canvas: `clip()` theo phạm vi, `putImageData`; sửa mất hình chỉ vẽ một lần | title sequence −16%, infographic −7% | 0.7k |
 
 - **Đã bác bỏ:** CDP `setVirtualTimePolicy`, cổng chặn đóng băng 3 mốc (r26); bỏ `gl.uniform*` và `bufferSubData` khi tua (r37). [Bằng chứng](research/refuted.md#trang-không-có-windowseek)
-- **Còn mở:** adapter cho build Remotion và Hyperframes thật.
+- **Còn mở:** HyperFrames xuất HDR, alpha và GIF.
 - **Xem thêm:** r30, r46, r60.
 
 ### Khởi động, tải trang

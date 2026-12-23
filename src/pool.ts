@@ -584,8 +584,10 @@ export class StillOutputError extends Error {
 /**
  * A virtual-time render whose frames are all one image is a failure, not a video: a "player" page
  * whose rAF loop only moves time while playing, or a page that waits for input, renders its first
- * frame for the whole duration. Returns the error to fail with, or null. Only virtual time is
- * judged (an explicit window.seek that draws a still card is the page's choice), --allow-static
+ * frame for the whole duration. Returns the error to fail with, or null. Virtual time is
+ * judged (an explicit window.seek that draws a still card is the page's choice), and HyperFrames
+ * compositions whose first frame is empty: there a still video is a scene that never started.
+ * --allow-static
  * accepts the still output, and segments with an unknown state skip the check. With a direct encoder
  * (Direct NVENC, Media Foundation) the native engine hashes the frames on the GPU.
  */
@@ -596,14 +598,23 @@ export function stillVirtualTimeError(stats: Array<SegmentStats | undefined>, se
   }
   let frames = 0;
   let crc: number | null = null;
+  // The adapter found nothing drawn on the first frame. One still picture is a video HyperFrames makes too.
+  const hyperframes = stats[0]?.seekDriver === 'hyperframes (empty)';
   for (const st of stats) {
-    if (!st || !String(st.seekDriver || '').startsWith('virtual-time')) return null;
+    if (!st || !(hyperframes ? st.seekDriver === 'hyperframes (empty)' : String(st.seekDriver || '').startsWith('virtual-time'))) return null;
     if (!st.still || st.still.crc === null) return null;
     if (crc !== null && st.still.crc !== crc) return null;
     crc = st.still.crc;
     frames += st.still.frames;
   }
   if (frames < 2) return null;
+  if (hyperframes) {
+    return new StillOutputError(
+      `the HyperFrames composition drew nothing: all ${frames} frames are the same empty picture. `
+      + 'Check that every timeline is registered in window.__timelines and that data-start / data-duration cover the rendered time, '
+      + 'or pass --allow-static if an empty video is intended.'
+    );
+  }
   return new StillOutputError(
     `virtual time advanced but the page did not change: all ${frames} frames are identical. `
     + 'The page may be a player that waits for play() or for input: pass --click <selector> for its play control, '

@@ -80,6 +80,8 @@ Render options:
   --click <selector|none>     Click this element at time 0, before the first frame (repeatable, in
                               order). --seek auto already clicks a lone "play" button when the page
                               only runs on virtual time; --click none turns that off
+  --variables <json|file.json> HyperFrames: values for the composition's variables, like hyperframes
+                              render --variables (--variables-file <path> also works)
   --composition <id>          Remotion bundle: composition to render (needed if it has more than one)
   --props <json|file.json>    Remotion bundle: input props, like remotion render --props
   --atlas                     Paint up to 8 subframes (--subframes 2+) or 4-8 consecutive output
@@ -103,13 +105,13 @@ Render options:
 }
 
 // --props takes inline JSON or a path to a .json file, like `remotion render --props`.
-function parseProps(v: string): Record<string, unknown> {
+function parseProps(v: string, flag = '--props'): Record<string, unknown> {
   const text = v.trim().startsWith('{') ? v : fs.readFileSync(v, 'utf8');
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch (err) {
-    throw new Error(`Invalid --props: not valid JSON (${(err as Error).message}).`);
+    throw new Error(`Invalid ${flag}: not valid JSON (${(err as Error).message}).`);
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid --props: must be a JSON object.');
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`Invalid ${flag}: must be a JSON object.`);
   return parsed as Record<string, unknown>;
 }
 
@@ -178,6 +180,7 @@ function parseArgs(argv: string[]) {
   const clickParts: string[] = [];
   let composition: string | undefined;
   let props: Record<string, unknown> | undefined;
+  let variables: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
@@ -220,6 +223,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--click') { clickParts.push(take(i++, a)); }
     else if (a === '--composition') { composition = take(i++, a); }
     else if (a === '--props') { props = parseProps(take(i++, a)); }
+    else if (a === '--variables' || a === '--variables-file') { variables = parseProps(take(i++, a), a); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
@@ -255,7 +259,7 @@ function parseArgs(argv: string[]) {
   const query = queryParts.length > 0 ? queryParts.join('&') : undefined;
   if (clickParts.includes('none') && clickParts.length > 1) throw new Error('--click none cannot be combined with other --click selectors.');
   const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
-  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click,
+  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click, variables,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }

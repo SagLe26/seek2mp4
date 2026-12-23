@@ -50,7 +50,9 @@ const compositorSyncArgs = (cfg.probeEnvOnly || cfg.probePage)
   : [
       '--run-all-compositor-stages-before-draw',
       '--disable-new-content-rendering-timeout',
-      '--disable-partial-raster'
+      '--disable-partial-raster',
+      // Only adds drawElementImage() and its companions to <canvas>: hf-effects.cjs draws with them.
+      '--enable-features=CanvasDrawElement'
     ];
 const extraEnvChromiumArgs = String(process.env.SEEK2MP4_CHROMIUM_ARGS || '')
   .trim()
@@ -528,7 +530,9 @@ async function runWorkerSlot(slotId) {
     pageLoadWarningSet.add(msg);
     pageLoadWarnings.push(msg);
   };
-  const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || /\/favicon\.ico(?:[?#]|$)/i.test(u);
+  // The page may ask for a web address before hyperframes.cjs points the element to the local copy.
+  const isCopied = (u) => { const { media } = require('./page-hosts.cjs').parseSeekMode(pageSeekModes.get(wc.id)); return Boolean(media && media[u]); };
+  const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || isCopied(u) || /\/favicon\.ico(?:[?#]|$)/i.test(u);
   // Shared-memory capture is off for the rest of this slot once any page of it has loaded an animated
   // image (animated-image.cjs). For good, because a later page may get the image from Blink's cache.
   let sawAnimatedImage = false;
@@ -1077,14 +1081,16 @@ async function runWorkerSlot(slotId) {
     const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H, macGpu });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
+      let warnings = [];
       for (const f of window.__atlasCells) {
         const w = f.contentWindow;
         const r = typeof w.__seek2mp4InstallAdapter === 'function'
           ? await w.__seek2mp4InstallAdapter(${adapterOpts})
           : { installed: typeof w.seek === 'function' };
         if (!r || !r.installed) installed = false;
+        else if (r.warnings) warnings = r.warnings;
       }
-      return { installed };
+      return { installed, warnings };
     })()`);
     let adapter = await tryInstallAdapter();
     const deadline = Date.now() + SEEK_GRACE_MS;
@@ -1095,6 +1101,7 @@ async function runWorkerSlot(slotId) {
     if (!adapter || !adapter.installed) {
       throw new Error(`window.seek(t) is not defined on ${targetUrl} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
     }
+    for (const w of adapter.warnings || []) addPageLoadWarning(`seek2mp4: warning — ${w}`);
     const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
     await wc.executeJavaScript(`(async () => {
       const eager = ${eagerImgs ? 'true' : 'false'};
@@ -1334,6 +1341,7 @@ async function runWorkerSlot(slotId) {
     }
 
     currentSeekDriver = (adapter && adapter.driver) ? String(adapter.driver) : 'window.seek';
+    for (const w of adapter.warnings || []) addPageLoadWarning(`seek2mp4: warning — ${w}`);
 
     if (!adapter._finalized) {
       await Promise.all([

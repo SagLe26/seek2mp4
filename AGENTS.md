@@ -136,6 +136,7 @@ Keep the numbers honest:
 | `electron/virtual-time.cjs` | Virtual clock for pages without `window.seek` | 🔵 `docs/pages.md` "Pages without `window.seek` (virtual time)" ~1.5k · 🟣 r26, r30, r44, r47 |
 | `electron/media-seek.cjs`, `electron/video-source-redirect.cjs` | Seek adapters, `<video>` | 🟣 r02, r19, r42 |
 | `electron/composite-transforms.cjs` | Cached layers for moving elements | 🟣 r28, r30, r36 |
+| `electron/hyperframes.cjs`, `electron/hf-*.cjs`, `src/hyperframes-*.ts`, `electron/vendor/` (built by `scripts/build-hyperframes.mjs`) | HyperFrames adapter | 🔵 `docs/pages.md` "HyperFrames" ~1.5k |
 | `electron/paint-rate.cjs`, `electron/sdft-gate.cjs` | Paint cadence, large canvas text | 🟣 r13, r31, r34 |
 | `electron/idle-fast-path.cjs` | `toBlob`, `requestIdleCallback` | 🟣 r39 |
 | `src/index.ts`, `src/cli.ts` | Options, defaults, CLI | ⚖️ `docs/options.md` "Render options" ~2.3k |
@@ -151,7 +152,7 @@ Keep the numbers honest:
 | 🔵 | `docs/architecture.md` | See which process and thread does what; accumulation and colour math | ~5.6k |
 | 🔵 | `docs/internals.md` | See each step of the NVIDIA pipeline and the variable that turns it off | ~1.9k |
 | 🔵 | `docs/cpu-backend.md` | Work on Linux, macOS or Colab; see where the CPU time goes | ~5.6k |
-| 🔵 | `docs/pages.md` | Learn the `window.seek(t)` contract, adapters, virtual time, determinism | ~6.2k |
+| 🔵 | `docs/pages.md` | Learn the `window.seek(t)` contract, adapters, virtual time, determinism | ~9.4k |
 | 🔵 | `docs/api.md` | Render from Node.js | ~0.8k |
 | 🔵 | `docs/installation.md` | Install, run `setup`, run the tests | ~2.7k |
 | ⚖️ | `docs/options.md` | Look up an option, a command or an environment variable | ~6k |

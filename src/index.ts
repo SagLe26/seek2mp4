@@ -1,4 +1,7 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { hyperframesFontSheet } from './hyperframes-fonts.js';
+import { usesHyperframesEffects, loadHyperframesProject, type HyperframesProject } from './hyperframes-project.js';
+import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia, scriptsVolume, type AudioPlan, type MediaInfo } from './hyperframes-audio.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
@@ -105,12 +108,53 @@ export interface PageOptions {
   click?: string[] | 'none';
 }
 
-function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean, page?: PageOptions): string {
+/** Values for a HyperFrames composition's variables, like `hyperframes render --variables`. */
+export type HyperframesVariables = Record<string, unknown>;
+
+/** What the page is told about a HyperFrames project. */
+interface PageComposition { fps?: number; fonts?: string; media?: Record<string, string>; served?: 'document' | 'fragment'; effects?: boolean }
+interface PreparedComposition extends PageComposition { project: HyperframesProject | null; warnings: string[] }
+
+// A HyperFrames project names fonts, and may be served over http: read its files before the page opens.
+// Dispose the project when the render is over: the page reads its copies of remote media.
+async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean } = {}): Promise<PreparedComposition> {
+  const none: PreparedComposition = { project: null, warnings: [] };
+  if (seek !== undefined && seek !== 'auto' && seek !== 'hyperframes') return none;
+  const project = await loadHyperframesProject(entry, { variables, ...opts });
+  if (!project) return none;
+  const sheet = await hyperframesFontSheet(project.texts, { styles: project.styles, remote: project.baseUrl !== null });
+  const missing = sheet?.unavailable ?? [];
+  return {
+    project,
+    fps,
+    fonts: sheet?.file ?? (sheet?.css || undefined),
+    media: project.media,
+    served: project.served,
+    effects: usesHyperframesEffects(project.texts),
+    warnings: [...project.warnings, ...(missing.length === 0 ? [] : [
+      `seek2mp4: warning — Google Fonts could not be reached for ${missing.join(', ')}. Text in ${missing.length === 1 ? 'that font' : 'those fonts'} uses a font of this machine; connect once, or add an @font-face with a local file.`
+    ])]
+  };
+}
+
+function validateVariables(variables: unknown): void {
+  if (variables !== undefined && (variables === null || typeof variables !== 'object' || Array.isArray(variables))) {
+    throw new Error('Invalid variables: must be a JSON object of variable id to value.');
+  }
+}
+
+function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean, page?: PageOptions, composition?: PageComposition & { variables?: HyperframesVariables }): string {
   const mode = seek ?? 'auto';
   const payload: Record<string, unknown> = {};
   if (remotion && remotion.composition !== undefined) payload.composition = remotion.composition;
   if (remotion && remotion.props !== undefined) payload.props = remotion.props;
   if (allowStatic) payload.allowStatic = true;
+  if (composition?.variables && Object.keys(composition.variables).length > 0) payload.variables = composition.variables;
+  if (composition?.fonts) payload.fonts = composition.fonts;
+  if (composition?.media && Object.keys(composition.media).length > 0) payload.media = composition.media;
+  if (composition?.served) payload.served = composition.served;
+  if (composition?.effects) payload.effects = true;
+  if (composition?.fps) payload.fps = composition.fps;
   if (page?.element) payload.element = page.element;
   if (page?.click === 'none' || (Array.isArray(page?.click) && page.click.length > 0)) payload.click = page.click;
   if (Object.keys(payload).length === 0) return mode;
@@ -214,6 +258,8 @@ export interface RenderOptions {
   element?: string;
   /** See PageOptions.click. */
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   /** Remotion bundle options: which composition to render and its input props. */
   remotion?: RemotionOptions;
   /**
@@ -308,6 +354,8 @@ export interface RendererOptions {
   allowStatic?: boolean;
   element?: string;
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   remotion?: RemotionOptions;
   graphite?: boolean;
   compositeTransforms?: boolean;
@@ -333,6 +381,8 @@ export interface RendererJobOptions {
   allowStatic?: boolean;
   element?: string;
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   remotion?: RemotionOptions;
   audio?: AudioOption;
   loadTimeout?: number;
@@ -413,6 +463,7 @@ function validateOptions(opts: RenderOptions): void {
     throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", "hyperframes", "fx-bridge", or "virtual-time".`);
   }
   validateRemotionOptions(opts.remotion, seekMode);
+  validateVariables(opts.variables);
   const blurMode = opts.blurMode ?? 'subframe';
   if (blurMode !== 'subframe' && blurMode !== 'optical-flow') {
     throw new Error(`Invalid blurMode (${blurMode}): must be "subframe" or "optical-flow".`);
@@ -1083,6 +1134,11 @@ function summarizeAudioTrack(track: ExtractedAudioTrack | null): AudioTrackSumma
 }
 
 export interface ResolveAudioOptions {
+  /** The entry's HyperFrames project and variables, already read. */
+  project?: HyperframesProject | null;
+  variables?: HyperframesVariables;
+  /** How the page is opened, for a mix that has to ask its scripts. */
+  page?: { url: string; seekMode: string; width: number; height: number; fps: number };
   ffmpegPath?: string;
   tmpDir?: string;
   warnings?: string[];
@@ -1099,8 +1155,9 @@ function tryFindFfmpegForAudio(explicitPath?: string): string | null {
   }
 }
 
-function transcodeAudioFileToTrack(
-  absPath: string,
+function encodeAudioTrack(
+  inputArgs: string[],
+  what: string,
   durationSec: number,
   ffmpegBin: string,
   opts?: ResolveAudioOptions
@@ -1110,8 +1167,7 @@ function transcodeAudioFileToTrack(
   const tmpM4a = path.join(dir, `seek2mp4-audio-${process.pid}-${crypto.randomBytes(6).toString('hex')}.m4a`);
   const args = [
     '-nostdin', '-v', 'error', '-y',
-    '-i', absPath,
-    '-vn',
+    ...inputArgs,
     '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '160k',
     ...(Number.isFinite(durationSec) && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : []),
     '-movflags', '+faststart',
@@ -1123,18 +1179,105 @@ function transcodeAudioFileToTrack(
     try { fs.unlinkSync(tmpM4a); } catch {}
     const stderr = (err as { stderr?: Buffer | string })?.stderr;
     const detail = stderr ? String(stderr).trim() : (err instanceof Error ? err.message : String(err));
-    throw new Error(`Failed to transcode audio file "${absPath}" to AAC via ffmpeg: ${detail || 'unknown error'}`);
+    throw new Error(`Failed to transcode ${what} to AAC via ffmpeg: ${detail || 'unknown error'}`);
   }
   const track = extractMp4AudioTrack(tmpM4a, durationSec);
   if (!track) {
     try { fs.unlinkSync(tmpM4a); } catch {}
-    throw new Error(`Transcoded audio file "${absPath}" did not produce a supported AAC audio track.`);
+    throw new Error(`Transcoded ${what} did not produce a supported AAC audio track.`);
   }
   if (opts?.tmpDir || opts?.tempFiles) {
     opts.tempFiles?.push(tmpM4a);
   } else {
     try { fs.unlinkSync(tmpM4a); } catch {}
   }
+  return track;
+}
+
+/** The entry's path and text when it is a HyperFrames composition. */
+function readHyperframesEntry(entry: string, project?: HyperframesProject | null): { htmlPath: string; html: string } | null {
+  if (project) return project;
+  if (/^https?:\/\//i.test(entry)) return null;
+  try {
+    const htmlPath = /^file:\/\//i.test(entry) ? fileURLToPath(entry.split(/[?#]/)[0]) : path.resolve(entry);
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    return isHyperframesHtml(html) ? { htmlPath, html } : null;
+  } catch {
+    return null;
+  }
+}
+
+const MIXER_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Runs electron/hf-audio.cjs; returns the ffmpeg arguments that read its result. */
+function runHyperframesMixer(
+  plan: AudioPlan, totalSec: number, dir: string, ffmpeg: string, browser: boolean,
+  page: ResolveAudioOptions['page'], warn: (msg: string) => void
+): string[] {
+  const out = path.join(dir, 'mix.f32');
+  const job = path.join(dir, 'job.json');
+  fs.writeFileSync(job, JSON.stringify({ ...plan, totalSec, dir, out, ffmpeg, page }));
+  const script = path.join(electronDir(), 'hf-audio.cjs');
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // process.execPath is Electron itself when an Electron app renders with seek2mp4.
+  if (browser) delete env.ELECTRON_RUN_AS_NODE; else env.ELECTRON_RUN_AS_NODE = '1';
+  const r = spawnSync(
+    browser ? resolveElectronBinary() : process.execPath, [...(browser ? electronLaunchArgs(resolveBackend()) : []), script, job],
+    { encoding: 'utf8', windowsHide: true, env, timeout: MIXER_TIMEOUT_MS, stdio: ['ignore', 'ignore', 'pipe'], maxBuffer: 1 << 26 }
+  );
+  // Chromium writes to stderr too.
+  const said = String(r.stderr ?? '').split(/\r?\n/).filter((l) => l.startsWith('hf-audio: ')).map((l) => l.slice(10));
+  if (r.status !== 0) {
+    throw new Error(`The audio of this HyperFrames composition could not be mixed: ${said.pop() ?? r.error?.message ?? `the mixer exited with ${r.status ?? r.signal}`}`);
+  }
+  for (const line of said) warn(line);
+  return ['-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', out, '-map', '0:a:0'];
+}
+
+// The clips of a HyperFrames composition as one AAC track. undefined: it has none, so the plain
+// --audio auto scan applies.
+function mixHyperframesAudio(
+  htmlPath: string,
+  durationSec: number,
+  cache?: Map<string, ExtractedAudioTrack>,
+  opts?: ResolveAudioOptions
+): ExtractedAudioTrack | null | undefined {
+  const warn = (msg: string) => opts?.warnings?.push(`seek2mp4: warning — --audio auto: ${msg}`);
+  const planOpts = { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media };
+  const ff = tryFindFfmpegForAudio(opts?.ffmpegPath);
+  if (!ff) {
+    const assumed = planHyperframesAudio(htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), planOpts);
+    if (assumed.clips.length === 0) return undefined;
+    warn('mixing the audio clips of a HyperFrames composition needs ffmpeg (not found); output will have no audio.');
+    return null;
+  }
+  const probed = new Map<string, MediaInfo>();
+  const probe = (file: string): MediaInfo => {
+    if (!probed.has(file)) probed.set(file, probeMedia(ff, file));
+    return probed.get(file)!;
+  };
+  const plan = planHyperframesAudio(htmlPath, durationSec, probe, planOpts);
+  for (const w of plan.warnings) warn(w);
+  if (plan.clips.length === 0) return undefined;
+  const texts = opts?.project?.texts ?? [];
+  const mixer = mixerFor(plan, texts);
+  const key = `hyperframes|${durationSec}|` + JSON.stringify([plan.groups, plan.master, mixer === 'electron' ? [texts, opts?.variables] : 0, plan.clips.map((c) => {
+    if (/^https?:/i.test(c.file)) return [c];
+    const st = fs.statSync(c.file);
+    return [c, st.mtimeMs, st.size];
+  })]);
+  const cached = cache?.get(key);
+  if (cached) return cached;
+  const what = `the ${plan.clips.length} audio clips of "${htmlPath}"`;
+  const dir = mixer === 'ffmpeg' ? null : fs.mkdtempSync(path.join(opts?.tmpDir || os.tmpdir(), 'seek2mp4-mix-'));
+  let track: ExtractedAudioTrack;
+  try {
+    const input = dir ? runHyperframesMixer(plan, durationSec, dir, ff, mixer === 'electron', texts.some(scriptsVolume) ? opts?.page : undefined, warn) : mixArgs(plan, durationSec);
+    track = encodeAudioTrack(input, what, durationSec, ff, opts);
+  } finally {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* Chromium may still hold a file; the system's temp cleanup gets it */ } }
+  }
+  cache?.set(key, track);
   return track;
 }
 
@@ -1145,7 +1288,19 @@ export function resolveAudioTrackForEntry(
   cache?: Map<string, ExtractedAudioTrack>,
   opts?: ResolveAudioOptions
 ): ExtractedAudioTrack | null {
-  if (!audio || audio === 'none') return null;
+  if (audio === 'none') return null;
+  if (!audio) {
+    const hf = opts?.warnings ? readHyperframesEntry(entry, opts?.project) : null;
+    if (hf) {
+      const { clips } = planHyperframesAudio(hf.htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media });
+      // A <video> may have no sound of its own; only <audio> clips are certainly missed.
+      const count = clips.filter((c) => c.isAudio && c.volume > 0).length;
+      if (count > 0) {
+        opts!.warnings!.push(`seek2mp4: warning — this HyperFrames composition has ${count} audio clip${count === 1 ? '' : 's'}, and the output has no sound. Pass --audio auto to mix them, or --audio none to hide this warning.`);
+      }
+    }
+    return null;
+  }
   // Round 18 (A5): reuse extracted audio track in warm renderer when file mtime/size/duration are unchanged.
   const cacheKeyFor = (absPath: string): string | null => {
     if (!cache) return null;
@@ -1178,7 +1333,7 @@ export function resolveAudioTrackForEntry(
       };
     }
     try {
-      const transcoded = transcodeAudioFileToTrack(absPath, durationSec, ff, opts);
+      const transcoded = encodeAudioTrack(['-i', absPath, '-vn'], `audio file "${absPath}"`, durationSec, ff, opts);
       if (key && cache) cache.set(key, transcoded);
       return { track: transcoded };
     } catch (err) {
@@ -1186,6 +1341,10 @@ export function resolveAudioTrackForEntry(
     }
   };
   if (audio === 'auto') {
+    const hf = readHyperframesEntry(entry, opts?.project);
+    const mixed = hf ? mixHyperframesAudio(hf.htmlPath, durationSec, cache, opts) : undefined;
+    if (mixed !== undefined) return mixed;
+    if (hf && opts?.project?.baseUrl) return null; // its files were read: it has no sound
     let htmlPath: string | null = null;
     if (/^file:\/\//i.test(entry)) {
       try { htmlPath = fileURLToPath(entry); } catch { htmlPath = null; }
@@ -1257,7 +1416,7 @@ export function resolveAudioTrackForEntry(
   }
   const key = cacheKeyFor(abs);
   if (key && cache && cache.has(key)) return cache.get(key)!;
-  const transcoded = transcodeAudioFileToTrack(abs, durationSec, ff, opts);
+  const transcoded = encodeAudioTrack(['-i', abs, '-vn'], `audio file "${abs}"`, durationSec, ff, opts);
   if (key && cache) cache.set(key, transcoded);
   return transcoded;
 }
@@ -2000,23 +2159,29 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const audioWarnings: string[] = [];
+  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none' });
+  const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
+  const audioWarnings: string[] = [...composition.warnings];
   const audioTempFiles: string[] = [];
   const cleanupAudioTemps = () => {
+    composition.project?.dispose();
     for (const f of audioTempFiles) {
       try { fs.unlinkSync(f); } catch {}
     }
     audioTempFiles.length = 0;
   };
-  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
-    ffmpegPath: options.ffmpegPath,
-    warnings: audioWarnings,
-    tempFiles: audioTempFiles
-  });
   const outPath = path.resolve(options.output);
   const wantDetach = Boolean(options.detachShutdown) && process.env.SEEK2MP4_DETACH_EXIT !== '0';
 
   try {
+  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
+    ffmpegPath: options.ffmpegPath,
+    warnings: audioWarnings,
+    tempFiles: audioTempFiles,
+    project: composition.project,
+    variables: options.variables,
+    page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
+  });
   for (let attempt = 0; attempt < 2; attempt++) {
     const rc = resolveRuntimeConfig({
       ...options,
@@ -2075,7 +2240,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       try {
         poolResult = await runWorkerPool({
           electronBin, url, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
@@ -2115,6 +2280,12 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         } else if (writer) {
           muxRes = { muxer: 'direct-stream', ...writer.finish() };
         } else {
+          const lost = directStream?.mode === 'direct-file'
+            ? segments.findIndex((s, i) => !poolResult.directSegments[i] && !poolResult.avccSegments[i] && !fs.existsSync(s.outputPath) && !(s.rawH264Path && fs.existsSync(s.rawH264Path)))
+            : -1;
+          if (lost >= 0) {
+            throw new Error(`The GPU encoder returned no video for segment ${lost + 1} of ${segments.length}. The GPU may be overloaded: render again with fewer programs using it.`);
+          }
           muxRes = await muxOutput({
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
             width: options.width, height: options.height, fps: options.fps,
@@ -2186,6 +2357,8 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
     }
+    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables);
+    const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
     if (!canStreamFmp4(rc.encoder, rc.gpuCaps)) {
@@ -2206,7 +2379,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
@@ -2226,7 +2399,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, segments,
+          url, seekMode: seekWire, loadTimeout: options.loadTimeout, segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -2243,6 +2416,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         vtObservers: res.vtObservers,
         vtAudio: res.vtAudio,
         loadWarnings: res.loadWarnings,
+        audioWarnings: composition.warnings,
         workers: effectiveWorkers
       });
       for (const w of warnings) process.stderr.write(w + '\n');
@@ -2267,6 +2441,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
       throw err;
     } finally {
+      composition.project?.dispose();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   })();
@@ -2287,6 +2462,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
+  const initial = options.entry ? await prepareComposition(options.entry, options.seek, options.fps, options.variables, { media: false }) : null;
+  initial?.project?.dispose();
+  const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...initial, media: undefined, variables: options.variables });
+  // The wire names the font sheet, and one that differs from the warm page's makes the job load it again.
+  const jobWire = (job: Pick<RendererJobOptions, 'seek' | 'remotion' | 'allowStatic' | 'element' | 'click' | 'variables'>, composition: PreparedComposition): string => seekModeWire(
+    job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic,
+    { element: job.element ?? options.element, click: job.click ?? options.click }, { ...composition, variables: job.variables ?? options.variables }
+  );
   let rc = resolveRuntimeConfig(options);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
@@ -2298,7 +2481,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
@@ -2315,7 +2498,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       try {
         pool = await createPersistentPool({
           electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
@@ -2371,17 +2554,23 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
-      const audioWarnings: string[] = [];
-      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
-        ffmpegPath: options.ffmpegPath,
-        tmpDir: jobTmpDir,
-        warnings: audioWarnings
-      });
+      validateVariables(job.variables);
+      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none' });
+      const seekWire = jobWire(job, composition);
+      const audioWarnings: string[] = [...composition.warnings];
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
       let writer: SegmentWriter | null = null;
       try {
+      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
+        ffmpegPath: options.ffmpegPath,
+        tmpDir: jobTmpDir,
+        warnings: audioWarnings,
+        project: composition.project,
+        variables: job.variables ?? options.variables,
+        page: { url: jobUrl, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
+      });
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
           autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
@@ -2425,7 +2614,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           });
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
+          url: jobUrl, seekMode: seekWire, loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onAvccSegment: writer?.push,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
@@ -2488,6 +2677,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         throw err;
       } finally {
         fmp4Emitter?.dispose();
+        composition.project?.dispose();
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
       }
     },
@@ -2509,6 +2699,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
         }
         activeUrl = jobUrl;
+        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables);
+        const seekWire = jobWire(job, composition);
         const jobTmpDir = path.join(tmpDir, `stream-${++jobCounter}`);
         fs.mkdirSync(jobTmpDir, { recursive: true });
         try {
@@ -2532,7 +2724,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
+              url: jobUrl, seekMode: seekWire, loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -2548,6 +2740,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             vtObservers: res.vtObservers,
             vtAudio: res.vtAudio,
             loadWarnings: res.loadWarnings,
+            audioWarnings: composition.warnings,
             workers: usedWorkers
           });
           for (const w of warnings) process.stderr.write(w + '\n');
@@ -2572,6 +2765,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
           throw err;
         } finally {
+          composition.project?.dispose();
           try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
         }
       })();

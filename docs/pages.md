@@ -110,12 +110,28 @@ seek2mp4 drives the bundle the way `@remotion/renderer` does: it sets the render
 
 ### HyperFrames
 
-Render a composition's `index.html` directly. seek2mp4 does not load HyperFrames' runtime; it drives the composition itself:
+Render a project's `index.html` directly, whether it is one file or has scenes in `compositions/*.html`:
 
-- every paused GSAP timeline in `window.__timelines` is moved to `t` (seek2mp4 creates `window.__timelines` before the page script runs, as the runtime does);
-- each `.clip` with `data-start` / `data-duration` is visible only inside its window (times add up through ancestors with `data-start`).
+```sh
+seek2mp4 render my-video/index.html -o out.mp4 --width 1920 --height 1080 --fps 30 --duration 42 --audio auto
+```
 
-Checked against `hyperframes render` (0.10.46) on its scaffold with tweens and a second clip: every frame and clip boundary matches. Not covered: media clips (`<video>`/`<audio>` with `data-start`), HyperFrames variables, Lottie/three.js adapters and color grading. A page that loads HyperFrames' runtime itself (`window.__hf`) is driven through `__hf.seek`.
+seek2mp4 does not load HyperFrames' runtime. `electron/hyperframes.cjs` does its work with the same rules, and the parts whose numbers have to match exactly (clip windows, speed ramps, color grading, effects, audio effects) are HyperFrames' own code, built into `electron/vendor/`:
+
+- **Scene files.** Every `data-composition-src` host gets its scene's markup, CSS and scripts, nested scenes included. Scenes may share ids and class names: a scene's CSS, `document`, `window.__timelines` and `gsap` selectors only reach its own host. `../assets/x.png` counts from the scene file, `assets/x.png` from the project. Render the `index.html`; a scene file alone is refused.
+- **Time.** Each GSAP timeline in `window.__timelines` runs on the clock of its composition. `data-start` is a number or a reference (`"intro"`, `"intro + 0.5"`) and counts from the start of the composition the element is in. A timed parent that is not a composition adds nothing. An element with `data-start` is visible from there for `data-duration` seconds (or to `data-end`).
+- **Media.** `<video data-start>` is decoded frame-accurately and drawn in its own place, so text can lie over it; `data-media-start`, `data-playback-rate`, speed ramps and `loop` work. Media on other servers is downloaded once before the render.
+- **Sound.** `--audio auto` mixes every `<audio>` and unmuted `<video>` clip into one AAC track (needs ffmpeg): volume, fades, offsets, speed, `data-automation` lanes, `data-fx-chain` effects, `hf-audio-group`, effects on the root, and volume that a timeline or script changes. Without `--audio` the output is silent and seek2mp4 says so.
+- **Looks.** `data-color-grading`, `data-vfx-chain`, `data-motion-blur`, Studio's custom eases and position edits, and the shader transitions of `@hyperframes/shader-transitions`.
+- **Also driven:** CSS animations, Web Animations, Lottie (`lottie-web`, or players in `window.__hfLottie`), anime.js, and `hf-seek` listeners (three.js, WebGPU). `window.__hf.buildReady` promises are awaited before the first frame. Variables: `--variables '{"title":"Hi"}'` (or a JSON file), `data-composition-variables`, `data-variable-values`, `getVariables()`, `data-var-text`, `data-var-src`, and `var(--id)`.
+
+A missing scene file, a scene script that throws, a scene that registers no timeline within 5 s, a failed `buildReady` promise or a film in which nothing is ever drawn fails the render (`--allow-static` accepts the last one).
+
+**Fonts:** as in HyperFrames, web fonts that a composition names in its HTML files without an `@font-face` come from Google Fonts (not those that only a linked `.css` file names), and a font list that starts with a generic family (`sans-serif`, `system-ui`, `monospace`...) gets Inter in front. The names of those fonts, and characters the usual files lack, go to Google in the request; the files are kept, so later renders work offline. To avoid the request, declare the fonts with `@font-face` and a local file. A warning lists fonts that could not be found.
+
+**Different from HyperFrames:** the output is SDR H.264 also for HDR sources; there is no alpha (WebM, ProRes) or GIF output; speed ramps in the sound use another time stretch (ffmpeg's `atempo`), with the same timing and loudness; the noise blocks of a shader transition such as `glitch` can fall elsewhere; the `box-shadow` of a `<video>` is drawn.
+
+Checked on Windows (RTX 3060 Laptop GPU) against `hyperframes render` 0.10.60 on the same machine, with HyperFrames' own test projects and catalog: eleven template films, compared frame by frame at their own frame rate, have a lowest PSNR of 27-43 dB each and a median of 30-48 dB. The two lowest have a `<video>` with a `box-shadow`, which HyperFrames loses and seek2mp4 draws. Audio with volume lanes, effects, groups and scripted volume has the same timing, with a difference of -51 to -85 dB. Of the 213 catalog blocks, 209 render (not compared); three are scene files without an `index.html`, one lacks an image in the repository. A page that loads HyperFrames' runtime itself is driven through `__hf.seek`. If the page also defines `window.seek(t)`, it is called after the scenes are in place.
 
 ## Determinism
 
