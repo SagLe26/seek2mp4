@@ -297,18 +297,29 @@ describe('chromiumArgsFor', () => {
     assert.ok(!c.includes('--enable-gpu-rasterization'));
   });
 
-  it('runs WebGL on Metal with software compositing on the macOS CPU backend', () => {
-    const c = chromiumArgsFor({}, 'cpu', 'darwin');
-    assert.ok(c.includes('--use-angle=metal'));
-    assert.ok(c.includes('--disable-gpu-compositing'));
-    assert.ok(!c.includes('--use-angle=swiftshader-webgl'));
-    const prev = process.env.SEEK2MP4_CPU_WEBGL;
-    process.env.SEEK2MP4_CPU_WEBGL = 'swiftshader';
-    try {
-      assert.ok(chromiumArgsFor({}, 'cpu', 'darwin').includes('--use-angle=swiftshader-webgl'));
-    } finally {
-      if (prev === undefined) delete process.env.SEEK2MP4_CPU_WEBGL; else process.env.SEEK2MP4_CPU_WEBGL = prev;
+  it('composites on Metal for GPU capture on macOS; SEEK2MP4_MAC_GPU=0 keeps software compositing', () => {
+    const withEnv = (k, v, fn) => {
+      const prev = process.env[k];
+      process.env[k] = v;
+      try { return fn(); } finally { if (prev === undefined) delete process.env[k]; else process.env[k] = prev; }
+    };
+    const soft = withEnv('SEEK2MP4_MAC_GPU', '0', () => chromiumArgsFor({}, 'cpu', 'darwin'));
+    assert.ok(soft.includes('--use-angle=metal'));
+    assert.ok(soft.includes('--disable-gpu-compositing'));
+    assert.ok(!soft.includes('--use-angle=swiftshader-webgl'));
+    // GPU capture needs electron/mac-iosurface.node, which is not in the repository: it is built from
+    // native/mac-iosurface/iosurface.c (scripts/build-mac-iosurface.mjs). Without it, macOS keeps
+    // software compositing, so the worker never loads the addon.
+    const gpu = chromiumArgsFor({}, 'cpu', 'darwin');
+    assert.ok(gpu.includes('--use-angle=metal'));
+    if (fs.existsSync(path.join(root, 'electron', 'mac-iosurface.node'))) {
+      assert.ok(gpu.includes('--enable-gpu-rasterization'), 'the worker keys macOS GPU capture on this switch');
+      assert.ok(!gpu.includes('--disable-gpu-compositing'));
+    } else {
+      assert.deepEqual(gpu, soft, 'without the addon macOS keeps software compositing');
+      assert.ok(!gpu.includes('--enable-gpu-rasterization'), 'or the worker would try to load the missing addon');
     }
+    assert.ok(withEnv('SEEK2MP4_CPU_WEBGL', 'swiftshader', () => chromiumArgsFor({}, 'cpu', 'darwin')).includes('--use-angle=swiftshader-webgl'));
   });
 });
 
