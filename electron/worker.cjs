@@ -107,12 +107,31 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (!fn) return { ok: false, error: 'no handler' };
   return await fn(req);
 });
+const MAX_PAGE_REPLAYS = 3; // per segment, see capturePage()
+// SEEK2MP4_TEST_KILL_GPU=<idx>[,<idx>...] (tests only): the n-th time a page of this worker process
+// starts or resumes a segment, Chromium's GPU process is killed once the engine has subframe <idx>.
+// When Chromium's GPU process died in this worker process, within the last hour. After the third death
+// Chromium falls back to a mode without WebGL and shared textures, and pages draw something else.
+const MAX_GPU_DEATHS = 3;
+let gpuDeaths = [];
+app.on('child-process-gone', (_e, details) => {
+  if (!details || details.type !== 'GPU') return;
+  const now = performance.now();
+  gpuDeaths = gpuDeaths.filter((t) => now - t < 3600000);
+  gpuDeaths.push(now);
+});
+const testKillGpu = String(process.env.SEEK2MP4_TEST_KILL_GPU || '').split(',').filter(Boolean).map(Number);
 const testLoseFrames = String(process.env.SEEK2MP4_TEST_LOSE_FRAME || '').split(',').filter(Boolean); // tests only: preload.cjs
 // The seek mode of the page each source window is loading. preload.cjs reads it synchronously,
 // before page scripts run, to set up Remotion/HyperFrames host globals (page-hosts.cjs).
 const pageSeekModes = new Map();
-ipcMain.on('seek2mp4-page-config', (ev) => {
+// Which document each source window shows: a new number for every top-level page load.
+const pageLoads = new Map();
+let pageLoadCount = 0;
+ipcMain.on('seek2mp4-page-config', (ev, isTop) => {
+  if (isTop) pageLoads.set(ev.sender.id, ++pageLoadCount);
   ev.returnValue = {
+    loadId: pageLoads.get(ev.sender.id) || 0,
     seekMode: pageSeekModes.get(ev.sender.id) || null,
     compositeTransforms: cfg.compositeTransforms !== false,
     smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0',
@@ -412,7 +431,13 @@ async function runWorkerSlot(slotId) {
   let engineNext = { idx: 0, epoch: 0 };
   const noteAccepted = (id, epoch) => {
     if (epoch !== engineNext.epoch || id > engineNext.idx) engineNext = { idx: id, epoch };
+    if (killGpuAt && id >= killGpuAt) {
+      killGpuAt = 0;
+      const gpu = app.getAppMetrics().find((m) => m.type === 'GPU');
+      if (gpu) process.kill(gpu.pid, 'SIGKILL');
+    }
   };
+  let killGpuAt = 0; // tests only
   const sendRewind = (res) => {
     engineNext = { idx: res.rewindId - 1, epoch: res.epoch };
     wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, rewindFrame: res.rewindFrame, epoch: res.epoch });
@@ -717,8 +742,19 @@ async function runWorkerSlot(slotId) {
     }
   };
   ipcMain.on('seek2mp4-webgl-used', onWebglUsed);
-  const onContextLost = (ev, { webgl, tooMany }) => {
-    if (ev.sender !== wc || slotClosing || globalClosing) return;
+  const onContextLost = async (ev, { webgl, tooMany, loadId }) => {
+    const current = () => ev.sender === wc && !slotClosing && !globalClosing && loadId === pageLoads.get(wc.id);
+    if (!current()) return;
+    if (!tooMany) {
+      // With the GPU process gone the page is loaded again. Without that, nothing tells which frames
+      // were still good, so the render fails.
+      if (pageLostGpu()) return;
+      capturing = false;
+      for (let i = 0; i < 20; i++) {
+        await sleep(50);
+        if (!current() || pageLostGpu()) return;
+      }
+    }
     triggerFatal(tooMany
       ? 'The page opened more than 16 WebGL contexts, so Chromium dropped the oldest and its canvas would be blank in the video. Reuse contexts or release them.'
       : `Chromium lost the ${webgl ? 'WebGL' : '2D'} context of a canvas while rendering, so its content would be missing from the video. `
@@ -779,6 +815,28 @@ async function runWorkerSlot(slotId) {
 
   let pendingPaintReq = null;
   let sendChain = Promise.resolve();
+
+  // The GPU process died (a driver reset, a crash). Chromium starts another one and the page goes on,
+  // but every canvas is blank from then on. Painted frames come from that process, so none can arrive
+  // between its death and this event: all frames taken so far are good. Stop taking frames, load the
+  // page again and go on from the next one (capturePage).
+  let segReplays = 0;
+  let endPageRun = null; // makes the running capturePage() load the page again
+  let gpuLostLoad = -1;
+  const pageLostGpu = () => gpuLostLoad === pageLoads.get(wc.id);
+  const onChildGone = (_e, details) => {
+    if (!details || details.type !== 'GPU' || slotClosing || globalClosing || !nativeAcc || wc.isDestroyed()) return;
+    if (gpuDeaths.length >= MAX_GPU_DEATHS) {
+      capturing = false;
+      triggerFatal(`Chromium's GPU process died ${gpuDeaths.length} times (last: ${details.reason}), so it stopped using the GPU. `
+        + 'Check the graphics driver, or render again with fewer --workers.');
+      return;
+    }
+    if (segReplays >= MAX_PAGE_REPLAYS) return;
+    gpuLostLoad = pageLoads.get(wc.id) || 0;
+    if (endPageRun) endPageRun();
+  };
+  app.on('child-process-gone', onChildGone);
 
   // Shared-memory capture (CPU backend, Linux x64): see shm-frames.cjs.
   // (the marker needs 24 px of width)
@@ -1740,6 +1798,102 @@ async function runWorkerSlot(slotId) {
       await new Promise((r) => setTimeout(r, 15));
     }
   };
+  // Captures subframes `times` of the current page into the engine's open segment. Two things load the
+  // page again on the way; the engine and its encoder keep the frames they have:
+  // - Chromium drops a frame now and then on a busy machine. Pages with a stateless seek(t) go back to
+  //   it, but a page on the virtual clock cannot.
+  // - The GPU process died, and every canvas of the page is blank (onChildGone).
+  // The new page is stepped from the start of the segment to the first missing frame and goes on there.
+  const capturePage = async ({ times, sub: steps, frames, epoch, maxInFlight: depth, sharedMemory = false, canReuseFrame = false, lockstepFirstFrame = false }) => {
+    engineNext = { idx: 0, epoch };
+    segReplays = 0;
+    let useShm = false;
+    // Another worker may have taken over the end of the segment (onTruncateApply).
+    const framesLeft = () => (activeCoopChunk ? Math.min(frames, activeCoopChunk.actualLocalFrames) : frames);
+    const timesLeft = () => (framesLeft() < frames ? times.slice(0, framesLeft() * steps) : times);
+    const mustReplay = () => pageLostGpu() && segReplays < MAX_PAGE_REPLAYS && engineNext.idx < timesLeft().length;
+    const startCapture = async () => {
+      useShm = sharedMemory && await prepareShmCapture();
+      segSharedMemory = useShm;
+      capturing = true;
+      if (useShm) {
+        shmRead = { id: engineNext.idx, epoch: engineNext.epoch };
+        startShmCapture();
+      }
+    };
+    const runPage = () => {
+      const ended = new Promise((resolve) => {
+        endPageRun = () => {
+          if (!mustReplay()) return; // every frame is taken: the next segment loads the page again
+          capturing = false;
+          stopShmCapture();
+          if (!wc.isDestroyed()) wc.send('ctrl', { type: 'replay' });
+          resolve({ replay: true });
+        };
+      });
+      if (mustReplay()) return { replay: true };
+      return Promise.race([
+        wc.executeJavaScript(
+          'window.__runSegment(' + JSON.stringify({
+            times: timesLeft(),
+            startIdx: engineNext.idx,
+            canReplay: segReplays < MAX_PAGE_REPLAYS,
+            sub: steps,
+            frames: framesLeft(),
+            // One frame at a time after a second loss: a lost frame is then drawn again, never overtaken.
+            maxInFlight: segReplays > 1 ? 1 : (useShm ? Math.min(2, depth) : depth),
+            sharedFrames: useShm,
+            initialEpoch: engineNext.epoch,
+            nativeMode: Boolean(nativeAcc),
+            canReuseFrame,
+            lockstepFirstFrame
+          }) + ')'
+        ),
+        ended,
+        fatalPromise
+      ]);
+    };
+    const replayPage = async () => {
+      segReplays++;
+      capturing = false;
+      stopShmCapture();
+      rejectPendingTruncate();
+      await waitActiveTexturesDrained(500);
+      const workers = activeWorkers;
+      inSegment = false;
+      if (nativeAcc && typeof nativeAcc.closeNativeVideo === 'function') nativeAcc.closeNativeVideo();
+      await Promise.race([prepareSourcePage(currentUrl, currentSeekMode), fatalPromise]);
+      activeWorkers = workers;
+      inSegment = true;
+      await withFrameTimeout(resetCompositorForNextSegment(times[0]), 'segment reset');
+      await purgeAndWarmupAt(times[0]);
+      await Promise.race([
+        wc.executeJavaScript('window.__seek2mp4ReplayFrames(' + JSON.stringify(times.slice(0, engineNext.idx)) + ')'),
+        fatalPromise
+      ]);
+      pendingPaintReq = null;
+    };
+    try {
+      for (;;) {
+        if (mustReplay()) { await replayPage(); continue; }
+        await startCapture();
+        killGpuAt = testKillGpu.shift() || 0;
+        const stats = await runPage();
+        if (!stats || !stats.replay) return stats;
+        await replayPage();
+      }
+    } finally {
+      endPageRun = null;
+    }
+  };
+  // The page did not answer a request to end its segment earlier.
+  const rejectPendingTruncate = () => {
+    const meta = pendingTruncateMeta;
+    if (!meta) return;
+    pendingTruncateMeta = null;
+    emit({ type: 'truncate-ack', reqId: meta.reqId, segIndex: meta.segIndex, chunkId: meta.chunkId, accepted: false });
+  };
+
   const resetCompositorForNextSegment = async (t0) => {
     if (atlas) return resetCompositorInner(t0);
     const kicks = await resetCompositorWithKicks(t0);
@@ -2112,7 +2266,6 @@ async function runWorkerSlot(slotId) {
         await purgeAndWarmupAt(chunkTimes[0]);
       }
       pendingPaintReq = null;
-      capturing = true;
       segFrameMs = new Array(chunkFrames).fill(0);
       segDoneFrames = 0;
       segFrameStep = sub;
@@ -2120,19 +2273,7 @@ async function runWorkerSlot(slotId) {
       const tRun = performance.now();
       segPrevFrameTs = tRun;
       try {
-        await Promise.race([
-          wc.executeJavaScript(
-            'window.__runSegment(' + JSON.stringify({
-              times: chunkTimes,
-              sub,
-              frames: chunkFrames,
-              maxInFlight: segMaxInFlight,
-              initialEpoch: segEpoch,
-              nativeMode: true
-            }) + ')'
-          ),
-          fatalPromise
-        ]);
+        await capturePage({ times: chunkTimes, sub, frames: chunkFrames, epoch: segEpoch, maxInFlight: segMaxInFlight });
       } finally {
         capturing = false;
         inSegment = false;
@@ -2239,7 +2380,6 @@ async function runWorkerSlot(slotId) {
 
     const firstSegment = segSeq === 0;
     const isVtSegment = String(currentSeekDriver || '').startsWith('virtual-time');
-    engineNext = { idx: 0, epoch: segEpoch };
     if (runTimes.length > 0) {
       await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
     }
@@ -2262,17 +2402,6 @@ async function runWorkerSlot(slotId) {
       await acc.webContents.executeJavaScript('window.__startCapture()');
     }
     pendingPaintReq = null;
-    let useShm = false;
-    const startCapture = async () => {
-      useShm = segFrames > 0 && await prepareShmCapture();
-      segSharedMemory = useShm;
-      capturing = true;
-      if (useShm) {
-        shmRead = { id: engineNext.idx, epoch: engineNext.epoch };
-        startShmCapture();
-      }
-    };
-    await startCapture();
     segFrameMs = new Array(segFrames).fill(0);
     segDoneFrames = 0;
     segFrameStep = atlas ? atlas.steps : sub;
@@ -2280,54 +2409,17 @@ async function runWorkerSlot(slotId) {
     const tRun = performance.now();
     segPrevFrameTs = tRun;
     let streamStats;
-    let pageReplays = 0;
-    const runPage = () => Promise.race([
-      wc.executeJavaScript(
-        'window.__runSegment(' + JSON.stringify({
-          times: runTimes,
-          startIdx: engineNext.idx,
-          canReplay: pageReplays < 3,
-          sub: atlas ? atlas.steps : sub,
-          frames: segFrames,
-          // One frame at a time after a second loss: a lost frame is then drawn again, never overtaken.
-          maxInFlight: pageReplays > 1 ? 1 : (useShm ? Math.min(2, segMaxInFlight) : segMaxInFlight),
-          sharedFrames: useShm,
-          initialEpoch: engineNext.epoch,
-          nativeMode: Boolean(nativeAcc),
-          canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
-          lockstepFirstFrame: isVtSegment
-        }) + ')'
-      ),
-      fatalPromise
-    ]);
-    // Chromium drops a frame now and then on a busy machine. Pages with a stateless seek(t) go back to
-    // it, but a page on the virtual clock cannot: load it again, step it from the start of the segment
-    // to the lost frame, and go on from there. The engine and its encoder keep the frames they have.
-    const replayPage = async () => {
-      pageReplays++;
-      capturing = false;
-      stopShmCapture();
-      const workers = activeWorkers;
-      inSegment = false;
-      if (nativeAcc && typeof nativeAcc.closeNativeVideo === 'function') nativeAcc.closeNativeVideo();
-      await Promise.race([prepareSourcePage(currentUrl, currentSeekMode), fatalPromise]);
-      activeWorkers = workers;
-      inSegment = true;
-      await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
-      await purgeAndWarmupAt(runTimes[0]);
-      await Promise.race([
-        wc.executeJavaScript('window.__seek2mp4ReplayFrames(' + JSON.stringify(runTimes.slice(0, engineNext.idx)) + ')'),
-        fatalPromise
-      ]);
-      pendingPaintReq = null;
-      await startCapture();
-    };
     try {
-      streamStats = await runPage();
-      while (streamStats && streamStats.replay) {
-        await replayPage();
-        streamStats = await runPage();
-      }
+      streamStats = await capturePage({
+        times: runTimes,
+        sub: atlas ? atlas.steps : sub,
+        frames: segFrames,
+        epoch: segEpoch,
+        maxInFlight: segMaxInFlight,
+        sharedMemory: segFrames > 0,
+        canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
+        lockstepFirstFrame: isVtSegment
+      });
     } finally {
       capturing = false;
       inSegment = false;
@@ -2422,7 +2514,7 @@ async function runWorkerSlot(slotId) {
       captureGaps: fin.captureGaps || 0,
       markerDisagreements: fin.markerDisagreements || 0,
       compositorKicks: compositorKicks - kicksAtSegStart,
-      pageReplays,
+      pageReplays: segReplays,
       sharedMemory: segSharedMemory,
       syncsCreated: fin.syncsCreated || 0,
       syncsDeleted: fin.syncsDeleted || 0,
@@ -2477,6 +2569,7 @@ async function runWorkerSlot(slotId) {
   if (shmFrames) shmFrames.close();
   ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
   ipcMain.removeListener('seek2mp4-context-lost', onContextLost);
+  app.removeListener('child-process-gone', onChildGone);
   ipcMain.removeListener('seek2mp4-canvas-to-canvas', onCanvasToCanvas);
   ipcMain.removeListener('seek2mp4-sdft-text', onSdftText);
   ipcMain.removeListener('seek2mp4-canvas-text', onCanvasText);

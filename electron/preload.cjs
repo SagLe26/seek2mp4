@@ -80,7 +80,7 @@ if (typeof window !== 'undefined' && ipcRenderer) {
       if (tooMany && !canvas.isConnected) return;
       // A 2D canvas beyond Chromium's size limits reports a loss too; it never had any content.
       if (!isWebgl && (canvas.width > 65535 || canvas.height > 65535 || canvas.width * canvas.height > 16384 * 16384)) return;
-      try { ipcRenderer.send('seek2mp4-context-lost', { webgl: isWebgl, tooMany }); } catch {}
+      try { ipcRenderer.send('seek2mp4-context-lost', { webgl: isWebgl, tooMany, loadId: pageLoadId }); } catch {}
     });
   };
   for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
@@ -754,6 +754,10 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       skipNextRaf = false;
       lastAck = now;
       schedulePump();
+    } else if (msg.type === 'replay') {
+      finished = true;
+      cleanup();
+      resolve({ replay: true });
     } else if (msg.type === 'truncate') {
       const reqFrames = Math.floor(Number(msg.targetEndFrame) || 0);
       const curSent = busy ? (pendingSeek.idx + 1) : nextIdx;
@@ -883,6 +887,7 @@ let flushCompositeTransforms = null;
 // SEEK2MP4_TEST_LOSE_FRAME=<idx>[,<idx>...] (tests only): the n-th page load of a worker process sends
 // subframe <idx> of a segment without its marker once, as if Chromium had dropped it.
 let testLoseFrame = -1;
+let pageLoadId = 0; // from 'seek2mp4-page-config'
 // SEEK2MP4_TEST_SLOW_SEEK=<t seconds>:<ms> (tests only) delays the seek of the frame at time t by
 // ms of real time, so Blink runs rendering updates between that frame and the previous one.
 let testSlowSeek = null;
@@ -982,7 +987,8 @@ if (typeof window !== 'undefined') {
   // compositions expect from their own renderers (see page-hosts.cjs).
   if (ipcRenderer) {
     try {
-      const pageCfg = ipcRenderer.sendSync('seek2mp4-page-config');
+      const pageCfg = ipcRenderer.sendSync('seek2mp4-page-config', window === window.top);
+      pageLoadId = (pageCfg && pageCfg.loadId) || 0;
       const seekModeWire = typeof pageCfg === 'string' ? pageCfg : (pageCfg && pageCfg.seekMode);
       if (seekModeWire) require('./page-hosts.cjs').primePageHost(window, seekModeWire);
       if (pageCfg && typeof pageCfg === 'object' && pageCfg.compositeTransforms) {
