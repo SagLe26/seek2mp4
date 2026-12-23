@@ -31,6 +31,8 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 
 A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|fx-bridge|virtual-time`.
 
+A render also stops with an error when Chromium loses the WebGL or 2D context of a canvas (the GPU process or the driver restarted, or the page opened more than 16 WebGL contexts), because that canvas would be blank from then on. Contexts the page releases itself do not count. Canvases drawn inside a web worker are not watched.
+
 ### Player pages (`window.__fx`)
 
 Some pages are players: a `requestAnimationFrame` loop that only moves time while playing, with play/pause controls. Virtual time cannot drive them, since nothing plays during a render. A player can publish a bridge:

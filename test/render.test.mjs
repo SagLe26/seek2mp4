@@ -669,6 +669,33 @@ describe('seek2mp4 render integration', () => {
     }
   });
 
+  it('fails instead of writing blank canvases when Chromium loses a canvas context', async () => {
+    const page = (name, script) => {
+      const file = path.join(tmpDir, `context-${name}.html`);
+      fs.writeFileSync(file, `<!doctype html><body style="margin:0;background:#000"><canvas id="g" width="100" height="100"></canvas><canvas id="c" width="100" height="100"></canvas><script>
+        const g = document.getElementById('g'), c = document.getElementById('c'), gl = g.getContext('webgl'), c2d = c.getContext('2d');
+        const spare = () => { const x = document.createElement('canvas').getContext('webgl'); x.clear(16384); return x; };
+        const keep = [];
+        const draw = (t) => { gl.clearColor(1, t % 1, 0, 1); gl.clear(16384); c2d.fillStyle = 'rgb(0,' + Math.round(t * 200) + ',255)'; c2d.fillRect(0, 0, 100, 100); };
+        ${script}</script></body>`);
+      return { entry: file, output: path.join(tmpDir, `context-${name}.mp4`), width: W, height: H, fps: FPS, duration: 0.5, workers: 1 };
+    };
+    const lost = (name, script) => page(name, `let done; window.seek = (t) => { if (t > 0.2 && !done) { done = true; ${script} } draw(t); };`);
+    const cases = [
+      [lost('webgl', "g.dispatchEvent(new Event('webglcontextlost'));"), /lost the WebGL context/],
+      [lost('2d', "c.dispatchEvent(new Event('contextlost'));"), /lost the 2D context/],
+      [lost('many', 'for (let i = 0; i < 17; i++) keep.push(spare());'), /more than 16 WebGL contexts/]
+    ];
+    for (const [options, message] of cases) {
+      await assert.rejects(render(options), message);
+      assert.ok(!fs.existsSync(options.output), 'no video is left behind');
+    }
+    // Not a loss: contexts the page releases itself, and 2D canvases too large for Chromium.
+    const fine = page('fine', `for (const [w, h] of [[0, 0], [100000, 10], [70000, 70000], [16385, 16384]]) { const x = document.createElement('canvas'); x.width = w; x.height = h; const o = x.getContext('2d'); o.fillRect(0, 0, 5, 5); keep.push(o); }
+      for (let i = 0; i < 3; i++) spare().getExtension('WEBGL_lose_context').loseContext(); window.seek = draw;`);
+    assert.equal((await render(fine)).frames, 15);
+  });
+
   it('drives a Remotion bundle with the render protocol: composition choice, props, delayRender', async () => {
     // Two compositions and none chosen: a clear error instead of rendering the Studio UI.
     await assert.rejects(
