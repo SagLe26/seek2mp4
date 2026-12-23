@@ -2541,6 +2541,15 @@ describe('round 42: <video> source redirect into Canvas 2D, WebGL, hidden/JS vid
     await render({ entry: fixUrl('r42-video-vt.html', '?src=r42-clip-30fps.mp4'), output: v2, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 2 });
     assert.equal(sha256File(v1), sha256File(v2), 'VT drawImage must be byte-identical w1 == w2');
     assertMatchesRefAt3Times(v1, clip30, 30, 60, 'VT 2D drawImage 30in60');
+    // A frame Chromium drops makes the worker load the page, and its <video>, again.
+    const vLost = path.join(tmpDir, 'r42-vt-lost.mp4');
+    process.env.SEEK2MP4_TEST_LOSE_FRAME = '37';
+    try {
+      await render({ entry: fixUrl('r42-video-vt.html', '?src=r42-clip-30fps.mp4'), output: vLost, width: 640, height: 360, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+    } finally {
+      delete process.env.SEEK2MP4_TEST_LOSE_FRAME;
+    }
+    assert.equal(sha256File(vLost), sha256File(v1), 'a lost frame must not change a VT <video> page');
 
     const vg1 = path.join(tmpDir, 'r42-vt-gl-w1.mp4');
     const vg2 = path.join(tmpDir, 'r42-vt-gl-w2.mp4');

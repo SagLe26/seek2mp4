@@ -107,6 +107,7 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (!fn) return { ok: false, error: 'no handler' };
   return await fn(req);
 });
+const testLoseFrames = String(process.env.SEEK2MP4_TEST_LOSE_FRAME || '').split(',').filter(Boolean); // tests only: preload.cjs
 // The seek mode of the page each source window is loading. preload.cjs reads it synchronously,
 // before page scripts run, to set up Remotion/HyperFrames host globals (page-hosts.cjs).
 const pageSeekModes = new Map();
@@ -115,7 +116,8 @@ ipcMain.on('seek2mp4-page-config', (ev) => {
     seekMode: pageSeekModes.get(ev.sender.id) || null,
     compositeTransforms: cfg.compositeTransforms !== false,
     smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0',
-    testSlowSeek: process.env.SEEK2MP4_TEST_SLOW_SEEK || null
+    testSlowSeek: process.env.SEEK2MP4_TEST_SLOW_SEEK || null,
+    testLoseFrame: testLoseFrames.shift() || null
   };
 });
 // On-demand OSR idle pump handlers keyed by webContents.id so sendSync never deadlocks
@@ -406,7 +408,17 @@ async function runWorkerSlot(slotId) {
   // Acks a frame the native engine took. While overlapping ffmpeg processes (QuickSync) the ack waits
   // for room in the read-back queue (native-acc whenBacklogRoom), so capture cannot run unboundedly
   // ahead of the encoder.
+  // The subframe the engine takes next and its epoch: where a page loaded again after a lost frame goes on.
+  let engineNext = { idx: 0, epoch: 0 };
+  const noteAccepted = (id, epoch) => {
+    if (epoch !== engineNext.epoch || id > engineNext.idx) engineNext = { idx: id, epoch };
+  };
+  const sendRewind = (res) => {
+    engineNext = { idx: res.rewindId - 1, epoch: res.epoch };
+    wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, rewindFrame: res.rewindFrame, epoch: res.epoch });
+  };
   const sendNativeAck = (res) => {
+    noteAccepted(res.id, res.epoch);
     const send = () => {
       if (slotClosing || globalClosing || wc.isDestroyed()) return;
       recordFrameAck(res.id);
@@ -864,6 +876,7 @@ async function runWorkerSlot(slotId) {
         // so 'paint' events take over without losing a frame.
         if (sawAnimatedImage) stopShmCapture();
         else if (shmWaiter && res.id >= shmWaiter.id) releaseShmWaiter(true);
+        noteAccepted(res.id, res.epoch);
         recordFrameAck(res.id);
         wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
         const now = performance.now();
@@ -948,7 +961,7 @@ async function runWorkerSlot(slotId) {
           sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
-          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+          sendRewind(res);
         }
       }
     };
@@ -988,7 +1001,7 @@ async function runWorkerSlot(slotId) {
           sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
-          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+          sendRewind(res);
         }
       }
       return;
@@ -1507,7 +1520,7 @@ async function runWorkerSlot(slotId) {
           sendNativeAck(res);
         } else if (res.status === 'rewind') {
           pendingPaintReq = null;
-          wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
+          sendRewind(res);
         }
       }
     });
@@ -1566,13 +1579,14 @@ async function runWorkerSlot(slotId) {
       if (ev.sender !== accWc) return;
       if (!m || slotClosing || globalClosing || wc.isDestroyed()) return;
       if (m.status === 'ok') {
+        noteAccepted(m.id, m.epoch);
         recordFrameAck(m.id);
         wc.send('ctrl', { type: 'ack', id: m.id, epoch: m.epoch, done: m.done });
       } else if (m.status === 'copied') {
         wc.send('ctrl', { type: 'copied', id: m.id, epoch: m.epoch });
       } else if (m.status === 'rewind') {
         pendingPaintReq = null;
-        wc.send('ctrl', { type: 'rewind', rewindId: m.rewindId, rewindFrame: m.rewindFrame, epoch: m.epoch });
+        sendRewind(m);
       }
     });
 
@@ -2225,6 +2239,7 @@ async function runWorkerSlot(slotId) {
 
     const firstSegment = segSeq === 0;
     const isVtSegment = String(currentSeekDriver || '').startsWith('virtual-time');
+    engineNext = { idx: 0, epoch: segEpoch };
     if (runTimes.length > 0) {
       await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
     }
@@ -2247,13 +2262,17 @@ async function runWorkerSlot(slotId) {
       await acc.webContents.executeJavaScript('window.__startCapture()');
     }
     pendingPaintReq = null;
-    const useShm = segFrames > 0 && await prepareShmCapture();
-    segSharedMemory = useShm;
-    capturing = true;
-    if (useShm) {
-      shmRead = { id: 0, epoch: segEpoch };
-      startShmCapture();
-    }
+    let useShm = false;
+    const startCapture = async () => {
+      useShm = segFrames > 0 && await prepareShmCapture();
+      segSharedMemory = useShm;
+      capturing = true;
+      if (useShm) {
+        shmRead = { id: engineNext.idx, epoch: engineNext.epoch };
+        startShmCapture();
+      }
+    };
+    await startCapture();
     segFrameMs = new Array(segFrames).fill(0);
     segDoneFrames = 0;
     segFrameStep = atlas ? atlas.steps : sub;
@@ -2261,23 +2280,54 @@ async function runWorkerSlot(slotId) {
     const tRun = performance.now();
     segPrevFrameTs = tRun;
     let streamStats;
-    try {
-      streamStats = await Promise.race([
-        wc.executeJavaScript(
-          'window.__runSegment(' + JSON.stringify({
-            times: runTimes,
-            sub: atlas ? atlas.steps : sub,
-            frames: segFrames,
-            maxInFlight: useShm ? Math.min(2, segMaxInFlight) : segMaxInFlight,
-            sharedFrames: useShm,
-            initialEpoch: segEpoch,
-            nativeMode: Boolean(nativeAcc),
-            canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
-            lockstepFirstFrame: isVtSegment
-          }) + ')'
-        ),
+    let pageReplays = 0;
+    const runPage = () => Promise.race([
+      wc.executeJavaScript(
+        'window.__runSegment(' + JSON.stringify({
+          times: runTimes,
+          startIdx: engineNext.idx,
+          canReplay: pageReplays < 3,
+          sub: atlas ? atlas.steps : sub,
+          frames: segFrames,
+          // One frame at a time after a second loss: a lost frame is then drawn again, never overtaken.
+          maxInFlight: pageReplays > 1 ? 1 : (useShm ? Math.min(2, segMaxInFlight) : segMaxInFlight),
+          sharedFrames: useShm,
+          initialEpoch: engineNext.epoch,
+          nativeMode: Boolean(nativeAcc),
+          canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
+          lockstepFirstFrame: isVtSegment
+        }) + ')'
+      ),
+      fatalPromise
+    ]);
+    // Chromium drops a frame now and then on a busy machine. Pages with a stateless seek(t) go back to
+    // it, but a page on the virtual clock cannot: load it again, step it from the start of the segment
+    // to the lost frame, and go on from there. The engine and its encoder keep the frames they have.
+    const replayPage = async () => {
+      pageReplays++;
+      capturing = false;
+      stopShmCapture();
+      const workers = activeWorkers;
+      inSegment = false;
+      if (nativeAcc && typeof nativeAcc.closeNativeVideo === 'function') nativeAcc.closeNativeVideo();
+      await Promise.race([prepareSourcePage(currentUrl, currentSeekMode), fatalPromise]);
+      activeWorkers = workers;
+      inSegment = true;
+      await withFrameTimeout(resetCompositorForNextSegment(runTimes[0]), 'segment reset');
+      await purgeAndWarmupAt(runTimes[0]);
+      await Promise.race([
+        wc.executeJavaScript('window.__seek2mp4ReplayFrames(' + JSON.stringify(runTimes.slice(0, engineNext.idx)) + ')'),
         fatalPromise
       ]);
+      pendingPaintReq = null;
+      await startCapture();
+    };
+    try {
+      streamStats = await runPage();
+      while (streamStats && streamStats.replay) {
+        await replayPage();
+        streamStats = await runPage();
+      }
     } finally {
       capturing = false;
       inSegment = false;
@@ -2372,6 +2422,7 @@ async function runWorkerSlot(slotId) {
       captureGaps: fin.captureGaps || 0,
       markerDisagreements: fin.markerDisagreements || 0,
       compositorKicks: compositorKicks - kicksAtSegStart,
+      pageReplays,
       sharedMemory: segSharedMemory,
       syncsCreated: fin.syncsCreated || 0,
       syncsDeleted: fin.syncsDeleted || 0,

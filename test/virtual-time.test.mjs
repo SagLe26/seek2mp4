@@ -149,6 +149,36 @@ test('virtual-time: warm renderer re-renders the same page from t=0 (no rewind e
   assert.equal(sha256(warm2), sha256(cold), 'second warm render of the same page must match cold');
 });
 
+test('virtual-time: a frame Chromium drops is rendered again, byte-identically, instead of failing', async () => {
+  // SEEK2MP4_TEST_LOSE_FRAME hides one frame from the engine per page load, so the engine asks for it
+  // when the page has already stepped past it. "37,80" also loses one after the page was reloaded.
+  const opts = { width: 640, height: 360, fps: 60, duration: 2 };
+  for (const [name, subframes, lose, workers] of [
+    ['g-canvas-particles', 1, '37', 1],
+    ['g-canvas-particles', 4, '37', 1],
+    ['h-css-toggle', 1, '37,80', 1],
+    ['h-css-toggle', 1, '20', 2]
+  ]) {
+    const entry = path.join(fixturesDir, `${name}.html`);
+    const plain = path.join(tmpDir, 'lost-plain.mp4');
+    const lost = path.join(tmpDir, 'lost.mp4');
+    const label = `${name} sub=${subframes} lose=${lose} w=${workers}`;
+    await render({ entry, output: plain, ...opts, subframes, workers });
+    process.env.SEEK2MP4_TEST_LOSE_FRAME = lose;
+    let res;
+    try {
+      res = await render({ entry, output: lost, ...opts, subframes, workers });
+    } finally {
+      delete process.env.SEEK2MP4_TEST_LOSE_FRAME;
+    }
+    // Shared-memory capture (Linux) never overtakes a frame; there the page just draws it again.
+    if (!res.segmentStats.some((s) => s.sharedMemory) && process.platform === 'win32') {
+      assert.ok(res.segmentStats.some((s) => s.pageReplays > 0), `${label}: the page must have been replayed`);
+    }
+    assert.equal(sha256(lost), sha256(plain), `${label}: a lost frame must not change the video`);
+  }
+});
+
 test('virtual-time: deferred Canvas 2D fillStyle/strokeStyle during fast-forward is semantically invisible', async () => {
   const pagePath = path.join(tmpDir, 'c2d-deferred-style-semantics.html');
   fs.writeFileSync(pagePath, `<!doctype html><html><head><style>

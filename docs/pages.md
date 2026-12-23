@@ -88,7 +88,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 
 - Parallel workers fast-forward from `t = 0` to their segment start `t0`. Terminal 2D/WebGL draws are skipped during fast-forward (~10–15 ms per second of skipped video); pixel read-back (`getImageData`, `readPixels`, `toDataURL`, `toBlob`), canvas-to-canvas draws, non-null WebGL framebuffers, or trail canvases that never clear automatically disable draw-skipping for correctness.
 - `Date.now()` returns integer milliseconds; with `--subframes > 1`, sub-millisecond steps may share an integer `Date.now()` value.
-- Stateful virtual-time pages cannot rewind; out-of-order rewinds fail loudly rather than rendering stale state.
+- Stateful virtual-time pages cannot rewind. When Chromium drops a frame the page has already stepped past (it happens on a busy machine), the worker loads the page again, steps it from the start of the segment to that frame and goes on; the video is byte-identical. `pageReplays` in `segmentStats` counts it. After the second loss in one segment the page runs one frame at a time.
 
 **Fail-loud and `--allow-static`:**
 - Uncaught JS errors and unhandled promise rejections are captured from line 1. If a page throws before starting any animation, render fails immediately (< 2 s) with the error message and source location.

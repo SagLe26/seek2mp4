@@ -388,8 +388,10 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   }
 
   let targetCount = times.length;
-  let nextIdx = 0;
-  let ackedIdx = 0;
+  // Not 0 when the worker loaded the page again after a lost frame: the engine holds the frames before it.
+  const startIdx = Math.max(0, Number(segCfg.startIdx) || 0);
+  let nextIdx = startIdx;
+  let ackedIdx = startIdx;
   const ctrl = createRunAheadController({
     maxInFlight,
     initialEpoch: segCfg.initialEpoch,
@@ -492,7 +494,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const setMarker = (idx) => {
-    const raw = ((ctrl.epoch & 0xf) << 20) | ((idx + 1) & 0xfffff);
+    let raw = ((ctrl.epoch & 0xf) << 20) | ((idx + 1) & 0xfffff);
+    if (idx === testLoseFrame) { testLoseFrame = -1; raw = 0; }
     const rgb = (v) => 'rgb(' + (v & 255) + ',' + ((v >> 8) & 255) + ',' + ((v >> 16) & 255) + ')';
     window.__mk.style.background = rgb(raw);
     // The inverted copy that isFrameMarker (shm-frames.cjs) checks, 16 px to the right.
@@ -604,11 +607,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         schedulePump();
       }, (err) => {
         busy = false;
-        if (!finished) {
-          finished = true;
-          cleanup();
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
+        if (!finished) failSeek(err);
       });
       return false;
     }
@@ -633,9 +632,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
             ensureRaf();
           }
         } catch (err) {
-          finished = true;
-          cleanup();
-          reject(err instanceof Error ? err : new Error(String(err)));
+          failSeek(err);
         }
       }
     };
@@ -643,6 +640,15 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       postCommitPending = false;
       ensureRaf();
     }
+  };
+
+  // Chromium dropped a frame and the page has already stepped past it. A page on the virtual clock
+  // cannot go back, so the worker loads it again and steps it to the lost frame.
+  const failSeek = (err) => {
+    finished = true;
+    cleanup();
+    if (segCfg.canReplay && err && err.code === 'VT_REWIND') resolve({ replay: true });
+    else reject(err instanceof Error ? err : new Error(String(err)));
   };
 
   const cleanup = () => {
@@ -827,9 +833,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
           if (canReuseFrame && !inRaf && !isBusy() && !lastWasReuse) ensureRaf();
         }
       } catch (err) {
-        finished = true;
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        failSeek(err);
         return;
       }
     } else if (inRaf) {
@@ -841,7 +845,44 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   schedulePump();
 });
 
+// Steps a freshly loaded page through the frames the engine already has, one per rendering update as in
+// the capture loop but without a marker, so none of them is encoded twice.
+const replayFramesImpl = async (times) => {
+  if (window.__mk) window.__mk.style.background = 'rgb(0,0,0)';
+  let lastStep = nativePerfNow();
+  let watchdog = null;
+  const stuck = new Promise((_, reject) => {
+    watchdog = nativeSetInterval(() => {
+      if (nativePerfNow() - lastStep > 30000) reject(new Error('seek2mp4: the page stopped responding while it was replayed after a lost frame'));
+    }, 1000);
+  });
+  const run = async () => {
+    for (const t of times) {
+      await new Promise((resolve, reject) => nativeRAF(() => {
+        const done = () => {
+          if (flushCompositeTransforms) flushCompositeTransforms();
+          resolve();
+        };
+        try {
+          const res = window.seek(t);
+          if (res && typeof res.then === 'function') res.then(done, reject);
+          else done();
+        } catch (err) { reject(err); }
+      }));
+      lastStep = nativePerfNow();
+    }
+  };
+  try {
+    await Promise.race([run(), stuck]);
+  } finally {
+    nativeClearInterval(watchdog);
+  }
+};
+
 let flushCompositeTransforms = null;
+// SEEK2MP4_TEST_LOSE_FRAME=<idx>[,<idx>...] (tests only): the n-th page load of a worker process sends
+// subframe <idx> of a segment without its marker once, as if Chromium had dropped it.
+let testLoseFrame = -1;
 // SEEK2MP4_TEST_SLOW_SEEK=<t seconds>:<ms> (tests only) delays the seek of the frame at time t by
 // ms of real time, so Blink runs rendering updates between that frame and the previous one.
 let testSlowSeek = null;
@@ -956,12 +997,16 @@ if (typeof window !== 'undefined') {
         const [t, ms] = String(pageCfg.testSlowSeek).split(':').map(Number);
         if (Number.isFinite(t) && ms > 0) testSlowSeek = { t, ms };
       }
+      if (window === window.top && pageCfg && typeof pageCfg === 'object' && pageCfg.testLoseFrame) {
+        testLoseFrame = Number(pageCfg.testLoseFrame);
+      }
     } catch {}
   }
   // Atlas mode also runs this preload in every iframe (for the seek adapters); only the top
   // frame drives the capture loop.
   if (window === window.top) {
     window.__runSegment = runSegmentImpl;
+    window.__seek2mp4ReplayFrames = replayFramesImpl;
     window.__seek2mp4StopIdlePump = () => {
       if (idleFastPath) idleFastPath.stopPump();
     };

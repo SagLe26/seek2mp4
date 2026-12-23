@@ -1931,10 +1931,12 @@ function install(win) {
     const stepFps = (Number(fps) || 60) * Math.max(1, Number(subframes) || 1);
     const targetFrame = Math.max(0, Math.round((Number(tSec) || 0) * stepFps));
     if (targetFrame < lastSteppedFrame) {
-      return Promise.reject(new Error(
+      const err = new Error(
         `Virtual-time mode cannot rewind from step ${lastSteppedFrame} to ${targetFrame} `
         + `(t=${Number(tSec).toFixed(4)}s). Stateful pages must render monotonically forward.`
-      ));
+      );
+      err.code = 'VT_REWIND'; // the capture loop answers it by loading the page again (preload.cjs)
+      return Promise.reject(err);
     }
     if (targetFrame === lastSteppedFrame) return undefined;
 

@@ -36,6 +36,8 @@ export interface SegmentStats {
   markerDisagreements: number;
   /** Times the worker resized its window to restart a page compositor that stopped producing frames. */
   compositorKicks: number;
+  /** Times a page on the virtual clock was loaded again and stepped to a frame Chromium had dropped. */
+  pageReplays: number;
   /**
    * Linux x64 CPU backend: every frame of the segment was read straight from Chromium's shared memory.
    * False when the worker used Electron's 'paint' events instead (same bytes, more CPU).
@@ -1511,6 +1513,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             staleCaptures: num(ev.rejectedStale),
             markerDisagreements: num(ev.markerDisagreements),
             compositorKicks: num(ev.compositorKicks),
+            pageReplays: num(ev.pageReplays),
             sharedMemory: ev.sharedMemory === true,
             runMs: num(ev.runMs),
             seekAvgMs: num(ev.seekAvgMs),

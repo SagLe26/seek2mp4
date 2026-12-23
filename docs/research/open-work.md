@@ -25,7 +25,6 @@
 | Chia segment theo vị trí keyframe của video nguồn | `auto` chia đều (vòng 18) làm `motion-reel` chậm 32 ms vì cắt giữa GOP; cần cắt gần điểm chia đều nhưng ngay sau keyframe | ~2–5% trên trang có video |
 | Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
 | HyperFrames: xuất HDR, alpha (WebM/ProRes) và GIF | Project nhiều file, media, âm thanh, hiệu ứng, transition và font đã chạy (`docs/pages.md`, "HyperFrames") | Tương thích |
-| Trang đồng hồ ảo thỉnh thoảng dừng với `cannot rewind from step N to M` khi máy bận | Chromium bỏ mất khung khi có nhiều khung đang chờ, engine đòi chụp lại, mà đồng hồ ảo không lùi được. CI macOS dính ngày 22 và 23/12 (`816dc71`, `7418d23`), Windows dính 1 lần khi chạy hai bộ test cùng lúc. Báo lỗi rõ, không ra hình sai | Render lại segment đó từ đầu trang, hoặc chỉ giữ 1 khung đang chờ sau lần mất khung đầu tiên. Đo: lặp render `g-canvas-particles.html` lúc máy bận, đếm số lần lỗi |
 | Render lại đoạn hỏng khi mất context canvas | Giờ render dừng và báo lỗi (`seek2mp4-context-lost` trong `electron/preload.cjs`), chưa tự render lại segment đó. Canvas trong worker của trang chưa được theo dõi | Máy có GPU chập chờn (Mac ảo, vòng 63) không phải chạy lại tay |
 | Chạy `bench/mac-probe.mjs` trên Mac thật ([macos.md](macos.md)) | Mọi số của r62, r63 là của máy ảo | Quyết định số worker, `--encoder vt`, `prio_speed` |
 | Số worker tự động trên macOS | Tự động mở 5 trên 6 nhân ảo; 2 worker nhanh hơn ở cả bốn trang (vòng 63) | 1,1–2,0× trên máy ảo; Mac thật chưa biết |
