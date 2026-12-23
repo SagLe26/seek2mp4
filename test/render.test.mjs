@@ -277,8 +277,8 @@ before(() => {
 
   // A stand-in for a Remotion bundle (npx remotion bundle): the same index.html markers and window
   // protocol as Remotion 4 (bundle modes, compositions, calculateMetadata, delayRender via
-  // remotion_renderReady, remotion_setFrame(frame, composition, attempt) applied one animation
-  // frame later). Without the render globals it boots "Studio" (magenta) like a real bundle.
+  // remotion_renderReady, remotion_setFrame(frame, composition, attempt)). Like React in a real
+  // bundle, it commits a frame a few ms after Remotion released it and reports that to the DevTools hook. Without the render globals it boots "Studio" (magenta) like a real bundle.
   remotionBundleHtml = path.join(tmpDir, 'remotion-bundle', 'index.html');
   fs.mkdirSync(path.dirname(remotionBundleHtml), { recursive: true });
   fs.writeFileSync(remotionBundleHtml, `<!doctype html>
@@ -294,6 +294,8 @@ before(() => {
   const delayRender = () => { handles++; window.remotion_renderReady = false; return handles; };
   const continueRender = () => { if (--handles === 0) window.remotion_renderReady = true; };
   window.remotion_renderReady = true;
+  const reactRoot = { pendingLanes: 0 };
+  const commit = () => { reactRoot.pendingLanes = 0; window.__REACT_DEVTOOLS_GLOBAL_HOOK__.onCommitFiberRoot(1, reactRoot); };
   const comps = {
     Swatch: { width: ${W}, height: ${H}, fps: 30, durationInFrames: 30, defaultProps: { base: 0 } },
     Other: { width: 640, height: 360, fps: 30, durationInFrames: 30, defaultProps: {} }
@@ -316,10 +318,15 @@ before(() => {
           container.style.background = 'rgb(' + (((i * 3) % 240) + 8) + ',' + (((i * 7) % 240) + 8) + ',' + (240 - ((i * 2) % 220)) + ')';
         };
         paint(0);
+        commit();
         window.remotion_setFrame = (f, comp, attempt) => {
           if (comp !== m.compositionName || attempt !== 1) throw new Error('bad setFrame args');
           const id = delayRender();
-          requestAnimationFrame(() => { paint(f); continueRender(id); });
+          reactRoot.pendingLanes = 32;
+          requestAnimationFrame(() => {
+            continueRender(id);
+            setTimeout(() => { paint(f); commit(); }, 4);
+          });
         };
       }
       requestAnimationFrame(() => continueRender(h));
@@ -714,7 +721,7 @@ describe('seek2mp4 render integration', () => {
     });
     assert.equal(res.frames, 60);
     const decoded = decodeRgbFrames(out, W, H);
-    for (const i of [0, 1, 2, 31, 59]) {
+    for (let i = 0; i < 60; i++) {
       const c = Math.floor(i / 2) + 5;
       const [r, g, b] = sampleCenterRgb(decoded.buf, i, W, H);
       assert.ok(Math.abs(r - (((c * 3) % 240) + 8)) <= 4 && Math.abs(g - (((c * 7) % 240) + 8)) <= 4
