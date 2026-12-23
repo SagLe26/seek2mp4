@@ -11,7 +11,7 @@ Trang này trả lời hai câu: đã thử những gì, và kết quả ra sao.
 
 **Hiện trạng (12/2026).** Mỗi frame đi qua hai nửa. Nửa ống dẫn (texture → encoder → MP4) đã sát trần NVENC trên trang nhẹ. Nửa Chromium (JS, layout, raster) là nút thắt trên trang nặng. Máy không có NVIDIA thì bị chặn bởi CPU. "Sát trần" chỉ đúng với máy và cài đặt đã đo: đã nhiều lần kết luận "hết mức" rồi vòng sau lại nhanh hơn (r00, r14, r50, r52).
 
-r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r54 trên RTX 5060, r56–r58 trên Intel HD 630; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
+r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
 
 ## Đã thử gì, theo chủ đề
 
@@ -160,6 +160,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r5
 | [r52](research/rounds/r52.md) 📏 | Đo theo tầng: VM 4 nhân, Colab CPU, T4 | 52 ms CPU/frame: x264 20, Electron 19. ⚠️ "Hết overhead gỡ được" là sai, xem r61 | 1.1k |
 | [r53](research/rounds/r53.md) 🔧 | `bench` chuẩn trên Linux và Colab; bench chọn sai số worker | reel 15 s: VM 21,9 s, Colab CPU 127 s, T4 84 s | 0.8k |
 | [r61](research/rounds/r61.md) ✅ | Linux x64: đọc thẳng shared memory của Chromium; x264 và chia đoạn mới | `dom-motion` 6 s 5,19 → 3,72 s; blur 8 nhanh hơn 1,45×; sửa `showModal()` | 3.0k |
+| [r62](research/rounds/r62.md) 📏 | macOS trên máy ảo Apple Silicon: capture Metal, `--encoder vt`, lần chờ decode 15 s | `dom-motion` 6 s 1,84 s (Playwright 1 trình duyệt PNG 48,55 s); `--encoder vt` không chạy được trên máy ảo (OSStatus -12903) | 1.0k |
 
 - **Đã bác bỏ:** chỉnh malloc, chỉ lấy vùng dirty, `getBitmap()`, `crop()`, tắt lookahead của x264 (r50); huge page, `hwupload_cuda`, x264 1 luồng (r51); ffmpeg tốn ẩn, CRC32 làm chậm, tách layer grain (r52); phải vá Electron mới bỏ được 2 bản copy, chạy lockstep, đổi nhịp paint, quá 3 worker trên 4 vCPU (r61). [Bằng chứng](research/refuted.md#cpu-linux-macos-colab)
 - **Còn mở:** đo lại Colab sau r61; trang có GIF, `<video>`, iframe vẫn đi đường cũ (mất 1,2–1,4×); macOS và Linux Arm; `mmap` qua addon (2–3%); capture bằng GPU trên Linux.

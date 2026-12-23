@@ -7,6 +7,7 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
+const { createVtAddon } = require('./vt-acc.cjs');
 const { shmCaptureSupported, isFrameMarker, createShmFrameSource } = require('./shm-frames.cjs');
 const { HEADER_BYTES, isAnimatedImage } = require('./animated-image.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
@@ -36,7 +37,10 @@ if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) proces
 // macOS GPU capture (env.ts MAC_GPU_ARGS): Chromium composites on Metal and paints into an IOSurface,
 // which mac-iosurface.node copies into a pooled Buffer. Everything after that is the CPU pipeline.
 const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs || []).includes('--enable-gpu-rasterization');
-const macSurface = macGpu ? require('./mac-iosurface.node') : null;
+// --encoder vt skips that copy: the IOSurface goes to Metal and VideoToolbox (electron/vt-acc.cjs), on
+// the shared-texture path of the Windows engine.
+const macVt = macGpu && cfg.encoder === 'vt';
+const macSurface = macGpu && !macVt ? require('./mac-iosurface.node') : null;
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -909,7 +913,7 @@ async function runWorkerSlot(slotId) {
     shmPollTimer = setTimeout(poll, 1);
   };
 
-  if (cpuBackend) {
+  if (cpuBackend && !macVt) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
     const macPool = [];
@@ -917,7 +921,7 @@ async function runWorkerSlot(slotId) {
       if (onShmProbePaint && image) onShmProbePaint(image);
       const tex = macGpu ? e.texture : null;
       if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
-        if (tex) tex.release();
+        if (tex) try { tex.release(); } catch {}
         if (onDroppedPaintProbe && !slotClosing && !globalClosing) onDroppedPaintProbe(performance.now());
         return;
       }
@@ -953,7 +957,7 @@ async function runWorkerSlot(slotId) {
   }
 
   wc.on('paint', (e) => {
-    if (cpuBackend) return; // the CPU backend's handler above takes macOS GPU textures too
+    if (cpuBackend && !macVt) return; // the CPU backend's handler above takes macOS GPU textures too
     const tex = e.texture;
     if (!tex) return;
     if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {
@@ -971,7 +975,10 @@ async function runWorkerSlot(slotId) {
       return;
     }
     if (nativeAcc) {
-      const ntHandle = tex.textureInfo && tex.textureInfo.handle && tex.textureInfo.handle.ntHandle;
+      const handle = tex.textureInfo && tex.textureInfo.handle;
+      const ntHandle = macVt
+        ? (handle && handle.ioSurface && { ioSurface: handle.ioSurface, ...tex.textureInfo.visibleRect })
+        : (handle && handle.ntHandle);
       if (!ntHandle) {
         releaseCaptureToken(tokenId, 'missingNtHandle');
         return;
@@ -1067,7 +1074,7 @@ async function runWorkerSlot(slotId) {
       }
       return 1;
     })()`);
-    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H });
+    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H, macGpu });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
       for (const f of window.__atlasCells) {
@@ -1200,7 +1207,8 @@ async function runWorkerSlot(slotId) {
       subframes: Math.max(1, Number(cfg.vtSteps || cfg.sub || cfg.subframes) || 1),
       mode: currentSeekMode || 'auto',
       width: W,
-      height: H
+      height: H,
+      macGpu
     });
     const readyTimeoutMs = currentLoadTimeoutMs;
     const fontsTimeoutMs = Math.min(10000, currentLoadTimeoutMs);
@@ -1384,8 +1392,9 @@ async function runWorkerSlot(slotId) {
     const blurMode = cfg.blurMode === 'optical-flow' ? 'optical-flow' : 'subframe';
     const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
+    if (cfg.encoder === 'vt' && !macVt) throw new Error('--encoder vt needs macOS GPU capture, which is off for this render.');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: cpuBackend ? createCpuAddon() : null,
+      addonOverride: macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null),
       W,
       H,
       sub,

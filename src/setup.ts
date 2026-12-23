@@ -21,7 +21,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -475,8 +475,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
             id: 'gpu', status: 'ok',
             summary: `macOS GPU capture: Metal compositing, WebGL on ${renderer}`,
             detail: 'Chromium composites on Metal and each frame is read from its IOSurface in unified memory '
-              + '(electron/mac-iosurface.node); YUV conversion and libx264 run on the CPU. SEEK2MP4_MAC_GPU=0 composites on the CPU instead. '
-              + '--nvof and --atlas are unavailable.'
+              + '(electron/mac-iosurface.node); YUV conversion and libx264 run on the CPU. SEEK2MP4_MAC_GPU=0 composites on the CPU instead; '
+              + '--encoder vt encodes on the media engine (opt-in: auto keeps libx264 so output stays byte-identical). --nvof and --atlas are unavailable.'
           }
         : backend === 'cpu'
         ? {
@@ -542,6 +542,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const directEncode = backend !== 'cpu' && (caps.nvencAvailable || mfKind !== null);
   if (backend === 'cpu') {
     // Encoding goes through ffmpeg; the ffmpeg check below reports which encoders it has.
+    // --encoder vt is the exception: electron/mac-vt.node encodes on the media engine without ffmpeg.
+    // It is not in the npm package (node scripts/build-mac-vt.mjs builds it), so setup only checks it
+    // once it was built, with the same probe render() uses.
+    if (process.platform === 'darwin' && fs.existsSync(path.join(electronDir(), 'mac-vt.node'))) {
+      const vt = nativeVtStatus();
+      checks.push(vt.ok
+        ? { id: 'encoder', status: 'ok', summary: '--encoder vt: VideoToolbox on the media engine (electron/mac-vt.node; ffmpeg not needed)' }
+        : { id: 'encoder', status: 'warn', summary: `--encoder vt will not work: ${vt.reason}` });
+    }
   } else if (mfKind) {
     checks.push({
       id: 'encoder', status: 'ok',
