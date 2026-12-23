@@ -2176,7 +2176,13 @@ app.whenReady().then(async () => {
   }
 });
 `);
-    const r = spawnSync(electronPath, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', env: electronSpawnEnv(), timeout: 100000, windowsHide: true });
+    // Takes about 1 s. On a busy machine Chromium can starve its own toBlob for a whole run (over 1 s per call,
+    // 246 calls; the fast path stayed under 5 ms), so a run that hangs is started again. A mismatch still fails.
+    let r;
+    for (let i = 0; i < 3; i++) {
+      r = spawnSync(electronPath, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', env: electronSpawnEnv(), timeout: 30000, windowsHide: true });
+      if (r.error?.code !== 'ETIMEDOUT') break;
+    }
     assert.equal(r.status, 0, `toBlob matrix harness failed: ${r.stderr}\n${r.stdout}`);
     const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     assert.ok(data.checked >= 200, `expected >= 200 checked combinations, got ${data.checked}`);
