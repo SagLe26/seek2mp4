@@ -703,6 +703,42 @@ describe('seek2mp4 render integration', () => {
     assert.equal((await render(fine)).frames, 15);
   });
 
+  it('renders the same video when Chromium\'s GPU process dies on the way, and fails after the third death', async () => {
+    // SEEK2MP4_TEST_KILL_GPU kills the real GPU process. The green is drawn once, when the page
+    // loads, so a page that went on without being loaded again would miss it.
+    const draw = `const g = document.getElementById('g').getContext('webgl'), c = document.getElementById('c').getContext('2d');
+      c.fillStyle = '#0f0'; c.fillRect(0, 0, 100, 100);
+      const draw = (t) => { g.clearColor(1, t % 1, 0, 1); g.clear(16384); c.fillStyle = '#fff'; c.fillRect(0, 20, 100, 20); c.fillStyle = 'rgb(0,0,' + Math.round(t * 100) + ')'; c.fillRect(Math.round(t * 60) % 100, 20, 4, 20); };`;
+    const page = (name, run) => {
+      const file = path.join(tmpDir, `gpu-death-${name}.html`);
+      fs.writeFileSync(file, `<!doctype html><body style="margin:0;background:#123"><canvas id="g" width="100" height="100"></canvas><canvas id="c" width="100" height="100"></canvas><script>${draw}${run}</script></body>`);
+      return file;
+    };
+    const seek = page('seek', 'window.seek = draw;');
+    const vt = page('vt', 'requestAnimationFrame(function f(t) { draw(t / 1000); requestAnimationFrame(f); });');
+    const kill = async (at, options) => {
+      process.env.SEEK2MP4_TEST_KILL_GPU = at;
+      try { return await render(options); } finally { delete process.env.SEEK2MP4_TEST_KILL_GPU; }
+    };
+    const options = (entry, name, more) => ({ entry, output: path.join(tmpDir, `gpu-death-${name}.mp4`), width: W, height: H, fps: 30, duration: 2, segmentSeconds: 1, workers: 1, ...more });
+    for (const [entry, at, more] of [
+      [seek, '11', {}],
+      [seek, '9,14', { subframes: 4 }],
+      [seek, '30', {}], // the last frame of the first segment
+      [vt, '11', {}]
+    ]) {
+      const label = `${path.basename(entry)} kill=${at}`;
+      const plain = options(entry, 'plain', more), killed = options(entry, 'killed', more);
+      await render(plain);
+      const res = await kill(at, killed);
+      assert.ok(res.segmentStats.some((s) => s.pageReplays > 0), `${label}: the page must have been loaded again`);
+      assert.equal(sha256File(killed.output), sha256File(plain.output), `${label}: the video must not change`);
+    }
+    const often = options(seek, 'often', {});
+    await assert.rejects(kill('5,10,15', often), /GPU process died 3 times/);
+    assert.ok(!fs.existsSync(often.output), 'no video is left behind');
+  });
+
   it('drives a Remotion bundle with the render protocol: composition choice, props, delayRender', async () => {
     // Two compositions and none chosen: a clear error instead of rendering the Studio UI.
     await assert.rejects(
