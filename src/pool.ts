@@ -856,6 +856,15 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   };
   // POSIX: an exited Electron main can leave children in its process group for a moment.
   const waitTreesGone = () => waitProcessGroupsExit([...procs].map((p) => p.pid || 0));
+  // A Chromium helper can hang in the kernel while it exits (12 s on a macOS VM) and it inherited the
+  // worker's stdout and stderr. Let go of our ends, or Node stays alive until that helper is gone.
+  const releaseStdio = () => {
+    for (const proc of procs) {
+      try { proc.stdout?.removeAllListeners(); proc.stdout?.destroy(); (proc.stdout as any)?.unref?.(); } catch {}
+      try { proc.stderr?.removeAllListeners(); proc.stderr?.destroy(); (proc.stderr as any)?.unref?.(); } catch {}
+      try { proc.unref(); } catch {}
+    }
+  };
 
   const failPool = (err: Error) => {
     if (poolFatal) return;
@@ -1963,6 +1972,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (closed) {
       hardCleanup();
       await waitTreesGone();
+      releaseStdio();
       return;
     }
     closed = true;
@@ -1985,6 +1995,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     hardCleanup();
     await waitTreesGone();
+    releaseStdio();
   };
 
   const detachClose = async (cleanupTmpDir?: string): Promise<void> => {
@@ -2029,11 +2040,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     try { server.close(); server.unref(); } catch {}
     try { binServer.close(); binServer.unref(); } catch {}
-    for (const proc of procs) {
-      try { proc.stdout?.removeAllListeners(); proc.stdout?.destroy(); (proc.stdout as any)?.unref?.(); } catch {}
-      try { proc.stderr?.removeAllListeners(); proc.stderr?.destroy(); (proc.stderr as any)?.unref?.(); } catch {}
-      try { proc.unref(); } catch {}
-    }
+    releaseStdio();
   };
 
   return {
