@@ -902,6 +902,29 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   return Math.max(1, workers);
 }
 
+// The driver's encoder was found but could not start in this process (an old GPU or driver, a frame size
+// it refuses, no free session): the rest of the process encodes through ffmpeg.
+let mfStartFailed = false;
+
+export function mediaFoundationStartFailed(): boolean {
+  return mfStartFailed;
+}
+
+/**
+ * True when `err` says that the Media Foundation encoder could not start, which happens before any
+ * frame is encoded. The caller renders again, and then nativeMfEncoder() returns null.
+ */
+export function noteMfStartFailure(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const m = /Media Foundation encoder \(([^)]*)\) could not start: (.*?) failed/.exec(msg);
+  if (!m) return false;
+  if (!mfStartFailed) {
+    mfStartFailed = true;
+    process.stderr.write(`warning: the GPU driver's encoder (${m[1]}) could not start (${m[2]}). Encoding through ffmpeg instead, which is slower.\n`);
+  }
+  return true;
+}
+
 /**
  * The hardware encoder that the native engine drives through Media Foundation on this machine:
  * 'qsv' on an Intel render adapter, 'amf' on AMD, else null. Frames stay on the GPU as with Direct
@@ -912,7 +935,7 @@ export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null
   if (process.platform !== 'win32' || resolveBackend() !== 'gpu') return null;
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return null;
   const mf = String(process.env.SEEK2MP4_MF ?? '').trim();
-  if (mf === '0') return null;
+  if (mf === '0' || mfStartFailed) return null;
   const caps = gpuCaps ?? getGpuCapabilities();
   if (!caps.mfEncoder) return null;
   const kind = caps.adapterVendorId === 0x8086 ? 'qsv'
@@ -2134,6 +2157,13 @@ async function muxOutput(params: {
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
+/** Environment of the Electron workers. They pick Media Foundation from the encoder's name alone, so they are told when it is not to be used. */
+function workerEnv(options: Parameters<typeof cpuWebglPlan>[0], rc: { backend: ReturnType<typeof resolveBackend>; encoder: ResolvedEncoder; gpuCaps: GpuCapabilities }): Record<string, string> | undefined {
+  const env = cpuWebglPlan(options, rc.backend)?.env;
+  const viaFfmpeg = (rc.encoder === 'qsv' || rc.encoder === 'amf') && nativeMfEncoder(rc.gpuCaps) === null;
+  return viaFfmpeg ? { ...env, SEEK2MP4_MF: '0' } : env;
+}
+
 function isWorkerGpuMismatchError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   if ((err as { code?: unknown }).code === 'GPU_MISMATCH') return true;
@@ -2435,14 +2465,15 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     variables: options.variables,
     page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
   });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let liveGpuProbe = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
     const rc = resolveRuntimeConfig({
       ...options,
       format,
       transparent,
       estimatedFrames: totalFramesEst,
       durationSec: options.duration,
-      liveGpuProbe: attempt > 0
+      liveGpuProbe
     });
     if (format === 'webm') assertWebmEncoders(rc.ffmpegBin, options.audio);
     const useDirect = !transparent && shouldUseDirectStream(rc.encoder, rc.gpuCaps);
@@ -2501,7 +2532,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           compositeTransforms: options.compositeTransforms !== false,
           backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc), workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
@@ -2511,7 +2542,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       } catch (err) {
         writer?.abort();
         if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
-        if (attempt === 0 && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
+        if (nativeMfEncoder(rc.gpuCaps) === rc.encoder && noteMfStartFailure(err)) continue;
+        if (!liveGpuProbe && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
+          liveGpuProbe = true;
           invalidateGpuCapsCache();
           getGpuCapabilities({ live: true });
           continue;
@@ -2644,7 +2677,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
+        ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: workerEnv(options, rc), workers: effectiveWorkers,
         tmpDir, waitReady: false
       });
       const jobTag = crypto.randomBytes(6).toString('hex');
@@ -2739,55 +2772,54 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-warm-'));
   let jobCounter = 0;
   let closed = false;
+  const openPool = (verifyCachedGpu: boolean): Promise<PersistentPool> => createPersistentPool({
+    electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
+    subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+    compositeTransforms: options.compositeTransforms !== false,
+    backend: rc.backend, transparent, holdFrames: options.holdFrames,
+    blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
+    ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc), workers: rc.requestedWorkers,
+    expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
+    expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
+    tmpDir, waitReady: true
+  });
   let pool: PersistentPool;
   try {
-    const verifyCachedGpu = rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
-    pool = await createPersistentPool({
-      electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
-      compositeTransforms: options.compositeTransforms !== false,
-      backend: rc.backend, transparent, holdFrames: options.holdFrames,
-      blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
-      expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
-      expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
-      tmpDir, waitReady: true
-    });
-  } catch (err) {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-    if (rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
+    try {
+      pool = await openPool(rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl');
+    } catch (err) {
+      if (!rc.usedCachedGpuCaps || !isWorkerGpuMismatchError(err)) throw err;
       invalidateGpuCapsCache();
       rc = resolveRuntimeConfig({ ...options, liveGpuProbe: true });
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-warm-'));
-      try {
-        pool = await createPersistentPool({
-          electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
-          compositeTransforms: options.compositeTransforms !== false,
-          backend: rc.backend, transparent, holdFrames: options.holdFrames,
-          blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
-          tmpDir, waitReady: true
-        });
-      } catch (retryErr) {
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-        throw retryErr;
-      }
-    } else {
-      throw err;
+      pool = await openPool(false);
     }
+  } catch (err) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    throw err;
   }
+
+  // The workers start the driver's encoder in the background, so a failure shows in the first job: open
+  // new workers that encode through ffmpeg and render that job again.
+  let reopening: Promise<void> | null = null;
+  const reopenWithoutMf = (): Promise<void> => (reopening ??= (async () => {
+    await pool.close();
+    rc = resolveRuntimeConfig(options);
+    pool = await openPool(false);
+  })());
 
   let activeUrl = initialUrl;
   const audioCache = new Map<string, ExtractedAudioTrack>();
 
-  return {
+  const renderer: Renderer = {
     get workers() { return pool.workerCount; },
     get encoder() { return rc.encoder; },
     get blurMode() { return rc.blurMode; },
     get nvencEngines() { return rc.detectedNvencEngines; },
     get gpuRenderer() { return pool.gpuRenderer; },
     async render(job: RendererJobOptions): Promise<RenderResult> {
+      if (reopening) await reopening;
       if (closed) throw new Error('Renderer has been closed');
       const tStart = performance.now();
       if (!job.output || typeof job.output !== 'string') throw new Error('Missing required option: output (path to output .mp4 file).');
@@ -2827,6 +2859,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       }
       const streamSegments = !transparent && format === 'mp4'
         && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
+      const usedMf = nativeMfEncoder(rc.gpuCaps) === rc.encoder;
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       validateVariables(job.variables);
@@ -2951,6 +2984,10 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         };
       } catch (err) {
         writer?.abort();
+        if (usedMf && !closed && format !== 'fmp4' && noteMfStartFailure(err)) {
+          await reopenWithoutMf();
+          return await renderer.render(job);
+        }
         throw err;
       } finally {
         fmp4Emitter?.dispose();
@@ -3059,6 +3096,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   };
+  return renderer;
 }
 
 export { DITHER_SEED, shutterTimes, resolveFfmpeg } from './env.js';

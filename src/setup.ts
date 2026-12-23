@@ -23,7 +23,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -473,7 +473,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   }
 
   const backend = resolveBackend();
-  const caps = getGpuCapabilities({ live: true });
+  let caps = getGpuCapabilities({ live: true });
   const gpuKey = getGpuFingerprint({ fresh: true });
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
@@ -656,6 +656,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
         t = await selfTest(options.ffmpegPath);
       } finally {
         if (prevWebgl === undefined) delete process.env.SEEK2MP4_CPU_WEBGL;
+      }
+      if (mfKind && mediaFoundationStartFailed()) {
+        // Saved with the capabilities, so renders on this machine go to ffmpeg at once.
+        const check = checks.find((c) => c.id === 'encoder');
+        if (check) {
+          check.status = 'warn';
+          check.summary = `${caps.mfEncoder} could not start: encoding goes through ffmpeg (${t.encoder}), which is slower. Updating the GPU driver may fix it; then run setup again.`;
+        }
+        caps = { ...caps, mfEncoder: '' };
       }
       checks.push({ id: 'self-test', status: 'ok', summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})` });
     } catch (err) {

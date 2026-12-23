@@ -703,6 +703,29 @@ describe('seek2mp4 render integration', () => {
     assert.equal((await render(fine)).frames, 15);
   });
 
+  it('encodes through ffmpeg when the driver\'s Media Foundation encoder cannot start', (t) => {
+    if (nativeMfEncoder() === null) return t.skip('needs an AMD or Intel GPU');
+    // In a process of its own: after a failed start, that process does not try the encoder again.
+    const page = path.join(tmpDir, 'mf-fail.html');
+    fs.writeFileSync(page, '<!doctype html><body style="margin:0;background:#123"><div id="b" style="width:40px;height:40px;background:#fa0"></div><script>window.seek=(t)=>{document.getElementById("b").style.transform="translateX("+t*50+"px)"};</script></body>');
+    const script = `import { createRenderer, render } from ${JSON.stringify(new URL('../dist/index.js', import.meta.url).href)};
+      const size = { width: ${W}, height: ${H}, fps: 30 }, job = (n) => ({ entry: ${JSON.stringify(page)}, output: ${JSON.stringify(tmpDir)} + '/mf-fail-' + n + '.mp4', duration: 1 });
+      const out = [];
+      if (process.argv[1] === 'warm') {
+        const r = await createRenderer({ entry: job(0).entry, ...size, workers: 1 });
+        for (const n of [1, 2]) out.push(await r.render(job(n)));
+        await r.close();
+      } else out.push(await render({ ...size, ...job(0), workers: 1 }));
+      console.log(JSON.stringify(out.map((r) => [r.frames, r.muxer])));`;
+    for (const mode of ['cold', 'warm']) {
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, mode], { encoding: 'utf8', env: { ...process.env, SEEK2MP4_TEST_MF_FAIL: '1' } });
+      assert.equal(res.status, 0, res.stderr);
+      const jobs = JSON.parse(res.stdout.trim().split('\n').pop());
+      assert.deepEqual(jobs.map((j) => j[0]), mode === 'warm' ? [30, 30] : [30]);
+      assert.equal(res.stderr.match(/could not start/g)?.length, 1, 'one warning, for the first failure');
+    }
+  });
+
   it('renders the same video when Chromium\'s GPU process dies on the way, and fails after the third death', async () => {
     // SEEK2MP4_TEST_KILL_GPU kills the real GPU process. The green is drawn once, when the page
     // loads, so a page that went on without being loaded again would miss it.

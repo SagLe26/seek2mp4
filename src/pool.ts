@@ -1922,7 +1922,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           && jobOpts.segments.length >= 2
           && !opts.atlas
           && (opts.blurMode || 'subframe') === 'subframe'
-          && (!opts.encoder || opts.encoder === 'auto' || opts.encoder === 'nvenc' || (Boolean(jobOpts.directStream) && (opts.encoder === 'amf' || opts.encoder === 'qsv')))
+          && (!opts.encoder || opts.encoder === 'auto' || opts.encoder === 'nvenc' || (Boolean(jobOpts.directStream) && opts.encoder === 'amf'))
         ),
         coopSeq: 0,
         coopPrefix: `Local\\seek2mp4-coop-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,

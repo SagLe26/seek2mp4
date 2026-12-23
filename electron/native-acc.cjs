@@ -130,7 +130,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
   const wantDirectNvenc = encoder === 'nvenc'
     && String(process.env.SEEK2MP4_NVENC || '').toLowerCase() !== 'ffmpeg';
   // QuickSync / AMF through the Media Foundation encoder MFT: frames stay on the GPU like Direct
-  // NVENC. The addon decides per adapter (Intel by default, AMD with SEEK2MP4_MF=1); SEEK2MP4_MF=0
+  // NVENC. The addon decides per adapter (Intel by default, and AMD); SEEK2MP4_MF=0
   // keeps ffmpeg.
   const wantDirectMf = (encoder === 'qsv' || encoder === 'amf')
     && String(process.env.SEEK2MP4_MF ?? '').trim() !== '0';

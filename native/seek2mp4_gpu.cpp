@@ -2893,6 +2893,8 @@ struct Engine {
     return SUCCEEDED(hr);
   }
 
+  bool mfIsAmd() const { return mfVendor == 0x1002 || mfVendor == 0x1022; }
+
   // Start of a segment (or an abort): drop everything and set the media types again. The encoder
   // then writes the same bytes as a newly created one, so a segment does not depend on which worker
   // encoded the segments before it (a forced keyframe alone differed by one byte).
@@ -2911,8 +2913,8 @@ struct Engine {
         mfSh->events.clear();
         if (!mfSh->ended) mfSh->err = S_OK;
       }
-      const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
-      if (!amdMft && SUCCEEDED(mfT->ProcessMessage(MFT_MESSAGE_COMMAND_MARKER, (ULONG_PTR)++mfMarkerSeq))) marker = 1;
+      // AMD's encoder accepts the marker but never answers it (RX 9060 XT: 2 s lost per reset).
+      if (!mfIsAmd() && SUCCEEDED(mfT->ProcessMessage(MFT_MESSAGE_COMMAND_MARKER, (ULONG_PTR)++mfMarkerSeq))) marker = 1;
       if (!mfSetTypes()) return -1;
       if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return -1;
     }
@@ -2998,14 +3000,17 @@ struct Engine {
   // Activates the MFT found by initMfSession and starts its stream. Runs on the encoder thread.
   // Returns the failed step, or nullptr. destroyMf (after the thread is joined) releases what was made.
   const char* mfActivate() {
+    char tf[4] = {}; // SEEK2MP4_TEST_MF_FAIL=1: tests of the fallback to ffmpeg
+    if (GetEnvironmentVariableA("SEEK2MP4_TEST_MF_FAIL", tf, sizeof(tf)) == 1 && tf[0] == '1') return "test";
     if (FAILED(mfAct->ActivateObject(__uuidof(IMFTransform), (void**)&mfT)) || !mfT) return "ActivateObject";
     IMFAttributes* at = nullptr;
     if (FAILED(mfT->GetAttributes(&at)) || !at) return "GetAttributes";
     UINT32 isAsync = 0;
     at->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync);
     if (isAsync) at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-    const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
-    if (!amdMft) at->SetUINT32(MF_LOW_LATENCY, TRUE);
+    // Low latency makes AMD's encoder finish each frame before it takes the next: 188 instead of
+    // 596 fps on an RX 9060 XT (round 64).
+    if (!mfIsAmd()) at->SetUINT32(MF_LOW_LATENCY, TRUE);
     at->Release();
     if (!isAsync) return "asynchronous mode"; // hardware encoder MFTs are asynchronous; this thread is event-driven
     if (FAILED(MFCreateDXGIDeviceManager(&mfEncToken, &mfEncMgr)) || !mfEncMgr ||
@@ -3027,7 +3032,7 @@ struct Engine {
         !setVal(CODECAPI_AVEncVideoEncodeQP, VT_UI8, (ULONGLONG)qp) ||
         !setVal(CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0)) return "constant QP without B-frames";
     setVal(CODECAPI_AVEncMPVGOPSize, VT_UI4, 250);
-    if (!amdMft) setVal(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
+    if (!mfIsAmd()) setVal(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
     // --preset fast | balanced | quality: Intel maps 0-33 / 34-66 / 67-100 to target usage 7 / 4 / 1.
     setVal(CODECAPI_AVEncCommonQualityVsSpeed, VT_UI4, presetMode == 1 ? 0 : (presetMode == 2 ? 100 : 50));
     setVal(CODECAPI_AVEncH264CABACEnable, VT_BOOL, 1);
@@ -3077,9 +3082,6 @@ struct Engine {
     int drainState = 0;          // 1 = end of segment asked, 2 = drain sent
     bool failed = false;
     bool awaitMarker = false;    // requests before the reset marker belong to the flushed stream
-    bool markerBroken = false;   // this MFT accepted COMMAND_MARKER but never fired METransformMarker
-    const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
-    const double markerTimeoutMs = amdMft ? 100.0 : 2000.0;
     int skippedReq = 0;          // requests skipped while waiting for the marker
     double markerSentAt = 0;
     const LONGLONG dur = 10000000LL / std::max(1, fps);
@@ -3163,7 +3165,9 @@ struct Engine {
         }
         if (smp) smp->Release();
         if (buf) buf->Release();
-        if (hr == MF_E_NOTACCEPTING) { if (credits > 0) credits--; break; } // a stale request: drop only this credit
+        // A stale request. Without a reset marker (AMD) only this one is known to be stale; with one, the
+        // encoder is asked again from the next request, as measured on Intel (rounds 57 and 58).
+        if (hr == MF_E_NOTACCEPTING) { credits = mfIsAmd() ? credits - 1 : 0; break; }
         if (FAILED(hr)) {
           char m[256];
           snprintf(m, sizeof(m), "Media Foundation encoder (%s): ProcessInput failed (0x%08lx) [frame %d, input %d and request %d since reset %d %.0f ms ago, credits %d, in flight %zu]",
@@ -3258,16 +3262,11 @@ struct Engine {
         std::unique_lock<std::mutex> lk(sh->m);
         auto ready = [&]() { return !sh->tasks.empty() || !sh->events.empty() || (!failed && (FAILED(sh->err) || sh->ended)); };
         if (awaitMarker && !pending.empty()) {
-          // An encoder that takes the marker but never answers it: after the timeout, count the
-          // requests that were skipped, as before markers were used. AMD's MFT accepts
-          // COMMAND_MARKER but never fires METransformMarker (RX 9060 XT: every segment reset
-          // paid the full 2 s), so AMD gets a short timeout and, once proven markerless, no wait
-          // at all; a stale request answered after that is handled as MF_E_NOTACCEPTING in
-          // submitPending, unlike the Intel encoder's E_FAIL. Intel keeps the 2 s marker wait.
-          double left = markerTimeoutMs - (now_ms() - markerSentAt);
+          // An encoder that takes the marker but never answers it: after 2 s, count the requests that
+          // were skipped, as before markers were used. AMD's encoder is one, so it gets no marker.
+          double left = 2000.0 - (now_ms() - markerSentAt);
           if (left <= 0 || !sh->cv.wait_for(lk, std::chrono::milliseconds((long long)left), ready)) {
             awaitMarker = false;
-            if (amdMft) markerBroken = true;
             credits += skippedReq;
             skippedReq = 0;
             lk.unlock();
@@ -3319,7 +3318,7 @@ struct Engine {
         failed = false;
         dgInputs = 0; dgNeed = 0; dgResets++; dgResetAt = now_ms();
         int rs = mfResetStream();
-        awaitMarker = rs == 1 && !markerBroken;
+        awaitMarker = rs == 1;
         skippedReq = 0;
         markerSentAt = now_ms();
         if (rs < 0) setErr("Media Foundation encoder reset failed");
