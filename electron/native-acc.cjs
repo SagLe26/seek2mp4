@@ -350,6 +350,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       const releaseFn = heldTextureCallbacks.shift();
       try { releaseFn(); } catch {}
     }
+    const err = addon.lastError ? addon.lastError(engineId) : null;
+    if (err) failFatal(err);
   };
 
   const drainYuv = (blockingOne = false) => {
@@ -565,6 +567,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     if (r.status === 'ok') {
       pendingYuvCount = r.pendingYuv || 0;
       drainTexReleases(false);
+      if (fatalError) return { status: 'fatal', error: fatalError };
       if (!nvencActive) drainYuv(false);
       if (r.emitted) {
         const now = performance.now();
@@ -638,7 +641,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       return {
         code: fRes && fRes.ok ? 0 : 1,
         signal: null,
-        err: '',
+        err: fRes && !fRes.ok && fRes.error ? String(fRes.error) : '',
         fatalError,
         frames: st.frames,
         subframes: st.subframes,
