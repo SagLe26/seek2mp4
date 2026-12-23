@@ -28,7 +28,7 @@ function usage() {
   --fps <n>           default 60            --duration <s>    default 6
   --browsers <n>      default 6             --format jpeg|png default jpeg
   --quality <0-100>   default 90 (jpeg)     --subframes <n>   default 1 (blur via tmix when > 1)
-  --shutter <0-1>     default 0.5           --encoder <name>  default h264_nvenc (or libx264, h264_qsv)
+  --shutter <0-1>     default 0.5           --encoder <name>  default h264_nvenc (or libx264, h264_qsv, h264_amf)
   --qp <n>            default 14            --ffmpeg <path>   default SEEK2MP4_FFMPEG or PATH
   --seek auto|custom|media   default auto: window.seek(t) if the page defines it, else <video> + CSS animations
   --json              print the result as JSON`);
@@ -77,7 +77,9 @@ function ffmpegArgs(out) {
     ? ['-c:v', 'libx264', '-qp', String(opt.qp), '-preset', 'veryfast']
     : opt.encoder === 'h264_qsv'
       ? ['-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', String(opt.qp), '-look_ahead', '0', '-bf', '0']
-      : ['-c:v', opt.encoder, '-rc', 'constqp', '-qp', String(opt.qp)];
+      : opt.encoder === 'h264_amf'
+        ? ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', String(opt.qp), '-qp_p', String(opt.qp), '-bf', '0']
+        : ['-c:v', opt.encoder, '-rc', 'constqp', '-qp', String(opt.qp)];
   const pixFmt = opt.encoder === 'h264_qsv' ? 'nv12' : 'yuv420p';
   return ['-hide_banner', '-loglevel', 'error', '-y', ...input, ...vf, ...enc, '-pix_fmt', pixFmt, out];
 }

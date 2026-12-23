@@ -28,7 +28,7 @@
 | `SEEK2MP4_MUX=ffmpeg\|memory` | Ép đường mux cũ |
 | `SEEK2MP4_FF_OVERLAP=<n>` | Số ffmpeg của segment trước còn được chạy khi segment mới bắt đầu (mặc định 1 với `h264_qsv`, 0 với encoder khác; `h264_nvenc` luôn 0) |
 | `SEEK2MP4_YUV_BACKLOG_MB` | Trần bộ đệm frame đọc về đang chờ ffmpeg khi chồng ffmpeg bật (mặc định 256) |
-| `SEEK2MP4_MF=0\|1` | `0`: tắt Direct QuickSync (encode qua ffmpeg); `1`: bật đường Media Foundation cho AMD (chưa đo) |
+| `SEEK2MP4_MF=0\|1` | `0`: tắt Direct QuickSync (Intel) và Direct AMF (AMD) qua Media Foundation để encode qua ffmpeg (cả hai mặc định bật) |
 | `SEEK2MP4_MF_LOWPOWER=0` | Direct QuickSync: dùng encoder chính (motion search trên EU của engine 3D) thay cho low-power (VDENC, mặc định khi driver hỗ trợ) |
 | `SEEK2MP4_MF_TRACE=<file>` | Ghi `segment frame hash` (FNV) của mọi frame NV12 đưa vào MFT, để tách lệch do capture với lệch do encoder |
 | `SEEK2MP4_GPU_RASTER=0\|1` | Ép tắt / bật GPU rasterization của Chromium (mặc định tắt trên GPU Intel) |

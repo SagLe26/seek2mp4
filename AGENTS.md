@@ -4,7 +4,7 @@ seek2mp4 turns an HTML animation into an MP4. Electron draws the page offscreen,
 
 There are two paths:
 
-- **Windows GPU.** Chromium's shared texture goes through D3D11 compute shaders straight into the GPU's own encoder: Direct NVENC on NVIDIA, Direct QuickSync on Intel. Frames never leave the GPU.
+- **Windows GPU.** Chromium's shared texture goes through D3D11 compute shaders straight into the GPU's own encoder: Direct NVENC on NVIDIA, Direct QuickSync on Intel, Direct AMF on AMD. Frames never leave the GPU.
 - **CPU** (Linux, macOS, Colab). Chromium draws in software, WASM SIMD converts the frames, ffmpeg encodes them. On Linux x64 the frames are read straight from Chromium's shared memory.
 
 ## 🔴 Something is still there: the default for all speed work

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
 import { createSharedSchedule, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
@@ -700,6 +700,38 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     assert.throws(() => resolveEncoderChoice('amf', {
       hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => false, probeAmf: () => false
     }), /h264_amf/i);
+
+    let probeAmfCalled = false;
+    const autoDirectAmf = resolveEncoderChoice('auto', {
+      hasNativeNvenc: () => false, nativeMf: () => 'amf',
+      probeNvenc: () => false, probeQsv: () => false,
+      probeAmf: () => { probeAmfCalled = true; return true; }
+    });
+    assert.equal(autoDirectAmf.encoder, 'amf');
+    assert.equal(probeAmfCalled, false);
+
+    if (process.platform === 'win32') {
+      const prevMf = process.env.SEEK2MP4_MF;
+      const prevBackend = process.env.SEEK2MP4_BACKEND;
+      const amdCaps = {
+        gpuRenderer: 'D3D11 Native (AMD Radeon RX 9060 XT)',
+        nvencAvailable: false, nvencEngines: 0, nvencEnginesSource: 'none',
+        physicalGpus: 0, vramMiB: 16191, physicalCores: 10, gpus: [],
+        nvofAvailable: false, nvofApiVersion: '',
+        adapterVendorId: 0x1002, mfEncoder: 'AMDh264Encoder'
+      };
+      try {
+        delete process.env.SEEK2MP4_MF;
+        delete process.env.SEEK2MP4_BACKEND;
+        assert.equal(nativeMfEncoder(amdCaps), 'amf');
+        assert.equal(nativeMfEncoder({ ...amdCaps, adapterVendorId: 0x1022 }), 'amf');
+        process.env.SEEK2MP4_MF = '0';
+        assert.equal(nativeMfEncoder(amdCaps), null);
+      } finally {
+        if (prevMf === undefined) delete process.env.SEEK2MP4_MF; else process.env.SEEK2MP4_MF = prevMf;
+        if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
+      }
+    }
   });
 
   it('builds correct FFmpeg BT.709 args for nvenc, qsv, amf, and x264 across presets', () => {

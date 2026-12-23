@@ -1939,11 +1939,11 @@ async function runWorkerSlot(slotId) {
   sock.on('error', markIpcEnd);
   sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
-  // Cooperative segments are measured with Direct NVENC only, not with the Media Foundation encoder.
+  // Cooperative segments work on Direct NVENC and Direct Media Foundation (Intel/AMD).
   const isCoopSupported = () => Boolean(
     nativeAcc
     && nativeAcc.nvencActive
-    && nativeAcc.directEncoder === 'nvenc'
+    && (nativeAcc.directEncoder === 'nvenc' || nativeAcc.directEncoder === 'mf')
     && !atlas
     && cfg.blurMode !== 'optical-flow'
     && !String(currentSeekDriver || '').startsWith('virtual-time')

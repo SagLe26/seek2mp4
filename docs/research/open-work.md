@@ -6,16 +6,15 @@
 | --- | --- | --- |
 | Gỡ phạt DVFS sau khi nghỉ (vòng 17b) | Mỗi lần render sau > ~1,5 s nghỉ chậm thêm 204–486 ms | 15–25% với clip 15 s, gần 2× với clip ngắn. Kích tải ngắn bằng copy D3D11 đã thử và thất bại (vòng 18); còn lại: kích tải qua engine video (encode vài frame rỗng), giữ GPU ấm có timeout, profile driver |
 | OFA trên ảnh nửa độ phân giải cho `--nvof` | `--nvof` balanced bị OFA chặn (89%); probe cho thấy sức chứa OFA ×2,8 ở 704×960 | `--nvof` balanced có thể nhanh thêm tới ~1,5×; cần kiểm PSNR so với `sub=8` |
-| Quét vách QP trên NVENC Ada và trên AMF | QP 11 đã kiểm trên RTX 3060 Laptop và RTX 5060 Blackwell ([vòng 15](rounds/r15.md)); trên Intel HD 630, QP không đổi tốc độ ([vòng 57](rounds/r57.md)). Đời khác thì chưa | Có thể cần QP mặc định theo từng đời GPU |
-| Nâng trần 4 worker mỗi NVENC | Đặt trên RTX 3060 Laptop. Trên RTX 5060, reel canvas mất 3,58 s ở 4 worker và 2,81 s ở 8 ([vòng 54](rounds/r54.md)) | Tới ~20% trên trang nặng ở máy mạnh; cần đo trên nhiều máy |
+| Quét vách QP trên NVENC Ada | QP 11 đã kiểm trên RTX 3060 Laptop và RTX 5060 Blackwell ([vòng 15](rounds/r15.md)); trên Intel HD 630 ([vòng 57](rounds/r57.md)) và AMD RX 9060 XT ([vòng 64](rounds/r64.md)), QP 8–22 phẳng, giữ QP 14. Riêng Ada chưa đo | Có thể cần QP mặc định theo từng đời NVENC |
+| Nâng trần 4 worker mỗi engine encode | Đặt trên RTX 3060 Laptop. Trên RTX 5060, reel canvas mất 3,58 s ở w=4 và 2,81 s ở w=8 ([vòng 54](rounds/r54.md)); trên AMD RX 9060 XT (i5-14400F 10 nhân), reel ấm mất 3,48 s ở w=4 và 2,65 s ở w=6 / 2,58 s ở w=8 ([vòng 64](rounds/r64.md)) | Tới ~20–24% trên trang nặng ấm ở máy mạnh; lưu ý bản lạnh w=6 tốn phí khởi động thêm worker |
 | Cướp việc làm lệch byte ở `--subframes 8` với 2 worker | Nghi phạm khớp nhất là `selectCoopStealTarget`; chưa đo với `SEEK2MP4_COOP_STEAL=0` ([vòng 54](rounds/r54.md)) | Tất định |
 | Chữ variable font đổi weight trên canvas lệch theo lịch sử worker (backend CPU) | Nghi bộ đệm font của Chromium; chưa kiểm chứng ([vòng 55](rounds/r55.md)) | Tất định |
 | Đo lại OFA% và trần NVOF fast ở QP 11 | Sau vòng 15, NVOF fast có thể đã chuyển sang bị OFA chặn | Biết bước tiếp cho `--nvof` |
 | H.265/HEVC output | File nhỏ hơn ở cùng chất lượng; cần muxer `hvcC` và đo tốc độ NVENC HEVC | Dung lượng |
 | Vá Electron/Chromium để mở `SendExternalBeginFrame` / `beginFrame` đồng bộ cho OSR `useSharedTexture` | Bỏ được nhịp BeginFrame rỗng và marker hack | ~30% một nhân CPU; bỏ jitter ở `sub=8` |
 | Benchmark trên GPU nhiều NVENC (4070 Ti/4080/4090/5070 Ti/5080/5090) | Engine đã tự chia tải nhiều NVENC nhưng chưa đo trên máy thật | Không blur: gần ×2–×3 |
-| Benchmark AMF; QSV trên iGPU mới hơn | QSV mới đo trên HD 630 (vòng 56) | Biết chồng ffmpeg và trần backlog có hợp với máy khác không |
-| Direct AMF (MFT của AMD) | Code đã có (`SEEK2MP4_MF=1`) nhưng chưa chạy trên GPU AMD nào (vòng 57) | Như Direct QuickSync: bỏ readback, pipe và ffmpeg |
+| QSV trên iGPU Intel mới hơn (và các đời AMD cũ hơn RDNA 4) | QSV mới đo trên HD 630 (vòng 56–58); Direct AMF đã đo và bật mặc định trên RX 9060 XT (vòng 64) | Xác nhận mặc định Direct QuickSync / Direct AMF trên nhiều đời phần cứng hơn |
 | ICQ qua MFT của Intel | Low-power đã nhỏ hơn ICQ trên `dom-motion` (10,5 so với 14,8 MB) nhưng reel vẫn 101 so với 37 MB (vòng 58) | File nhỏ hơn trên trang nhiều chi tiết, cùng tốc độ |
 | Page fault của Chromium kéo kernel (`MiRebuildLargePages`) trên Windows 11 | Vòng 58: kernel ăn 48% (DOM) tới ~95% (canvas reel) một luồng trên CPU 2 nhân; fault nằm trong GPU process của Chromium (canvas 2D tăng tốc, raster) | Tới ~20–25% CPU trên máy 2 nhân; cần vá Chromium hoặc tìm cờ làm canvas 2D dùng lại bộ nhớ |
 | Giá của trần backlog 256 MB khi chồng ffmpeg | Không trần: −14%, có trần: −8,5%, nhưng ở hai đợt đo khác nhau; A/B 256 / 4.096 MB bị nhiễu (vòng 56) | Có thể thêm vài % trên QSV; đổi lại tốn bộ nhớ |

@@ -593,8 +593,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     checks.push({
       id: 'nvenc', status: 'warn',
       summary: 'No direct GPU encoder: encoding goes through ffmpeg (Intel QuickSync, AMD AMF or libx264), which copies every frame'
-        + ' to the CPU and is slower than Direct NVENC or Direct QuickSync. AMD GPUs are not measured yet; SEEK2MP4_MF=1 tries'
-        + ' the direct path through Media Foundation on them',
+        + ' to the CPU and is slower than Direct NVENC, Direct QuickSync or Direct AMF',
       detail: nvidiaGpus.length > 0 ? 'An NVIDIA GPU is present: update the NVIDIA driver from https://www.nvidia.com/Download/index.aspx' : undefined
     });
   }
@@ -607,7 +606,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     consent: true,
     tradeoff: directEncode
       ? `Optional on this machine: only needed for --encoder ${mfKind ? 'x264 or SEEK2MP4_MF=0' : 'qsv|amf|x264'}.`
-      : 'Required on this machine: without NVIDIA NVENC every render encodes through ffmpeg.'
+      : 'Required on this machine: without Direct NVENC, Direct QuickSync or Direct AMF every render encodes through ffmpeg.'
   };
   try {
     const bin = resolveFfmpeg(options.ffmpegPath);

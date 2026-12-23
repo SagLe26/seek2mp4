@@ -904,9 +904,9 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
 
 /**
  * The hardware encoder that the native engine drives through Media Foundation on this machine:
- * 'qsv' on an Intel render adapter, 'amf' on AMD with SEEK2MP4_MF=1 (not measured yet), else null.
- * Frames stay on the GPU as with Direct NVENC, and ffmpeg is not needed. SEEK2MP4_MF=0 turns it off
- * (QuickSync and AMF then go through ffmpeg).
+ * 'qsv' on an Intel render adapter, 'amf' on AMD, else null. Frames stay on the GPU as with Direct
+ * NVENC, and ffmpeg is not needed. SEEK2MP4_MF=0 turns it off (QuickSync and AMF then go through
+ * ffmpeg).
  */
 export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null {
   if (process.platform !== 'win32' || resolveBackend() !== 'gpu') return null;
@@ -917,7 +917,7 @@ export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null
   if (!caps.mfEncoder) return null;
   const kind = caps.adapterVendorId === 0x8086 ? 'qsv'
     : (caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022) ? 'amf' : null;
-  if (!kind || (kind === 'amf' && mf !== '1')) return null;
+  if (!kind) return null;
   return getNativeDirectAddon() !== null ? kind : null;
 }
 

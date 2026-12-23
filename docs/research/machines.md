@@ -13,12 +13,13 @@ Lạnh là một lần `seek2mp4 bench` tính cả khởi động; ấm là `--w
 | RTX 3060 Laptop, Ryzen 5 5600H (6 nhân) | Direct NVENC | reel ấm 4,3–5,0 s, lạnh 6,2–6,5 s; `motion-dom` 15 s ấm 2,5–2,8 s, lạnh 4,2 s; `effects` 15 s lạnh 4,6 s | trang nhẹ: NVENC; trang nặng: CPU và luồng `CrGpuMain` | nhiều worker làm CPU sụt turbo; nghỉ 1,5 s là GPU hạ xung | r00–r49 |
 | RTX 5060, i5-12400F (6 nhân) | Direct NVENC | reel ấm 3,58 s, lạnh 4,70 s; `motion-dom` 15 s ấm 1,67 s; `dom-motion` lạnh 0,90 s | chưa phân tích | giới hạn worker quên tính subframe; trần 4 worker có vẻ thấp | [r54](rounds/r54.md) |
 | i3-7100T (2 nhân, 4 luồng), Intel HD 630 | Direct QuickSync | reel lạnh 26,5 s; `dom-motion` lạnh 3,49 s | CPU 2 nhân | chờ ở ranh giới segment; encoder giành engine 3D với Chromium; kernel dựng lại large page | [r56](rounds/r56.md), [r57](rounds/r57.md), [r58](rounds/r58.md) |
+| RX 9060 XT (16 GB), i5-14400F (10 nhân, 16 luồng) | Direct AMF (Media Foundation) | reel ấm 3,48 s (w=6: 2,65 s), lạnh 4,22 s (`render` 3,98 s); `dom-motion` lạnh 0,90 s, ấm 0,48 s (748 fps); `motion-dom` 15 s ấm 1,58 s | trang nhẹ: VCN 5.0 (96,6%); trang nặng: Skia CPU raster trên `s3`–`s4` | `COMMAND_MARKER` không bắn sự kiện (treo 2 s/reset); `MF_LOW_LATENCY`/`AVLowLatencyMode` nối tiếp hoá khung (chậm 3×); `coopSteal` bị khoá ở NVENC; SSH session 0 kẹt capture | [r64](rounds/r64.md) |
 | Linux 4 vCPU Xeon 2,3 GHz, không GPU | CPU, shared memory | reel lạnh 19,4 s; `dom-motion` lạnh 3,72 s | cả CPU, bận 88–93% | hai bản copy 8 MB mỗi frame bên trong Electron | [r50](rounds/r50.md), [r52](rounds/r52.md), [r61](rounds/r61.md) |
 | Colab CPU và T4 (1 nhân, 2 luồng) | CPU; T4 encode bằng `h264_nvenc` | reel lạnh 127 s và 84 s (bản 0.2.1, trước r61) | 1 nhân CPU | WebGL không tự chạy trên GPU NVIDIA: 298 → 18 s sau khi ép | [r51](rounds/r51.md), [r52](rounds/r52.md), [r53](rounds/r53.md) |
 | macOS arm64 (máy ảo CI) | CPU, sự kiện `paint` | chưa đo tốc độ | chưa biết | View Transitions lệch 1 frame khi máy bận | [r60](rounds/r60.md) |
 | Apple M6, **máy ảo** (6 nhân) | capture Metal, x264 | `dom-motion` lạnh 3,19 s tự động, 1,79 s với 1 worker | trang nhẹ: CPU, x264 và Chromium tranh nhân; trang nặng: nghi GPU ảo | số worker tự động quá cao; máy ảo mất encoder phần cứng giữa chừng | [r63](rounds/r63.md), [macos.md](macos.md) |
 
-Chưa đo lần nào: AMD (AMF), GPU có nhiều NVENC, iGPU Intel đời mới, Linux Arm, macOS trên máy thật, Colab sau r61. Xem [open-work.md](open-work.md).
+Chưa đo lần nào: GPU có nhiều NVENC, iGPU Intel đời mới, Linux Arm, macOS trên máy thật, Colab sau r61. Xem [open-work.md](open-work.md).
 
 Trước khi bắt đầu, xem PR và nhánh đang mở (`git branch -r`), vì có thể đã có người làm. Làm trên Mac thì đọc [macos.md](macos.md) trước: có sẵn một lệnh đo hết các bước dưới đây.
 
@@ -38,9 +39,9 @@ Không có máy đó trong tay thì đưa cho người có máy đúng lệnh c�
 
 | Mặc định | Giá trị | Chỉnh trên | Thử lại bằng | Đã thấy lệch |
 | --- | --- | --- | --- | --- |
-| QP của NVENC | 11 | RTX 3060 Laptop, đúng cả trên RTX 5060 ([r15](rounds/r15.md)) | `--qp 8` … `--qp 18` | chưa |
+| QP của NVENC (QSV/AMF giữ 14) | 11 (NVENC), 14 (QSV/AMF) | RTX 3060 Laptop, đúng cả trên RTX 5060 ([r15](rounds/r15.md)); Intel HD 630 ([r57](rounds/r57.md)) và AMD RX 9060 XT ([r64](rounds/r64.md)) phẳng ở QP 8–22 | `--qp 8` … `--qp 22` | chưa |
 | Preset NVENC | `balanced` = P2 + AQ | RTX 3060 Laptop ([r16](rounds/r16.md)) | `--preset fast`, `quality` | chưa |
-| Số worker, đường GPU | nhân vật lý − 1, chặn bởi VRAM và 4 worker mỗi NVENC | RTX 3060 Laptop ([r29](rounds/r29.md), [r30](rounds/r30.md)) | `--workers` thấp và cao hơn mặc định | RTX 5060: reel 3,58 s ở 4 worker, 2,81 s ở 8 ([r54](rounds/r54.md)) |
+| Số worker, đường GPU | nhân vật lý − 1, chặn bởi VRAM và 4 worker mỗi NVENC | RTX 3060 Laptop ([r29](rounds/r29.md), [r30](rounds/r30.md)) | `--workers` thấp và cao hơn mặc định | RTX 5060: reel 3,58 s (w=4) → 2,81 s (w=8) ([r54](rounds/r54.md)); RX 9060 XT: reel ấm 3,48 s (w=4) → 2,65 s (w=6) / 2,58 s (w=8) ([r64](rounds/r64.md)) |
 | Số worker, backend CPU | số luồng − 1 khi encode bằng x264, tối đa 8 | 4 vCPU ([r50](rounds/r50.md), [r61](rounds/r61.md)) | `--workers` | T4: 1 và 2 worker như nhau ([r53](rounds/r53.md)). Máy ảo Mac: tự động 5, nhưng 1–2 nhanh hơn 1,1–2,2× ([r63](rounds/r63.md)) |
 | Giới hạn worker cho clip ngắn | độ dài × subframe: ≤ 4 s → 1, ≤ 8 s → 2 | RTX 3060 Laptop ([r38](rounds/r38.md)) | `SEEK2MP4_DURATION_WORKER_CAP=0` | RTX 5060, blur 8: chậm 35%, đã sửa ([r54](rounds/r54.md)) |
 | Nhịp paint | 720 Hz; atlas 480; WebGL từ 3 worker 360; canvas sang canvas 240 | RTX 3060 Laptop, nơi một paint tốn ~1,35 ms ([r13](rounds/r13.md), [r31](rounds/r31.md), [r34](rounds/r34.md)) | `SEEK2MP4_PAINT_RATE` | backend CPU: đổi nhịp không ăn thua ([r61](rounds/r61.md)) |

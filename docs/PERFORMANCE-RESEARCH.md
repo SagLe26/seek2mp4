@@ -11,7 +11,7 @@ Trang này trả lời hai câu: đã thử những gì, và kết quả ra sao.
 
 **Hiện trạng (12/2026).** Mỗi frame đi qua hai nửa. Nửa ống dẫn (texture → encoder → MP4) đã sát trần NVENC trên trang nhẹ. Nửa Chromium (JS, layout, raster) là nút thắt trên trang nặng. Máy không có NVIDIA thì bị chặn bởi CPU. "Sát trần" chỉ đúng với máy và cài đặt đã đo: đã nhiều lần kết luận "hết mức" rồi vòng sau lại nhanh hơn (r00, r14, r50, r52).
 
-r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
+r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
 
 ## Đã thử gì, theo chủ đề
 
@@ -140,16 +140,17 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 - **Đã bác bỏ:** bỏ reset compositor ở segment đầu (r18); chỉ cho 1 frame chờ vẽ (r33); cờ Skia/Chromium (r34); đồng bộ rẻ trên shared texture, hạ cấp layer rồi nâng lại (r36); `weightp=0`, `-threads 1`, đổ lỗi cho capture (r59). [Bằng chứng](research/refuted.md#byte-lặp-lại)
 - **Còn mở:** DOM/CSS nặng trên GPU (r32, r36); capture trên HD 630 (r56–r58); cướp việc ở blur 8 với 2 worker (r54); chữ variable font (r55).
 
-### Intel iGPU
+### Intel iGPU và AMD GPU (Media Foundation)
 
 | Vòng | Đã thử | Kết quả | ~token |
 | --- | --- | --- | --- |
 | [r56](research/rounds/r56.md) ✅ | Chồng ffmpeg ở ranh giới segment (QuickSync) | `dom-motion` 12 s −8,5% | 3.4k |
 | [r57](research/rounds/r57.md) ✅ | Direct QuickSync, không copy, qua Media Foundation | `dom-motion` 6 s: 8,23 → 4,08 s | 2.2k |
 | [r58](research/rounds/r58.md) ✅ | Nút thắt chuyển sang engine 3D: encode low-power (VDENC) | `dom-motion` 6 s: 4,08 → 3,49 s, file nhỏ một nửa | 2.9k |
+| [r64](research/rounds/r64.md) ✅ | Direct AMF trên RX 9060 XT: bỏ marker treo 2 s, tắt cờ low-latency nối tiếp hoá, mở `coopSteal` cho MF, bật mặc định | `dom-motion` 6 s: 3,67 → 0,90 s lạnh (4,7× Playwright), 0,48 s ấm (748 fps, 96,6% VCN); `canvas-reel`: 6,16 → 4,22 s lạnh, 2,65 s ấm (w=6) | 3.3k |
 
-- **Đã bác bỏ:** phần cứng QuickSync là trần, cờ khởi tạo QSV, nhiều lệnh ghi pipe, 2 worker trên 2 nhân, đọc về NV12 (r56); capture là nút thắt, kích hoạt encoder sớm, kernel bận do driver đồ hoạ (r58). [Bằng chứng](research/refuted.md#intel-igpu)
-- **Còn mở:** page fault của canvas 2D trong Chromium (tới ~20–25% CPU máy 2 nhân); ICQ cho file nhỏ hơn; iGPU đời mới; AMD qua cùng đường này.
+- **Đã bác bỏ:** phần cứng QuickSync là trần, cờ khởi tạo QSV, nhiều lệnh ghi pipe, 2 worker trên 2 nhân, đọc về NV12 (r56); capture là nút thắt, kích hoạt encoder sớm, kernel bận do driver đồ hoạ (r58); `MF_LOW_LATENCY`/`AVLowLatencyMode` có lợi hoặc vô hại trên AMD, AMD có vách QP như NVENC, `h264_mf` chậm hơn `h264_amf` là do phần cứng MFT chứ không phải cờ low-latency (r64). [Bằng chứng](research/refuted.md#intel-igpu)
+- **Còn mở:** page fault của canvas 2D trong Chromium trên Intel 2 nhân; ICQ cho Intel; iGPU Intel mới hơn; nâng trần 4 worker cho máy mạnh khi chạy ấm.
 
 ### CPU: Linux, macOS, Colab
 

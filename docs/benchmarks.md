@@ -165,9 +165,40 @@ Canvas reel (`seek2mp4 bench`, 15 s 1080p60), 3 cold runs each:
 - **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers, 0.2.3) took 10.95 s on 6 s and 18.12 s on the 2 s blur clip.
 - **Checked:** all five AI-generated pages of `bench/ai-pages`, sizes from 640x360 to 1920x1080 (correct dimensions and frame counts, no decode errors), `renderStream()` and `-o -` (fMP4), CMAF chunks, the warm renderer and the daemon, `<video>` pages, and the frozen-page check (`STATIC_OUTPUT`). The Windows test suite runs these on Direct QuickSync.
 
+## Current numbers: Windows with an AMD GPU (Direct AMF)
+
+Measured in December 2026 on a desktop with an Intel Core i5-14400F (10 cores / 16 threads), AMD Radeon RX 9060 XT (16 GB VRAM, driver 32.0.32015.7029), Windows 11 build 26100 (High performance power plan), Node 26.15.1, ffmpeg 9.1 (Gyan, `h264_amf` and `libx264`). An unrelated background process (`nvhost.exe`) kept 1.3–3.4% of the Video Codec Engine busy during the runs; interleaved A/B pairs share the same background load.
+
+seek2mp4 encodes on AMD GPUs through **Direct AMF** by default: the AMD driver's Media Foundation H.264 encoder (`AMDh264Encoder`) takes the NV12 textures straight from VRAM like Direct NVENC, and seek2mp4 writes the MP4 itself (no CPU readback, no pipe, no ffmpeg; `SEEK2MP4_MF=0` goes back to `h264_amf` through ffmpeg). On AMD, Media Foundation low-latency attributes (`MF_LOW_LATENCY` and `CODECAPI_AVLowLatencyMode`) serialize frames inside `AMDh264Encoder` and cut single-worker throughput by ~3x, and `MFT_MESSAGE_COMMAND_MARKER` is accepted without ever firing `METransformMarker`; skipping both on AMD and enabling cooperative straggler rendering for Media Foundation puts Direct AMF at **96.6% of VCN 5.0 utilization (748–760 fps at 1080p60)** with byte-identical decoded pixels against `ffmpeg h264_amf` (`PSNR = inf`).
+
+Interleaved medians (3 runs each, `examples/dom-motion.html` at 1080x1920@60, QP 14, default preset; Playwright baseline with 6 Chromium browsers, JPEG q90 piped to `ffmpeg h264_amf` at the same QP 14):
+
+| Clip (`dom-motion` 1080x1920@60, cold) | Playwright x6 + `h264_amf` | seek2mp4 `SEEK2MP4_MF=0` (`h264_amf`) | seek2mp4 Direct AMF | Direct AMF vs Playwright |
+| --- | --- | --- | --- | --- |
+| 6 s, no blur (2 workers) | 4.22 s (4.22–4.23 s) | 1.86 s (1.82–1.87 s) | **0.90 s** (0.89–0.96 s; `bench` 1.06 s) | **4.7x** |
+| 6 s, warm (`--warm 3`, 2 workers) | — | 0.97 s | **0.48 s** (748 fps, 12.5x realtime) | **8.8x** |
+| 6 s, `--subframes 8` (3 workers) | 26.92 s (26.92–27.21 s) | 2.82 s (2.81–2.85 s) | **1.87 s** (1.86–1.91 s; `bench` 2.06 s; warm 1.49 s) | **14.4x** |
+| 6 s, `--encoder x264` (Playwright with `libx264`) | 4.47 s | 2.50 s | — | 1.8x |
+
+Five-page benchmark corpus (15 s, 1920x1080@60, QP 14, warm `--warm 2`/`--warm 3`, auto 4 workers unless noted):
+
+| Page | `x264` | `SEEK2MP4_MF=0` (`h264_amf`) | Direct AMF | Direct AMF vs `h264_amf` |
+| --- | --- | --- | --- | --- |
+| `canvas-reel` (cold, auto 4 workers) | 7.49 s | 6.16 s | **4.22 s** (4.17–4.31 s; `render` A/B 3.98 s) | **1.46x** |
+| `canvas-reel` (warm, 4 workers) | 6.66 s | 5.18 s (best 5.02 s) | **3.48 s** (best 3.37 s, 267 fps) | **1.49x** |
+| `canvas-reel` (warm, `--workers 6`) | — | 4.71 s (best 4.70 s) | **2.66 s** (best 2.65 s, 340 fps; `--workers 8`: 2.58 s) | **1.77x** |
+| `dom-motion` (warm, 4 workers) | — | — | **1.20 s** (750 fps, 12.5x realtime; 12 s: 0.95 s / 760 fps) | — |
+| `webgl` (warm, 4 workers) | — | — | **1.25 s** (719 fps, 12.0x realtime) | — |
+| `motion-dom` (warm, 4 workers) | — | — | **1.58 s** (569 fps, 9.5x realtime) | — |
+| `effects` (warm, 4 workers) | — | — | **1.63 s** (551 fps, 9.2x realtime) | — |
+
+- **Presets and QP.** On RX 9060 XT, `--preset fast` and `--preset balanced` produce the exact same H.264 bitstream and speed (0.48–0.49 s warm on 6 s `dom-motion`); `--preset quality` takes 1.05 s warm (343 fps, 2.4% smaller file). Unlike NVIDIA NVENC's QP 11 cliff, AMD VCN 5.0 is flat across QP 8–22 (1.31–1.40 s on 12 s `dom-motion`, 9.05 → 1.67 MB), so the default stays QP 14.
+- **Byte repeatability and quality.** Decoded frames match `ffmpeg h264_amf` with `PSNR = inf` on both `dom-motion` (2.05 MB) and `canvas-reel` (88.30 MB). All interleaved cold runs (`canvas-reel`, `dom-motion`, `dom-motion --subframes 8`) produced identical SHA-256 hashes 3/3 times, including with cooperative straggler rendering active. Full `npm test` passed on Direct AMF (250 pass, 0 fail, 20 skipped).
+- **Details and six-question analysis:** [research round 64](research/rounds/r64.md).
+
 ### Over SSH or as a service
 
-Windows runs SSH sessions and services in session 0, which has no desktop. There, Chromium could not create a WebGL2 context on this machine, and `setup` failed with `No usable hardware GPU in Electron: WebGL2 context unavailable`, although the same command in the logged-on desktop session found the GPU. To render on a Windows machine you reach over SSH, start the command in the user's desktop session (for example with a scheduled task set to run only when the user is logged on), or use `SEEK2MP4_BACKEND=cpu`. Not yet checked with an NVIDIA GPU.
+Windows runs SSH sessions and services in session 0, which has no desktop. On the Intel HD 630 machine, Chromium could not create a WebGL2 context there and `setup` failed with `No usable hardware GPU in Electron: WebGL2 context unavailable`. On the AMD RX 9060 XT machine, the GPU probe succeeded in session 0, but the self-test render stalled (`stream stalled waiting for subframe 1/30`), while the same command in the logged-on desktop session (session 1) worked. To render on a Windows machine you reach over SSH, start the command in the user's desktop session (for example with a scheduled task set to run only when the user is logged on), or use `SEEK2MP4_BACKEND=cpu`. Not yet checked with an NVIDIA GPU.
 
 ## Current numbers: Linux and Colab (CPU backend)
 

@@ -988,7 +988,7 @@ static int detect_physical_cpu_cores() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Media Foundation hardware H.264 encoder (Intel QuickSync; AMD with SEEK2MP4_MF=1). The engine's
+// Media Foundation hardware H.264 encoder (Intel QuickSync and AMD AMF). The engine's
 // NV12 ring goes to the encoder MFT as D3D11 surfaces, so frames never leave the GPU, like Direct
 // NVENC. Measured on an Intel HD Graphics 630: 1080x1920 at ~171 fps, against 97-111 fps for
 // ffmpeg h264_qsv fed from system memory; a flushed encoder whose media types are set again writes
@@ -1044,15 +1044,13 @@ static bool mf_vendor_has_encoder(UINT vendorId) {
   return vendorId == 0x8086 || vendorId == 0x1002 || vendorId == 0x1022;
 }
 
-// Whether this engine may encode through Media Foundation: Intel by default, AMD only with
-// SEEK2MP4_MF=1 (not measured yet), never with SEEK2MP4_MF=0.
+// Whether this engine may encode through Media Foundation: Intel and AMD by default, never with
+// SEEK2MP4_MF=0.
 static bool mf_vendor_allowed(UINT vendorId) {
   char b[8] = {};
   DWORD n = GetEnvironmentVariableA("SEEK2MP4_MF", b, sizeof(b));
   if (n > 0 && b[0] == '0') return false;
-  if (vendorId == 0x8086) return true;
-  if (vendorId == 0x1002 || vendorId == 0x1022) return n > 0 && b[0] == '1';
-  return false;
+  return vendorId == 0x8086 || vendorId == 0x1002 || vendorId == 0x1022;
 }
 
 static bool dxgi_adapter_of(ID3D11Device* dev, LUID& luid, UINT& vendorId) {
@@ -1836,6 +1834,7 @@ struct Engine {
   bool mfProvidesSamples = false;
   DWORD mfOutCb = 0;
   std::string mfEncoderName;
+  UINT mfVendor = 0;             // DXGI vendor of the render adapter (0x1002/0x1022 = AMD)
   // SEEK2MP4_MF_TRACE=<file>: append "segment frame hash" of every NV12 frame given to the encoder
   // (diagnostics: tells capture differences from encoder differences).
   FILE* mfTraceFp = nullptr;
@@ -2912,7 +2911,8 @@ struct Engine {
         mfSh->events.clear();
         if (!mfSh->ended) mfSh->err = S_OK;
       }
-      if (SUCCEEDED(mfT->ProcessMessage(MFT_MESSAGE_COMMAND_MARKER, (ULONG_PTR)++mfMarkerSeq))) marker = 1;
+      const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
+      if (!amdMft && SUCCEEDED(mfT->ProcessMessage(MFT_MESSAGE_COMMAND_MARKER, (ULONG_PTR)++mfMarkerSeq))) marker = 1;
       if (!mfSetTypes()) return -1;
       if (FAILED(mfT->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return -1;
     }
@@ -2948,6 +2948,7 @@ struct Engine {
     if ((sup & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0) return false;
     LUID luid = {}; UINT vendor = 0;
     if (!dxgi_adapter_of(dev, luid, vendor) || !mf_vendor_allowed(vendor)) return false;
+    mfVendor = vendor;
     mfEncoderName = mf_find_h264_encoder(luid, &mfAct);
     if (!mfAct) return false;
     for (int i = 0; i < NVENC_RING; i++) {
@@ -3003,7 +3004,8 @@ struct Engine {
     UINT32 isAsync = 0;
     at->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync);
     if (isAsync) at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-    at->SetUINT32(MF_LOW_LATENCY, TRUE);
+    const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
+    if (!amdMft) at->SetUINT32(MF_LOW_LATENCY, TRUE);
     at->Release();
     if (!isAsync) return "asynchronous mode"; // hardware encoder MFTs are asynchronous; this thread is event-driven
     if (FAILED(MFCreateDXGIDeviceManager(&mfEncToken, &mfEncMgr)) || !mfEncMgr ||
@@ -3025,7 +3027,7 @@ struct Engine {
         !setVal(CODECAPI_AVEncVideoEncodeQP, VT_UI8, (ULONGLONG)qp) ||
         !setVal(CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0)) return "constant QP without B-frames";
     setVal(CODECAPI_AVEncMPVGOPSize, VT_UI4, 250);
-    setVal(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
+    if (!amdMft) setVal(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
     // --preset fast | balanced | quality: Intel maps 0-33 / 34-66 / 67-100 to target usage 7 / 4 / 1.
     setVal(CODECAPI_AVEncCommonQualityVsSpeed, VT_UI4, presetMode == 1 ? 0 : (presetMode == 2 ? 100 : 50));
     setVal(CODECAPI_AVEncH264CABACEnable, VT_BOOL, 1);
@@ -3075,6 +3077,9 @@ struct Engine {
     int drainState = 0;          // 1 = end of segment asked, 2 = drain sent
     bool failed = false;
     bool awaitMarker = false;    // requests before the reset marker belong to the flushed stream
+    bool markerBroken = false;   // this MFT accepted COMMAND_MARKER but never fired METransformMarker
+    const bool amdMft = mfVendor == 0x1002 || mfVendor == 0x1022;
+    const double markerTimeoutMs = amdMft ? 100.0 : 2000.0;
     int skippedReq = 0;          // requests skipped while waiting for the marker
     double markerSentAt = 0;
     const LONGLONG dur = 10000000LL / std::max(1, fps);
@@ -3158,7 +3163,7 @@ struct Engine {
         }
         if (smp) smp->Release();
         if (buf) buf->Release();
-        if (hr == MF_E_NOTACCEPTING) { credits = 0; break; } // a stale request: wait for the next one
+        if (hr == MF_E_NOTACCEPTING) { if (credits > 0) credits--; break; } // a stale request: drop only this credit
         if (FAILED(hr)) {
           char m[256];
           snprintf(m, sizeof(m), "Media Foundation encoder (%s): ProcessInput failed (0x%08lx) [frame %d, input %d and request %d since reset %d %.0f ms ago, credits %d, in flight %zu]",
@@ -3253,11 +3258,16 @@ struct Engine {
         std::unique_lock<std::mutex> lk(sh->m);
         auto ready = [&]() { return !sh->tasks.empty() || !sh->events.empty() || (!failed && (FAILED(sh->err) || sh->ended)); };
         if (awaitMarker && !pending.empty()) {
-          // An encoder that takes the marker but never answers it: after 2 s, count the requests that
-          // were skipped, as before markers were used.
-          double left = 2000.0 - (now_ms() - markerSentAt);
+          // An encoder that takes the marker but never answers it: after the timeout, count the
+          // requests that were skipped, as before markers were used. AMD's MFT accepts
+          // COMMAND_MARKER but never fires METransformMarker (RX 9060 XT: every segment reset
+          // paid the full 2 s), so AMD gets a short timeout and, once proven markerless, no wait
+          // at all; a stale request answered after that is handled as MF_E_NOTACCEPTING in
+          // submitPending, unlike the Intel encoder's E_FAIL. Intel keeps the 2 s marker wait.
+          double left = markerTimeoutMs - (now_ms() - markerSentAt);
           if (left <= 0 || !sh->cv.wait_for(lk, std::chrono::milliseconds((long long)left), ready)) {
             awaitMarker = false;
+            if (amdMft) markerBroken = true;
             credits += skippedReq;
             skippedReq = 0;
             lk.unlock();
@@ -3309,7 +3319,7 @@ struct Engine {
         failed = false;
         dgInputs = 0; dgNeed = 0; dgResets++; dgResetAt = now_ms();
         int rs = mfResetStream();
-        awaitMarker = rs == 1;
+        awaitMarker = rs == 1 && !markerBroken;
         skippedReq = 0;
         markerSentAt = now_ms();
         if (rs < 0) setErr("Media Foundation encoder reset failed");
