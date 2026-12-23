@@ -330,6 +330,8 @@ function isValidCachedGpuCaps(c: unknown): c is GpuCapabilities {
         ? (o.amfAvailable === undefined || typeof o.amfAvailable === 'boolean')
         : typeof o.amfAvailable === 'boolean'
     )
+    && (o.computeFlowAvailable === undefined || typeof o.computeFlowAvailable === 'boolean')
+    && (o.opticalFlowSource === undefined || typeof o.opticalFlowSource === 'string')
     && Array.isArray(o.gpus)
   );
 }
@@ -592,6 +594,11 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
         ? 'Direct AMF (amfrt64.dll; frames stay on the GPU; ffmpeg not needed)'
         : `Direct ${mfKind === 'qsv' ? 'QuickSync' : 'AMF'} through Media Foundation: ${caps.mfEncoder} (frames stay on the GPU; ffmpeg not needed)`
     });
+    if (mfKind === 'amf') {
+      checks.push(caps.computeFlowAvailable
+        ? { id: 'nvof', status: 'ok', summary: 'Optical-flow motion blur (--blur-mode optical-flow / --nvof): D3D11 compute flow' }
+        : { id: 'nvof', status: 'warn', summary: 'Optical-flow motion blur unavailable on this GPU' });
+    }
   } else if (caps.nvencAvailable) {
     checks.push({ id: 'nvenc', status: 'ok', summary: `Direct NVENC: ${caps.nvencEngines} engine${caps.nvencEngines === 1 ? '' : 's'}` });
     checks.push(caps.nvofAvailable

@@ -46,6 +46,11 @@ const shaderNames = [
   'kNvofDilateVCsHlsl',
   'kNvofBlurNv12CsHlsl',
   'kNvofBlurYuvCsHlsl',
+  'kCsFlowDownsampleHlsl',
+  'kCsFlowMatchCoarseHlsl',
+  'kCsFlowMatchRefineHlsl',
+  'kCsFlowMedian3x3Hlsl',
+  'kCsFlowFinalizeL0Hlsl',
   'kCompositeVideoNv12CsHlsl',
   'kCompositeVideoBgraCsHlsl',
   'kStillDigestCsHlsl'

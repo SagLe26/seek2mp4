@@ -171,6 +171,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
   const nvencActive = Boolean(initRes.nvencActive);
   const directEncoder = String(initRes.directEncoder || (nvencActive ? 'nvenc' : ''));
   const nvofActive = Boolean(initRes.nvofActive);
+  const flowSource = String(initRes.flowSource || '');
 
   let ff = null;
   let ffExit = null;
@@ -940,6 +941,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
     nvencActive,
     directEncoder,
     nvofActive,
+    flowSource,
     openNativeVideo,
     updateNativeVideoRect,
     closeNativeVideo,

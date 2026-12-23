@@ -206,6 +206,10 @@ export interface GpuCapabilities {
   gpus: GpuDeviceCapability[];
   nvofAvailable: boolean;
   nvofApiVersion: string;
+  /** Compute-shader optical flow available on AMD or NVIDIA D3D11 adapters. */
+  computeFlowAvailable?: boolean;
+  /** Active optical-flow source on this machine ("nvof", "compute", or ""). */
+  opticalFlowSource?: string;
   /** PCI vendor of the render adapter (0x8086 Intel, 0x1002 AMD, 0x10de NVIDIA), 0 if unknown. */
   adapterVendorId: number;
   /** Hardware H.264 encoder MFT of an Intel or AMD render adapter ("" if none). */
@@ -718,13 +722,17 @@ function sanitizeNvencForVendor(caps: GpuCapabilities): GpuCapabilities {
   // no segment at all. Direct NVENC frames stay on the render adapter, so only trust the probe
   // when that adapter is NVIDIA; an unknown vendor (0) keeps the old behaviour.
   if (caps.adapterVendorId && caps.adapterVendorId !== 0x10de) {
+    const isAmd = caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022;
     return {
       ...caps,
       nvencAvailable: false,
       nvencEngines: 0,
       nvencEnginesSource: 'none',
       nvofAvailable: false,
-      nvofApiVersion: ''
+      nvofApiVersion: '',
+      ...(isAmd && caps.computeFlowAvailable
+        ? { computeFlowAvailable: true, opticalFlowSource: 'compute' }
+        : {})
     };
   }
   return caps;
@@ -789,6 +797,8 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
           : [],
         nvofAvailable: Boolean(c.nvofAvailable),
         nvofApiVersion: String(c.nvofApiVersion || ''),
+        computeFlowAvailable: Boolean(c.computeFlowAvailable),
+        opticalFlowSource: String(c.opticalFlowSource || ''),
         adapterVendorId: Number(c.adapterVendorId) || 0,
         mfEncoder: String(c.mfEncoder || ''),
         amfAvailable: Boolean(c.amfAvailable)
@@ -811,6 +821,8 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
     gpus: [],
     nvofAvailable: false,
     nvofApiVersion: '',
+    computeFlowAvailable: false,
+    opticalFlowSource: '',
     adapterVendorId: 0,
     mfEncoder: '',
     amfAvailable: false
@@ -904,6 +916,43 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     workers = Math.min(workers, input.segments);
   }
   return Math.max(1, workers);
+}
+
+/**
+ * Hardware upper limit for adaptive worker scaling.
+ * Reserves 1 physical core and 20% VRAM headroom (+ 1 GiB baseline, ~700 MiB/worker),
+ * and caps AMD at 6 until the 8-worker variance on canvas-reel is explained.
+ */
+export function computeMaxWorkers(input: DefaultWorkersInput & { adapterVendorId?: number }): number {
+  if (input.backend === 'cpu') return computeDefaultWorkers(input);
+  const physicalCores = Number(input.physicalCores) || 0;
+  const logicalCores = Math.max(1, Number(input.logicalCores) || 1);
+  const vramMiB = Number(input.vramMiB) || 0;
+  const isAmd = input.adapterVendorId === 0x1002 || input.adapterVendorId === 0x1022;
+  const nvencEngines = input.encoder === 'nvenc' ? Math.max(1, Number(input.nvencEngines) || 1) : 0;
+  const cpuCap = physicalCores > 0
+    ? Math.max(1, physicalCores - 1)
+    : Math.max(1, Math.floor(logicalCores / 2));
+  const vramCap = vramMiB > 0
+    ? Math.max(1, Math.floor((vramMiB * 0.8 - 1024) / 700))
+    : Infinity;
+  const hwCap = Math.min(cpuCap, vramCap);
+  const encCap = isAmd ? 6 : Math.max(4, nvencEngines * 4);
+  let max = Math.max(1, Math.min(hwCap, encCap));
+  if (
+    typeof input.durationSec === 'number'
+    && Number.isFinite(input.durationSec)
+    && input.durationSec > 0
+    && process.env.SEEK2MP4_DURATION_WORKER_CAP !== '0'
+  ) {
+    const captureSec = input.durationSec * Math.max(1, Math.floor(Number(input.subframes) || 1));
+    if (captureSec <= 4) max = Math.min(max, 1);
+    else if (captureSec <= 8) max = Math.min(max, 2);
+  }
+  if (typeof input.segments === 'number' && input.segments > 0) {
+    max = Math.min(max, input.segments);
+  }
+  return Math.max(1, max);
 }
 
 // Direct encoders that were found but could not start in this process (old GPU/driver, refused frame
@@ -2261,11 +2310,19 @@ function resolveRuntimeConfig(opts: {
     if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') {
       throw new Error('blurMode "optical-flow" (--nvof) requires the native D3D11 backend (unset SEEK2MP4_BACKEND=webgl).');
     }
-    if (!gpuCaps.nvofAvailable && usedCachedGpuCaps) {
+    const forceCompute = /^(?:compute|cs)$/i.test(String(process.env.SEEK2MP4_FLOW_SOURCE || '').trim());
+    const hasOpticalFlow = (c: GpuCapabilities) => {
+      const isAmd = c.adapterVendorId === 0x1002 || c.adapterVendorId === 0x1022;
+      const isNv = c.adapterVendorId === 0x10de || (c.adapterVendorId === 0 && c.nvofAvailable);
+      if (isAmd && c.computeFlowAvailable) return true;
+      if (forceCompute && isNv && c.computeFlowAvailable) return true;
+      return Boolean(c.nvofAvailable);
+    };
+    if (!hasOpticalFlow(gpuCaps) && usedCachedGpuCaps) {
       ({ caps: gpuCaps, fromSetupCache: usedCachedGpuCaps } = resolveGpuCapabilitiesInternal(true));
     }
-    if (!gpuCaps.nvofAvailable) {
-      throw new Error('blurMode "optical-flow" (--nvof) requires an NVIDIA Turing+ GPU with nvofapi64.dll (NVOF unavailable on this machine).');
+    if (!hasOpticalFlow(gpuCaps)) {
+      throw new Error('blurMode "optical-flow" (--nvof) requires an NVIDIA Turing+ GPU with nvofapi64.dll or an AMD GPU on Windows.');
     }
   }
 
@@ -2328,8 +2385,25 @@ function resolveRuntimeConfig(opts: {
     subframes
   });
   const requestedWorkers = opts.workers ?? defaultWorkers;
+  const isAmdGpu = gpuCaps.adapterVendorId === 0x1002 || gpuCaps.adapterVendorId === 0x1022;
+  const adaptiveEnv = String(process.env.SEEK2MP4_ADAPTIVE_WORKERS ?? '').trim();
+  // Default on for AMD; on NVIDIA, opt in with SEEK2MP4_ADAPTIVE_WORKERS=1 until verified on >6-core hosts.
+  const adaptiveOn = adaptiveEnv === '1' || (adaptiveEnv !== '0' && isAmdGpu);
+  const maxWorkers = (opts.workers !== undefined || !adaptiveOn || backend !== 'gpu')
+    ? requestedWorkers
+    : Math.max(requestedWorkers, computeMaxWorkers({
+        physicalCores: gpuCaps.physicalCores,
+        logicalCores: os.cpus().length,
+        vramMiB: gpuCaps.vramMiB,
+        nvencEngines: detectedNvencEngines,
+        encoder,
+        durationSec: opts.durationSec,
+        backend,
+        subframes,
+        adapterVendorId: gpuCaps.adapterVendorId
+      }));
 
-  return { backend, transparent, blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, gpuCaps, usedCachedGpuCaps };
+  return { backend, transparent, blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, maxWorkers, gpuCaps, usedCachedGpuCaps };
 }
 
 /**
@@ -2441,7 +2515,7 @@ function assertBackendSupports(opts: { atlas?: boolean; blurMode?: BlurMode }): 
     ? 'SEEK2MP4_BACKEND=cpu is set'
     : `this machine runs ${process.platform}, which has no Direct3D 11`;
   if (opts.blurMode === 'optical-flow') {
-    throw new Error(`blurMode "optical-flow" (--nvof) needs the Windows GPU backend with an NVIDIA GPU (${where}). Use subframes (--subframes N) for motion blur instead.`);
+    throw new Error(`blurMode "optical-flow" (--nvof) needs the Windows GPU backend with an NVIDIA or AMD GPU (${where}). Use subframes (--subframes N) for motion blur instead.`);
   }
   if (opts.atlas) {
     throw new Error(`--atlas needs the Windows GPU backend (${where}).`);
@@ -2575,7 +2649,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           compositeTransforms: options.compositeTransforms !== false,
           backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc), workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc),
+          workers: effectiveWorkers,
+          maxWorkers: options.workers !== undefined || options.atlas ? effectiveWorkers : Math.min(rc.maxWorkers, segments.length),
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
@@ -2652,6 +2728,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       });
       for (const w of warnings) process.stderr.write(w + '\n');
 
+      const finalWorkers = Math.max(effectiveWorkers, poolResult.workersUsed ?? effectiveWorkers);
       return {
         frames: totalFrames,
         wallMs: Math.round(performance.now() - tStart),
@@ -2662,12 +2739,12 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         muxMs: muxRes!.muxMs,
         nvencEngines: rc.detectedNvencEngines,
         segments: segments.length,
-        workers: effectiveWorkers,
+        workers: finalWorkers,
         audio: Boolean(audioTrack),
         ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack, format) } : {}),
         gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
         segmentStats: poolResult.stats,
-        poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers),
+        poolStats: computePoolTelemetry(poolResult.stats, finalWorkers),
         ...(warnings.length > 0 ? { warnings } : {})
       };
     } finally {
@@ -2821,7 +2898,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     compositeTransforms: options.compositeTransforms !== false,
     backend: rc.backend, transparent, holdFrames: options.holdFrames,
     blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-    ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc), workers: rc.requestedWorkers,
+    ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc),
+    workers: rc.requestedWorkers,
+    maxWorkers: options.workers !== undefined || options.atlas ? rc.requestedWorkers : rc.maxWorkers,
     expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
     expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
     tmpDir, waitReady: true
@@ -2970,8 +3049,29 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             encoder: jobEncoder, tmpDir: jobTmpDir, audioTrack
           });
         }
+        const jobCaptureSec = job.duration * Math.max(1, Math.floor(rc.subframes || 1));
+        const jobIsShort = options.workers === undefined && process.env.SEEK2MP4_DURATION_WORKER_CAP !== '0' && jobCaptureSec <= 8;
+        const jobStartW = options.workers !== undefined
+          ? Math.min(options.workers, segments.length)
+          : Math.min(computeDefaultWorkers({
+              physicalCores: rc.gpuCaps.physicalCores,
+              logicalCores: os.cpus().length,
+              vramMiB: rc.gpuCaps.vramMiB,
+              nvencEngines: rc.detectedNvencEngines,
+              encoder: jobEncoder,
+              durationSec: job.duration,
+              backend: rc.backend,
+              subframes: rc.subframes,
+              segments: segments.length
+            }), segments.length);
+        const jobMaxW = (options.workers !== undefined || options.atlas || jobIsShort)
+          ? jobStartW
+          : Math.min(rc.maxWorkers, segments.length);
         const res = await pool.runJob({
           url: jobUrl, seekMode: seekWire, loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
+          startWorkers: jobStartW,
+          maxWorkers: jobMaxW,
+          isShortClip: jobIsShort,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onAvccSegment: writer?.push,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
@@ -3003,7 +3103,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (fmp4Fd !== null) { try { fs.closeSync(fmp4Fd); } catch {} fmp4Fd = null; }
           if (directStream) pool.releaseShm();
         }
-        const usedWorkers = Math.min(pool.workerCount, segments.length);
+        const usedWorkers = Math.min(Math.max(1, res.workersUsed ?? pool.workerCount), segments.length);
         const warnings = buildRenderWarnings({
           vtObservers: res.vtObservers,
           vtAudio: res.vtAudio,
@@ -3103,7 +3203,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           }
           stream.end();
           pool.releaseShm();
-          const usedWorkers = Math.min(pool.workerCount, segments.length);
+          const usedWorkers = Math.min(Math.max(1, res.workersUsed ?? pool.workerCount), segments.length);
           const warnings = buildRenderWarnings({
             vtObservers: res.vtObservers,
             vtAudio: res.vtAudio,

@@ -720,6 +720,336 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 }
 )HLSL";
 
+static const char* kCsFlowDownsampleHlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if ((int)id.x >= dstW || (int)id.y >= dstH) return;
+  int2 s = int2(id.x * 2u, id.y * 2u);
+  int2 lim = int2(srcW - 1, srcH - 1);
+  float3 c = src.Load(int3(clamp(s, int2(0, 0), lim), 0)).rgb
+           + src.Load(int3(clamp(s + int2(1, 0), int2(0, 0), lim), 0)).rgb
+           + src.Load(int3(clamp(s + int2(0, 1), int2(0, 0), lim), 0)).rgb
+           + src.Load(int3(clamp(s + int2(1, 1), int2(0, 0), lim), 0)).rgb;
+  dst[id.xy] = float4(c * 0.25, 1.0);
+}
+)HLSL";
+
+static const char* kCsFlowMatchCoarseHlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float4> prevTex : register(t0);
+Texture2D<float4> nextTex : register(t1);
+RWTexture2D<float2> outFlow : register(u0);
+float patchSad3(int2 p, int2 v, int2 lim) {
+  float s = 0.0;
+  [unroll]
+  for (int dy = -1; dy <= 1; dy++) {
+    [unroll]
+    for (int dx = -1; dx <= 1; dx++) {
+      int2 p0 = clamp(p + int2(dx, dy), int2(0, 0), lim);
+      int2 p1 = clamp(p0 + v, int2(0, 0), lim);
+      float3 d = abs(prevTex.Load(int3(p0, 0)).rgb - nextTex.Load(int3(p1, 0)).rgb);
+      s += d.r + d.g + d.b;
+    }
+  }
+  return s * (1.0 / 27.0);
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if ((int)id.x >= dstW || (int)id.y >= dstH) return;
+  int2 p = int2(id.xy);
+  int2 lim = int2(srcW - 1, srcH - 1);
+  float bestCost = patchSad3(p, int2(0, 0), lim);
+  int2 bestV = int2(0, 0);
+  int r = radius;
+  for (int oy = -r; oy <= r; oy++) {
+    for (int ox = -r; ox <= r; ox++) {
+      if (ox == 0 && oy == 0) continue;
+      int2 v = int2(ox, oy);
+      float cost = patchSad3(p, v, lim) + 0.0005 * (float)(abs(ox) + abs(oy));
+      if (cost < bestCost) { bestCost = cost; bestV = v; }
+    }
+  }
+  outFlow[id.xy] = float2(bestV);
+}
+)HLSL";
+
+static const char* kCsFlowMatchRefineHlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float4> prevTex : register(t0);
+Texture2D<float4> nextTex : register(t1);
+Texture2D<float2> coarseFlow : register(t2);
+RWTexture2D<float2> outFlow : register(u0);
+float evalPatch(int2 p, int2 v, int2 lim) {
+  float s = 0.0;
+  if (coordScale >= 2) {
+    [unroll]
+    for (int dy = -1; dy <= 2; dy++) {
+      [unroll]
+      for (int dx = -1; dx <= 2; dx++) {
+        int2 p0 = clamp(p + int2(dx, dy), int2(0, 0), lim);
+        int2 p1 = clamp(p0 + v, int2(0, 0), lim);
+        float3 d = abs(prevTex.Load(int3(p0, 0)).rgb - nextTex.Load(int3(p1, 0)).rgb);
+        s += d.r + d.g + d.b;
+      }
+    }
+    return s * (1.0 / 48.0);
+  }
+  [unroll]
+  for (int dy = -1; dy <= 1; dy++) {
+    [unroll]
+    for (int dx = -1; dx <= 1; dx++) {
+      int2 p0 = clamp(p + int2(dx, dy), int2(0, 0), lim);
+      int2 p1 = clamp(p0 + v, int2(0, 0), lim);
+      float3 d = abs(prevTex.Load(int3(p0, 0)).rgb - nextTex.Load(int3(p1, 0)).rgb);
+      s += d.r + d.g + d.b;
+    }
+  }
+  return s * (1.0 / 27.0);
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if ((int)id.x >= dstW || (int)id.y >= dstH) return;
+  int2 p = int2(id.xy) * coordScale;
+  int2 lim = int2(srcW - 1, srcH - 1);
+  int2 clim = int2(cw - 1, ch - 1);
+  int2 cp = clamp(int2(((int)id.x * cw) / dstW, ((int)id.y * ch) / dstH), int2(0, 0), clim);
+  int2 cands[6];
+  cands[0] = int2(0, 0);
+  cands[1] = int2(round(coarseFlow.Load(int3(cp, 0)) * 2.0));
+  cands[2] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(-1, 0), int2(0, 0), clim), 0)) * 2.0));
+  cands[3] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(1, 0), int2(0, 0), clim), 0)) * 2.0));
+  cands[4] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(0, -1), int2(0, 0), clim), 0)) * 2.0));
+  cands[5] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(0, 1), int2(0, 0), clim), 0)) * 2.0));
+  int2 initV = int2(0, 0);
+  float bestCost = evalPatch(p, initV, lim);
+  [unroll]
+  for (int i = 1; i < 6; i++) {
+    int2 v = cands[i];
+    if (v.x == 0 && v.y == 0) continue;
+    float cost = evalPatch(p, v, lim) + 0.0005 * (float)(abs(v.x) + abs(v.y));
+    if (cost < bestCost) { bestCost = cost; initV = v; }
+  }
+  int2 bestV = initV;
+  int r = radius;
+  for (int oy = -r; oy <= r; oy++) {
+    for (int ox = -r; ox <= r; ox++) {
+      if (ox == 0 && oy == 0) continue;
+      int2 v = initV + int2(ox, oy);
+      float cost = evalPatch(p, v, lim) + 0.0005 * (float)(abs(v.x) + abs(v.y));
+      if (cost < bestCost) { bestCost = cost; bestV = v; }
+    }
+  }
+  outFlow[id.xy] = float2(bestV);
+}
+)HLSL";
+
+static const char* kCsFlowMedian3x3Hlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float2> inFlow : register(t0);
+RWTexture2D<float2> outFlow : register(u0);
+float med9(float a[9]) {
+  [unroll]
+  for (int i = 1; i < 9; i++) {
+    float k = a[i];
+    int j = i - 1;
+    while (j >= 0 && a[j] > k) {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = k;
+  }
+  return a[4];
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if ((int)id.x >= dstW || (int)id.y >= dstH) return;
+  int2 lim = int2(dstW - 1, dstH - 1);
+  float xs[9];
+  float ys[9];
+  int idx = 0;
+  [unroll]
+  for (int dy = -1; dy <= 1; dy++) {
+    [unroll]
+    for (int dx = -1; dx <= 1; dx++) {
+      int2 p = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), lim);
+      float2 v = inFlow.Load(int3(p, 0));
+      xs[idx] = v.x;
+      ys[idx] = v.y;
+      idx++;
+    }
+  }
+  outFlow[id.xy] = float2(med9(xs), med9(ys));
+}
+)HLSL";
+
+static const char* kCsFlowFinalizeL0Hlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float4> prevTex : register(t0);
+Texture2D<float4> nextTex : register(t1);
+Texture2D<float2> coarseFlow : register(t2);
+Texture2D<float2> bwdFlowL2 : register(t3);
+SamplerState linSamp : register(s0);
+RWTexture2D<int2> outFlow : register(u0);
+float sad4i(int2 base, int2 v, int2 lim) {
+  float s = 0.0;
+  [unroll]
+  for (int dy = -2; dy <= 4; dy += 2) {
+    [unroll]
+    for (int dx = -2; dx <= 4; dx += 2) {
+      int2 p0 = clamp(base + int2(dx, dy), int2(0, 0), lim);
+      int2 p1 = clamp(p0 + v, int2(0, 0), lim);
+      float3 d = abs(prevTex.Load(int3(p0, 0)).rgb - nextTex.Load(int3(p1, 0)).rgb);
+      s += d.r + d.g + d.b;
+    }
+  }
+  return s * (1.0 / 48.0);
+}
+float sad4Exact(int2 base, int2 lim) {
+  float s = 0.0;
+  [unroll]
+  for (int dy = 0; dy < 4; dy++) {
+    [unroll]
+    for (int dx = 0; dx < 4; dx++) {
+      int2 p0 = clamp(base + int2(dx, dy), int2(0, 0), lim);
+      float3 d = abs(prevTex.Load(int3(p0, 0)).rgb - nextTex.Load(int3(p0, 0)).rgb);
+      s += d.r + d.g + d.b;
+    }
+  }
+  return s * (1.0 / 48.0);
+}
+float sad4f(int2 base, float2 v, float2 invSz, float2 maxPt) {
+  float s = 0.0;
+  [unroll]
+  for (int dy = 0; dy < 4; dy++) {
+    [unroll]
+    for (int dx = 0; dx < 4; dx++) {
+      int2 p0 = base + int2(dx, dy);
+      float2 p1 = clamp(float2(p0) + v, float2(0.0, 0.0), maxPt);
+      float3 c0 = prevTex.Load(int3(p0, 0)).rgb;
+      float3 c1 = nextTex.SampleLevel(linSamp, (p1 + 0.5) * invSz, 0.0).rgb;
+      float3 d = abs(c0 - c1);
+      s += d.r + d.g + d.b;
+    }
+  }
+  return s * (1.0 / 48.0);
+}
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if ((int)id.x >= dstW || (int)id.y >= dstH) return;
+  int bx = (int)id.x * 4;
+  int by = (int)id.y * 4;
+  if (bx >= fullW || by >= fullH) {
+    outFlow[id.xy] = int2(0, 0);
+    return;
+  }
+  int2 lim = int2(fullW - 1, fullH - 1);
+  int2 base = int2(bx, by);
+  if (sad4Exact(base, lim) < 0.002) {
+    outFlow[id.xy] = int2(0, 0);
+    return;
+  }
+  float sad0 = sad4i(base, int2(0, 0), lim);
+  if (sad0 < 0.002) {
+    outFlow[id.xy] = int2(0, 0);
+    return;
+  }
+  int2 clim = int2(cw - 1, ch - 1);
+  int2 cp = clamp(int2(id.xy), int2(0, 0), clim);
+  int2 cands[6];
+  cands[0] = int2(0, 0);
+  cands[1] = int2(round(coarseFlow.Load(int3(cp, 0)) * 2.0));
+  cands[2] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(-1, 0), int2(0, 0), clim), 0)) * 2.0));
+  cands[3] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(1, 0), int2(0, 0), clim), 0)) * 2.0));
+  cands[4] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(0, -1), int2(0, 0), clim), 0)) * 2.0));
+  cands[5] = int2(round(coarseFlow.Load(int3(clamp(cp + int2(0, 1), int2(0, 0), clim), 0)) * 2.0));
+  int2 initV = int2(0, 0);
+  float bestCost = sad0;
+  [unroll]
+  for (int i = 1; i < 6; i++) {
+    int2 v = cands[i];
+    if (v.x == 0 && v.y == 0) continue;
+    float cost = sad4i(base, v, lim) + 0.0002 * (float)(abs(v.x) + abs(v.y));
+    if (cost < bestCost) { bestCost = cost; initV = v; }
+  }
+  int2 bestVi = initV;
+  int r = radius;
+  for (int oy = -r; oy <= r; oy++) {
+    for (int ox = -r; ox <= r; ox++) {
+      if (ox == 0 && oy == 0) continue;
+      int2 v = initV + int2(ox, oy);
+      float cost = sad4i(base, v, lim) + 0.0002 * (float)(abs(v.x) + abs(v.y));
+      if (cost < bestCost) { bestCost = cost; bestVi = v; }
+    }
+  }
+  float bestSad = sad4i(base, bestVi, lim);
+  if ((bestVi.x == 0 && bestVi.y == 0) || bestSad >= sad0 * 0.78 - 0.005) {
+    outFlow[id.xy] = int2(0, 0);
+    return;
+  }
+  float2 invSz = float2(1.0 / float(srcW), 1.0 / float(srcH));
+  float2 maxPt = float2(float(fullW - 1), float(fullH - 1));
+  float2 bestV = float2(bestVi);
+  float curSad = sad4f(base, bestV, invSz, maxPt);
+  float2 offs[4] = { float2(-0.5, 0.0), float2(0.5, 0.0), float2(0.0, -0.5), float2(0.0, 0.5) };
+  float2 candBest = bestV;
+  [unroll]
+  for (int k = 0; k < 4; k++) {
+    float2 tv = bestV + offs[k];
+    float ts = sad4f(base, tv, invSz, maxPt);
+    if (ts < curSad) { curSad = ts; candBest = tv; }
+  }
+  bestV = candBest;
+  [unroll]
+  for (int k2 = 0; k2 < 4; k2++) {
+    float2 tv = bestV + offs[k2] * 0.5;
+    float ts = sad4f(base, tv, invSz, maxPt);
+    if (ts < curSad) { curSad = ts; candBest = tv; }
+  }
+  bestV = candBest;
+  float vLen = length(bestV);
+  if (vLen > 160.0) { bestV *= 160.0 / vLen; vLen = 160.0; }
+  if (useBwd != 0 && vLen >= 2.0) {
+    float2 dstPt = clamp(float2(bx + 1.5, by + 1.5) + bestV, float2(0.0, 0.0), maxPt);
+    float2 vBack = bwdFlowL2.SampleLevel(linSamp, (dstPt + 0.5) * invSz, 0.0) * 4.0;
+    float fbErr = length(bestV + vBack);
+    if (fbErr > max(3.5, 0.35 * vLen) && curSad > 0.015) {
+      outFlow[id.xy] = int2(0, 0);
+      return;
+    }
+    float2 coarseMed = coarseFlow.Load(int3(cp, 0)) * 2.0;
+    if (length(bestV - coarseMed) > max(6.0, 0.5 * vLen) && curSad > 0.01) {
+      outFlow[id.xy] = int2(0, 0);
+      return;
+    }
+  }
+  int2 q = int2(clamp(round(bestV * 32.0), float2(-32767.0, -32767.0), float2(32767.0, 32767.0)));
+  outFlow[id.xy] = q;
+}
+)HLSL";
+
 static const int MK = 8;
 static const int STAGING_SLOTS = 10;
 static const int NVENC_RING = 10;
@@ -871,6 +1201,12 @@ struct VideoCompParams {
 struct AccumParams { uint32_t W, H, first, pad; };
 struct PackParams { int32_t W, H, sub; uint32_t seed; int32_t yuvBytes, totalWords, pad0, pad1; };
 struct NvofParams { int32_t W, H, flowW, flowH; float shutter; uint32_t seed; int32_t yuvBytes, totalWords; };
+struct CsFlowParams {
+  int32_t dstW, dstH, srcW, srcH;
+  int32_t cw, ch, radius, fullW;
+  int32_t fullH, useBwd, coordScale, pad1;
+};
+enum FlowSource { FLOW_NONE = 0, FLOW_NVOF = 1, FLOW_COMPUTE = 2 };
 struct NvTask { int kind; int slot; int frameIdx; double queuedAt; uint64_t fenceVal = 0; }; // 0=ENCODE, 1=EOS, 2=STOP
 struct StagingSlot { ID3D11Buffer* buf = nullptr; ID3D11Query* query = nullptr; bool busy = false; double queuedAt = 0.0; };
 struct PendingNvenc { int slot; NV_ENC_INPUT_PTR mapped; double queuedAt; };
@@ -1058,6 +1394,23 @@ static bool is_amd_vendor(UINT vendorId) {
   return vendorId == 0x1002 || vendorId == 0x1022;
 }
 
+static bool env_force_compute_flow() {
+  char buf[32] = {};
+  DWORD n = GetEnvironmentVariableA("SEEK2MP4_FLOW_SOURCE", buf, sizeof(buf));
+  if (n == 0 || n >= sizeof(buf)) return false;
+  std::string v(buf, n);
+  for (auto& c : v) c = (char)tolower((unsigned char)c);
+  return v == "compute" || v == "cs";
+}
+
+static FlowSource resolve_flow_source(UINT vendorId) {
+  if (is_amd_vendor(vendorId)) return FLOW_COMPUTE;
+  if (vendorId == 0x10de || vendorId == 0) {
+    return env_force_compute_flow() ? FLOW_COMPUTE : FLOW_NVOF;
+  }
+  return FLOW_NONE;
+}
+
 // Whether this engine may encode directly through amfrt64.dll on AMD: on by default, off with
 // SEEK2MP4_AMF=0 (falls back to Media Foundation) or SEEK2MP4_MF=0 (falls back to ffmpeg).
 static bool amf_allowed() {
@@ -1150,6 +1503,8 @@ struct GpuCaps {
   std::vector<GpuInfoEntry> gpus;
   bool nvofAvailable = false;
   std::string nvofApiVersion;
+  bool computeFlowAvailable = false;
+  std::string opticalFlowSource; // "nvof", "compute", or ""
   unsigned adapterVendorId = 0;
   std::string mfEncoder; // hardware H.264 encoder MFT of the render adapter (Intel/AMD), "" if none
   bool amfAvailable = false; // direct amfrt64.dll encoder available on an AMD render adapter
@@ -1435,6 +1790,13 @@ struct SharedGpu {
     const bool nvidiaAdapter = caps.adapterVendorId == 0 || caps.adapterVendorId == 0x10de;
     caps.nvencAvailable = d3dOk && nvidiaAdapter && ensureNvencApi();
     caps.nvofAvailable = (d3dOk && nvidiaAdapter) ? ensureNvofApi(tmpDev, tmpCtx) : false;
+    caps.computeFlowAvailable = d3dOk && (is_amd_vendor(caps.adapterVendorId) || nvidiaAdapter);
+    if (d3dOk && is_amd_vendor(caps.adapterVendorId)) {
+      caps.opticalFlowSource = "compute";
+    } else if (d3dOk && nvidiaAdapter) {
+      if (env_force_compute_flow()) caps.opticalFlowSource = "compute";
+      else if (caps.nvofAvailable) caps.opticalFlowSource = "nvof";
+    }
     if (tmpCtx) tmpCtx->Release();
     if (tmpDev) tmpDev->Release();
     {
@@ -1753,6 +2115,11 @@ struct Engine {
   ID3D11ComputeShader* csNvofDilateV = nullptr;
   ID3D11ComputeShader* csNvofBlurNv12 = nullptr;
   ID3D11ComputeShader* csNvofBlurYuv = nullptr;
+  ID3D11ComputeShader* csFlowDownsample = nullptr;
+  ID3D11ComputeShader* csFlowMatchCoarse = nullptr;
+  ID3D11ComputeShader* csFlowMatchRefine = nullptr;
+  ID3D11ComputeShader* csFlowMedian3x3 = nullptr;
+  ID3D11ComputeShader* csFlowFinalizeL0 = nullptr;
   ID3D11ComputeShader* csCompositeVideoNv12 = nullptr;
   ID3D11ComputeShader* csCompositeVideoBgra = nullptr;
 
@@ -1952,6 +2319,16 @@ struct Engine {
   bool nvofHasPrev = false;
   int nvofPrevSlot = 0;
   int nvofSegCount = 0;
+  FlowSource flowSource = FLOW_NONE;
+  int csPyrW[4] = {}, csPyrH[4] = {};
+  int csPyrPrevIdx = 0;
+  ID3D11Texture2D* csPyrTex[2][4] = {};
+  ID3D11ShaderResourceView* csPyrSrv[2][4] = {};
+  ID3D11UnorderedAccessView* csPyrUav[2][4] = {};
+  ID3D11Texture2D* csFlowTex[10] = {};
+  ID3D11ShaderResourceView* csFlowSrv[10] = {};
+  ID3D11UnorderedAccessView* csFlowUav[10] = {};
+  ID3D11Buffer* cbCsFlow = nullptr;
 
   ID3D11Query* texQueries[TEX_QUERY_SLOTS] = {};
   int texQueryNext = 0;
@@ -2364,6 +2741,11 @@ struct Engine {
         !create_cs_dxbc(dev, kNvofDilateVCsDxbc, sizeof(kNvofDilateVCsDxbc), &csNvofDilateV, errOut) ||
         !create_cs_dxbc(dev, kNvofBlurNv12CsDxbc, sizeof(kNvofBlurNv12CsDxbc), &csNvofBlurNv12, errOut) ||
         !create_cs_dxbc(dev, kNvofBlurYuvCsDxbc, sizeof(kNvofBlurYuvCsDxbc), &csNvofBlurYuv, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowDownsampleDxbc, sizeof(kCsFlowDownsampleDxbc), &csFlowDownsample, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowMatchCoarseDxbc, sizeof(kCsFlowMatchCoarseDxbc), &csFlowMatchCoarse, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowMatchRefineDxbc, sizeof(kCsFlowMatchRefineDxbc), &csFlowMatchRefine, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowMedian3x3Dxbc, sizeof(kCsFlowMedian3x3Dxbc), &csFlowMedian3x3, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowFinalizeL0Dxbc, sizeof(kCsFlowFinalizeL0Dxbc), &csFlowFinalizeL0, errOut) ||
         !create_cs_dxbc(dev, kCompositeVideoNv12CsDxbc, sizeof(kCompositeVideoNv12CsDxbc), &csCompositeVideoNv12, errOut) ||
         !create_cs_dxbc(dev, kCompositeVideoBgraCsDxbc, sizeof(kCompositeVideoBgraCsDxbc), &csCompositeVideoBgra, errOut) ||
         !create_cs_dxbc(dev, kStillDigestCsDxbc, sizeof(kStillDigestCsDxbc), &csStillDigest, errOut)) return false;
@@ -2378,6 +2760,11 @@ struct Engine {
         !compile_cs(dev, kNvofDilateVCsHlsl, &csNvofDilateV, errOut) ||
         !compile_cs(dev, kNvofBlurNv12CsHlsl, &csNvofBlurNv12, errOut) ||
         !compile_cs(dev, kNvofBlurYuvCsHlsl, &csNvofBlurYuv, errOut) ||
+        !compile_cs(dev, kCsFlowDownsampleHlsl, &csFlowDownsample, errOut) ||
+        !compile_cs(dev, kCsFlowMatchCoarseHlsl, &csFlowMatchCoarse, errOut) ||
+        !compile_cs(dev, kCsFlowMatchRefineHlsl, &csFlowMatchRefine, errOut) ||
+        !compile_cs(dev, kCsFlowMedian3x3Hlsl, &csFlowMedian3x3, errOut) ||
+        !compile_cs(dev, kCsFlowFinalizeL0Hlsl, &csFlowFinalizeL0, errOut) ||
         !compile_cs(dev, kCompositeVideoNv12CsHlsl, &csCompositeVideoNv12, errOut) ||
         !compile_cs(dev, kCompositeVideoBgraCsHlsl, &csCompositeVideoBgra, errOut) ||
         !compile_cs(dev, kStillDigestCsHlsl, &csStillDigest, errOut)) return false;
@@ -4009,7 +4396,12 @@ struct Engine {
   void destroyNvof() {
     auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
     drainPendingNvofSync();
-    if (gGpu.nvofApiLoaded) {
+    if (flowSource == FLOW_COMPUTE) {
+      for (int i = 0; i < 2; i++) {
+        if (ofFlowBuf[i]) { ((ID3D11UnorderedAccessView*)ofFlowBuf[i])->Release(); ofFlowBuf[i] = nullptr; }
+      }
+      for (int i = 0; i < OF_FRAME_RING; i++) ofFrameBuf[i] = nullptr;
+    } else if (gGpu.nvofApiLoaded) {
       std::lock_guard<std::mutex> oflk(gGpu.nvofMtx);
       std::lock_guard<std::mutex> dlk(devMtx);
       for (int i = 0; i < OF_FRAME_RING; i++) {
@@ -4025,34 +4417,157 @@ struct Engine {
     rel(ofCleanFlowUav); rel(ofCleanFlowSrv); rel(ofCleanFlowTex);
     rel(ofDilateTempUav); rel(ofDilateTempSrv); rel(ofDilateTempTex);
     rel(ofDilateFlowUav); rel(ofDilateFlowSrv); rel(ofDilateFlowTex);
+    for (int s = 0; s < 2; s++) {
+      for (int l = 0; l < 4; l++) { rel(csPyrUav[s][l]); rel(csPyrSrv[s][l]); rel(csPyrTex[s][l]); }
+    }
+    for (int i = 0; i < 10; i++) { rel(csFlowUav[i]); rel(csFlowSrv[i]); rel(csFlowTex[i]); }
+    rel(cbCsFlow);
     rel(ofDoneQuery);
     ofDonePending = false; ofPendingFlow = false;
     rel(cbNvof);
-    nvofActive = false; nvofHasPrev = false; nvofPrevSlot = 0;
+    nvofActive = false; nvofHasPrev = false; nvofPrevSlot = 0; flowSource = FLOW_NONE; csPyrPrevIdx = 0;
+  }
+
+  void setCsFlowParams(const CsFlowParams& p) {
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx->Map(cbCsFlow, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+      memcpy(m.pData, &p, sizeof(p));
+      ctx->Unmap(cbCsFlow, 0);
+    }
+  }
+
+  void buildCsFlowPyramid(int pyrIdx, ID3D11ShaderResourceView* fullSrv) {
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    const int ofW = flowW * 4, ofH = flowH * 4;
+    for (int l = 0; l < 4; l++) {
+      int sw = (l == 0) ? ofW : csPyrW[l - 1];
+      int sh = (l == 0) ? ofH : csPyrH[l - 1];
+      int dw = csPyrW[l], dh = csPyrH[l];
+      CsFlowParams cp = { dw, dh, sw, sh, 0, 0, 0, ofW, ofH, 0, 1, 0 };
+      setCsFlowParams(cp);
+      ID3D11ShaderResourceView* src = (l == 0) ? fullSrv : csPyrSrv[pyrIdx][l - 1];
+      ctx->CSSetShader(csFlowDownsample, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+      ctx->CSSetShaderResources(0, 1, &src);
+      ctx->CSSetUnorderedAccessViews(0, 1, &csPyrUav[pyrIdx][l], nullptr);
+      ctx->Dispatch((UINT)((dw + 15) / 16), (UINT)((dh + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 1, &nullSrv);
+      ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    }
+  }
+
+  bool dispatchComputeFlow(int prevSlot, int curSlot, int flowIdx, std::string& errOut) {
+    (void)errOut;
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ID3D11SamplerState* nullSamp = nullptr;
+    const int ofW = flowW * 4, ofH = flowH * 4;
+    const int prevPyr = csPyrPrevIdx;
+    const int curPyr = 1 - prevPyr;
+    buildCsFlowPyramid(curPyr, ofFrameSrv[curSlot]);
+
+    auto runCoarse = [&](int pIdx, int cIdx, int outIdx) {
+      int dw = csPyrW[3], dh = csPyrH[3];
+      CsFlowParams cp = { dw, dh, dw, dh, 0, 0, 8, ofW, ofH, 0, 1, 0 };
+      setCsFlowParams(cp);
+      ID3D11ShaderResourceView* srvs[2] = { csPyrSrv[pIdx][3], csPyrSrv[cIdx][3] };
+      ctx->CSSetShader(csFlowMatchCoarse, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+      ctx->CSSetShaderResources(0, 2, srvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &csFlowUav[outIdx], nullptr);
+      ctx->Dispatch((UINT)((dw + 15) / 16), (UINT)((dh + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 2, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    };
+    auto runRefine = [&](int pIdx, int cIdx, int lvl, int dw, int dh, int coarseIdx, int cw, int ch, int coordScale, int outIdx, int rad) {
+      CsFlowParams cp = { dw, dh, csPyrW[lvl], csPyrH[lvl], cw, ch, rad, ofW, ofH, 0, coordScale, 0 };
+      setCsFlowParams(cp);
+      ID3D11ShaderResourceView* srvs[3] = { csPyrSrv[pIdx][lvl], csPyrSrv[cIdx][lvl], csFlowSrv[coarseIdx] };
+      ctx->CSSetShader(csFlowMatchRefine, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+      ctx->CSSetShaderResources(0, 3, srvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &csFlowUav[outIdx], nullptr);
+      ctx->Dispatch((UINT)((dw + 15) / 16), (UINT)((dh + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 3, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    };
+    auto runMedian = [&](int inIdx, int outIdx, int dw, int dh) {
+      CsFlowParams cp = { dw, dh, dw, dh, 0, 0, 0, ofW, ofH, 0, 1, 0 };
+      setCsFlowParams(cp);
+      ctx->CSSetShader(csFlowMedian3x3, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+      ctx->CSSetShaderResources(0, 1, &csFlowSrv[inIdx]);
+      ctx->CSSetUnorderedAccessViews(0, 1, &csFlowUav[outIdx], nullptr);
+      ctx->Dispatch((UINT)((dw + 15) / 16), (UINT)((dh + 15) / 16), 1);
+      ctx->CSSetShaderResources(0, 1, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    };
+
+    runCoarse(prevPyr, curPyr, 0);
+    runRefine(prevPyr, curPyr, 2, csPyrW[2], csPyrH[2], 0, csPyrW[3], csPyrH[3], 1, 1, 2);
+    runMedian(1, 4, csPyrW[2], csPyrH[2]);
+    runRefine(prevPyr, curPyr, 1, csPyrW[1], csPyrH[1], 4, csPyrW[2], csPyrH[2], 1, 2, 2);
+    runMedian(2, 5, csPyrW[1], csPyrH[1]);
+    runRefine(prevPyr, curPyr, 0, flowW, flowH, 5, csPyrW[1], csPyrH[1], 2, 3, 2);
+    runMedian(3, 6, flowW, flowH);
+
+    runCoarse(curPyr, prevPyr, 7);
+    runRefine(curPyr, prevPyr, 2, csPyrW[2], csPyrH[2], 7, csPyrW[3], csPyrH[3], 1, 8, 2);
+    runRefine(curPyr, prevPyr, 1, csPyrW[1], csPyrH[1], 8, csPyrW[2], csPyrH[2], 1, 9, 2);
+
+    CsFlowParams fp = { flowW, flowH, ofW, ofH, flowW, flowH, 2, W, H, 1, 1, 0 };
+    setCsFlowParams(fp);
+    ID3D11ShaderResourceView* finSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], csFlowSrv[6], csFlowSrv[9] };
+    ID3D11UnorderedAccessView* finUav = (ID3D11UnorderedAccessView*)ofFlowBuf[flowIdx];
+    ctx->CSSetShader(csFlowFinalizeL0, nullptr, 0);
+    ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+    ctx->CSSetSamplers(0, 1, &linSamp);
+    ctx->CSSetShaderResources(0, 4, finSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, &finUav, nullptr);
+    ctx->Dispatch((UINT)((flowW + 15) / 16), (UINT)((flowH + 15) / 16), 1);
+    ctx->CSSetShaderResources(0, 4, nullSrvs);
+    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    ctx->CSSetSamplers(0, 1, &nullSamp);
+
+    csPyrPrevIdx = curPyr;
+    return true;
   }
 
   bool initNvof(std::string& errOut) {
-    if (!gGpu.ensureNvofApi(dev, ctx)) { errOut = "Hardware NVIDIA Optical Flow (nvofapi64.dll) is unavailable on this GPU"; return false; }
+    LUID initLuid = {}; UINT initVendor = 0;
+    dxgi_adapter_of(dev, initLuid, initVendor);
+    const FlowSource chosenFlow = resolve_flow_source(initVendor);
+    if (chosenFlow == FLOW_NONE) {
+      errOut = "Optical-flow motion blur is only supported on NVIDIA Turing+ (NVOF) and AMD GPUs (compute flow)";
+      return false;
+    }
+    const bool useCompute = (chosenFlow == FLOW_COMPUTE);
+    if (!useCompute) {
+      if (!gGpu.ensureNvofApi(dev, ctx)) { errOut = "Hardware NVIDIA Optical Flow (nvofapi64.dll) is unavailable on this GPU"; return false; }
+    }
     if (W < 32 || H < 32 || W > 8192 || H > 8192) { errOut = "NVOF requires dimensions between 32x32 and 8192x8192"; return false; }
     const int ofW = (std::max(W, 704) + 3) & ~3;
     const int ofH = (std::max(H, 240) + 3) & ~3;
     flowW = ofW / 4; flowH = ofH / 4;
-    NV_OF_STATUS cSt;
-    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); cSt = gGpu.nvofFn.nvCreateOpticalFlowD3D11(dev, ctx, &nvOf); }
-    if (cSt != NV_OF_SUCCESS || !nvOf) {
-      errOut = "nvCreateOpticalFlowD3D11 failed"; destroyNvof(); return false;
-    }
-    NV_OF_INIT_PARAMS ip = {};
-    ip.width = (uint32_t)ofW; ip.height = (uint32_t)ofH;
-    ip.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4; ip.mode = NV_OF_MODE_OPTICALFLOW;
-    ip.perfLevel = resolve_nvof_perf(presetMode); ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
-    NV_OF_STATUS st;
-    { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); st = gGpu.nvofFn.nvOFInit(nvOf, &ip); }
-    if (st != NV_OF_SUCCESS) {
-      char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
-      if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
-      errOut = std::string("nvOFInit failed: ") + (ebuf[0] ? ebuf : std::to_string(st));
-      destroyNvof(); return false;
+    if (!useCompute) {
+      NV_OF_STATUS cSt;
+      { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); cSt = gGpu.nvofFn.nvCreateOpticalFlowD3D11(dev, ctx, &nvOf); }
+      if (cSt != NV_OF_SUCCESS || !nvOf) {
+        errOut = "nvCreateOpticalFlowD3D11 failed"; destroyNvof(); return false;
+      }
+      NV_OF_INIT_PARAMS ip = {};
+      ip.width = (uint32_t)ofW; ip.height = (uint32_t)ofH;
+      ip.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4; ip.mode = NV_OF_MODE_OPTICALFLOW;
+      ip.perfLevel = resolve_nvof_perf(presetMode); ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
+      NV_OF_STATUS st;
+      { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); st = gGpu.nvofFn.nvOFInit(nvOf, &ip); }
+      if (st != NV_OF_SUCCESS) {
+        char ebuf[256] = {}; uint32_t elen = sizeof(ebuf);
+        if (gGpu.nvofFn.nvOFGetLastError) gGpu.nvofFn.nvOFGetLastError(nvOf, ebuf, &elen);
+        errOut = std::string("nvOFInit failed: ") + (ebuf[0] ? ebuf : std::to_string(st));
+        destroyNvof(); return false;
+      }
     }
     D3D11_TEXTURE2D_DESC fd = {};
     fd.Width = (UINT)ofW; fd.Height = (UINT)ofH; fd.MipLevels = 1; fd.ArraySize = 1;
@@ -4069,12 +4584,9 @@ struct Engine {
     }
     ofFrameRingCount = (cells > 1) ? std::min(OF_FRAME_RING, cells + 2) : 4;
     D3D11_QUERY_DESC ofqd = {}; ofqd.Query = D3D11_QUERY_EVENT;
-    // Core v4.2: single-cell rings also get a UAV so the <video> composite CS can write straight into the NVOF
-    // input slot (no 8.3 MB vidCompTex -> ofFrameTex copy). If the driver refuses to create/register a UAV-capable
-    // texture, the ring is rebuilt without UAV and the vidCompTex path is kept. SEEK2MP4_NVOF_DIRECT_COMP=0 disables.
     auto releaseFrameRing = [&]() {
       for (int i = 0; i < OF_FRAME_RING; i++) {
-        if (ofFrameBuf[i]) { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFrameBuf[i]); ofFrameBuf[i] = nullptr; }
+        if (!useCompute && ofFrameBuf[i]) { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); gGpu.nvofFn.nvOFUnregisterResourceD3D11(ofFrameBuf[i]); ofFrameBuf[i] = nullptr; }
         if (ofFrameUav[i]) { ofFrameUav[i]->Release(); ofFrameUav[i] = nullptr; }
         if (ofFrameSrv[i]) { ofFrameSrv[i]->Release(); ofFrameSrv[i] = nullptr; }
         if (ofFrameTex[i]) { ofFrameTex[i]->Release(); ofFrameTex[i] = nullptr; }
@@ -4087,9 +4599,12 @@ struct Engine {
         if (FAILED(dev->CreateTexture2D(&d, pInitZero, &ofFrameTex[i])) ||
             FAILED(dev->CreateShaderResourceView(ofFrameTex[i], nullptr, &ofFrameSrv[i])) ||
             (withUav && FAILED(dev->CreateUnorderedAccessView(ofFrameTex[i], nullptr, &ofFrameUav[i]))) ||
-            (!ofSlotDoneQuery[i] && FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i]))) ||
-            ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]); })() != NV_OF_SUCCESS) {
+            (!ofSlotDoneQuery[i] && FAILED(dev->CreateQuery(&ofqd, &ofSlotDoneQuery[i])))) {
           return false;
+        }
+        if (!useCompute) {
+          std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx);
+          if (gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFrameTex[i], &ofFrameBuf[i]) != NV_OF_SUCCESS) return false;
         }
         ofSlotBusy[i] = false;
         ofSlotFenceVal[i] = 0;
@@ -4107,29 +4622,67 @@ struct Engine {
     D3D11_TEXTURE2D_DESC rfd = {};
     rfd.Width = (UINT)flowW; rfd.Height = (UINT)flowH; rfd.MipLevels = 1; rfd.ArraySize = 1;
     rfd.Format = DXGI_FORMAT_R16G16_SINT; rfd.SampleDesc.Count = 1;
-    rfd.Usage = D3D11_USAGE_DEFAULT; rfd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    rfd.Usage = D3D11_USAGE_DEFAULT;
+    rfd.BindFlags = useCompute
+      ? (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE)
+      : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
     D3D11_TEXTURE2D_DESC sfd = {}; sfd.Width = 1; sfd.Height = 1; sfd.MipLevels = 1; sfd.ArraySize = 1; sfd.Format = DXGI_FORMAT_R16G16_SINT; sfd.SampleDesc.Count = 1; sfd.Usage = D3D11_USAGE_STAGING; sfd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     for (int i = 0; i < 2; i++) {
       if (FAILED(dev->CreateTexture2D(&rfd, nullptr, &ofFlowTex[i])) ||
           FAILED(dev->CreateShaderResourceView(ofFlowTex[i], nullptr, &ofFlowSrv[i])) ||
-          FAILED(dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg[i])) ||
-          ([&]() { std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx); return gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex[i], &ofFlowBuf[i]); })() != NV_OF_SUCCESS) {
-        errOut = "NVOF flow buffer registration failed"; destroyNvof(); return false;
+          FAILED(dev->CreateTexture2D(&sfd, nullptr, &ofFlowSyncStg[i]))) {
+        errOut = "NVOF flow buffer creation failed"; destroyNvof(); return false;
+      }
+      if (useCompute) {
+        ID3D11UnorderedAccessView* uav = nullptr;
+        if (FAILED(dev->CreateUnorderedAccessView(ofFlowTex[i], nullptr, &uav))) {
+          errOut = "Compute flow UAV creation failed"; destroyNvof(); return false;
+        }
+        ofFlowBuf[i] = (NvOFGPUBufferHandle)uav;
+      } else {
+        std::lock_guard<std::mutex> oflk(gGpu.nvofMtx); std::lock_guard<std::mutex> dlk(devMtx);
+        if (gGpu.nvofFn.nvOFRegisterResourceD3D11(nvOf, ofFlowTex[i], &ofFlowBuf[i]) != NV_OF_SUCCESS) {
+          errOut = "NVOF flow buffer registration failed"; destroyNvof(); return false;
+        }
       }
     }
-    auto makeFlowBuf = [&](ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv, ID3D11UnorderedAccessView** uav) -> bool {
+    auto makeFlowBufSz = [&](int w, int h, DXGI_FORMAT fmt, ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv, ID3D11UnorderedAccessView** uav) -> bool {
       D3D11_TEXTURE2D_DESC d = {};
-      d.Width = (UINT)flowW; d.Height = (UINT)flowH; d.MipLevels = 1; d.ArraySize = 1;
-      d.Format = DXGI_FORMAT_R16G16_FLOAT; d.SampleDesc.Count = 1;
+      d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1;
+      d.Format = fmt; d.SampleDesc.Count = 1;
       d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
       return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, tex)) &&
              SUCCEEDED(dev->CreateShaderResourceView(*tex, nullptr, srv)) &&
              SUCCEEDED(dev->CreateUnorderedAccessView(*tex, nullptr, uav));
     };
-    if (!makeFlowBuf(&ofCleanFlowTex, &ofCleanFlowSrv, &ofCleanFlowUav) ||
-        !makeFlowBuf(&ofDilateTempTex, &ofDilateTempSrv, &ofDilateTempUav) ||
-        !makeFlowBuf(&ofDilateFlowTex, &ofDilateFlowSrv, &ofDilateFlowUav)) {
+    if (!makeFlowBufSz(flowW, flowH, DXGI_FORMAT_R16G16_FLOAT, &ofCleanFlowTex, &ofCleanFlowSrv, &ofCleanFlowUav) ||
+        !makeFlowBufSz(flowW, flowH, DXGI_FORMAT_R16G16_FLOAT, &ofDilateTempTex, &ofDilateTempSrv, &ofDilateTempUav) ||
+        !makeFlowBufSz(flowW, flowH, DXGI_FORMAT_R16G16_FLOAT, &ofDilateFlowTex, &ofDilateFlowSrv, &ofDilateFlowUav)) {
       errOut = "NVOF intermediate flow textures failed"; destroyNvof(); return false;
+    }
+    if (useCompute) {
+      int lw = ofW, lh = ofH;
+      for (int l = 0; l < 4; l++) {
+        lw = std::max(1, (lw + 1) / 2);
+        lh = std::max(1, (lh + 1) / 2);
+        csPyrW[l] = lw; csPyrH[l] = lh;
+        for (int s = 0; s < 2; s++) {
+          if (!makeFlowBufSz(lw, lh, DXGI_FORMAT_R8G8B8A8_UNORM, &csPyrTex[s][l], &csPyrSrv[s][l], &csPyrUav[s][l])) {
+            errOut = "Compute flow pyramid texture creation failed"; destroyNvof(); return false;
+          }
+        }
+      }
+      int fw[10] = { csPyrW[3], csPyrW[2], csPyrW[1], flowW, csPyrW[2], csPyrW[1], flowW, csPyrW[3], csPyrW[2], csPyrW[1] };
+      int fh[10] = { csPyrH[3], csPyrH[2], csPyrH[1], flowH, csPyrH[2], csPyrH[1], flowH, csPyrH[3], csPyrH[2], csPyrH[1] };
+      for (int i = 0; i < 10; i++) {
+        if (!makeFlowBufSz(fw[i], fh[i], DXGI_FORMAT_R16G16_FLOAT, &csFlowTex[i], &csFlowSrv[i], &csFlowUav[i])) {
+          errOut = "Compute flow intermediate grid creation failed"; destroyNvof(); return false;
+        }
+      }
+      D3D11_BUFFER_DESC fcd = {};
+      fcd.Usage = D3D11_USAGE_DYNAMIC; fcd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; fcd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      fcd.ByteWidth = sizeof(CsFlowParams);
+      if (FAILED(dev->CreateBuffer(&fcd, nullptr, &cbCsFlow))) { errOut = "cbCsFlow failed"; destroyNvof(); return false; }
     }
     D3D11_BUFFER_DESC cbd = {};
     cbd.Usage = D3D11_USAGE_DYNAMIC; cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -4142,8 +4695,9 @@ struct Engine {
       ctx->Unmap(cbNvof, 0);
     }
     if (FAILED(dev->CreateQuery(&ofqd, &ofDoneQuery))) { errOut = "ofDoneQuery failed"; destroyNvof(); return false; }
+    flowSource = chosenFlow;
     ofDonePending = false; ofPendingFlow = false;
-    nvofActive = true; nvofHasPrev = false; nvofPrevSlot = 0;
+    nvofActive = true; nvofHasPrev = false; nvofPrevSlot = 0; csPyrPrevIdx = 0;
     return true;
   }
 
@@ -4245,6 +4799,7 @@ struct Engine {
   }
 
   bool kickNvofExecute(int prevSlot, int curSlot, int flowIdx, std::string& errOut) {
+    if (flowSource == FLOW_COMPUTE) return dispatchComputeFlow(prevSlot, curSlot, flowIdx, errOut);
     NV_OF_EXECUTE_INPUT_PARAMS exIn = {};
     exIn.inputFrame = ofFrameBuf[prevSlot]; exIn.referenceFrame = ofFrameBuf[curSlot];
     exIn.disableTemporalHints = 1;
@@ -4262,6 +4817,7 @@ struct Engine {
   }
 
   void syncNvofFlowOutput(int flowIdx) {
+    if (flowSource == FLOW_COMPUTE) return;
     if (nvofSyncMode == 1) return;
     D3D11_BOX b1 = { (UINT)(flowW - 1), (UINT)(flowH - 1), 0, (UINT)flowW, (UINT)flowH, 1 };
     ctx->CopySubresourceRegion(ofFlowSyncStg[flowIdx], 0, 0, 0, 0, ofFlowTex[flowIdx], 0, &b1);
@@ -4363,6 +4919,10 @@ struct Engine {
       for (int k = 0; k < kCount && framesEncoded < totalFrames; k++) {
         int curSlot = cellSlots[k];
         if (!nvofHasPrev) {
+          if (flowSource == FLOW_COMPUTE) {
+            csPyrPrevIdx = 0;
+            buildCsFlowPyramid(0, ofFrameSrv[curSlot]);
+          }
           nvofHasPrev = true; nvofPrevSlot = curSlot; ofPendingFlow = false;
           continue;
         }
@@ -4960,6 +5520,7 @@ struct Engine {
     rel(nvFence); rel(texFence); rel(mkFence); rel(ofFence);
     rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
     rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
+    rel(csFlowDownsample); rel(csFlowMatchCoarse); rel(csFlowMatchRefine); rel(csFlowMedian3x3); rel(csFlowFinalizeL0);
     rel(csCompositeVideoNv12); rel(csCompositeVideoBgra); rel(csStillDigest);
     rel(linSamp);
     rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
@@ -4992,7 +5553,7 @@ static int count_free_staging_slots(Engine* e) {
 
 static std::string format_renderer_label(const Engine* e) {
   std::string label = gGpu.getRendererName();
-  if (e && e->nvofActive) label += " + NVOF";
+  if (e && e->nvofActive) label += (e->flowSource == FLOW_COMPUTE ? " + Compute Flow" : " + NVOF");
   if (e && e->nvencActive) {
     if (e->encBackend == 2) label += " + Direct AMF";
     else if (e->encBackend == 1) label += " + Media Foundation " + e->mfEncoderName;
@@ -5025,6 +5586,8 @@ static napi_value js_getGpuCapabilities(napi_env env, napi_callback_info) {
   set_prop_int(env, out, "physicalCores", caps.physicalCores);
   set_prop_bool(env, out, "nvofAvailable", caps.nvofAvailable);
   set_prop_str(env, out, "nvofApiVersion", caps.nvofApiVersion.c_str());
+  set_prop_bool(env, out, "computeFlowAvailable", caps.computeFlowAvailable);
+  set_prop_str(env, out, "opticalFlowSource", caps.opticalFlowSource.c_str());
   set_prop_int(env, out, "adapterVendorId", (int)caps.adapterVendorId);
   set_prop_str(env, out, "mfEncoder", caps.mfEncoder.c_str());
   set_prop_bool(env, out, "amfAvailable", caps.amfAvailable);
@@ -5090,7 +5653,7 @@ static bool init_engine_core(const EngineInitParams& p, std::unique_ptr<Engine>&
   e->yuvBufBytes = (e->yuvBytes + 3) & ~3;
   e->totalWords = e->yuvBufBytes / 4;
 
-  const bool wantMf = !p.wantNvenc && p.mfMode == 1 && p.blurMode != 1;
+  const bool wantMf = !p.wantNvenc && p.mfMode == 1;
   const bool wantAsyncGpu = (p.wantNvenc || wantMf) && resolve_async_gpu(p.blurMode == 1);
   outWantAsyncGpu = wantAsyncGpu;
   if (!e->initEngineDevice(wantAsyncGpu, errOut, wantMf)) return false;
@@ -5199,6 +5762,7 @@ static napi_value register_engine_js(napi_env env, std::unique_ptr<Engine> e, bo
   int yBytes = e->yuvBytes;
   bool nvActive = e->nvencActive;
   bool ofActive = e->nvofActive;
+  std::string flowSrcOut = ofActive ? (e->flowSource == FLOW_COMPUTE ? "compute" : "nvof") : "";
   int encBackendOut = e->encBackend;
   std::string encNameOut = e->encBackend == 2 ? std::string("AMF")
                          : e->encBackend == 1 ? e->mfEncoderName
@@ -5209,6 +5773,7 @@ static napi_value register_engine_js(napi_env env, std::unique_ptr<Engine> e, bo
   set_prop_bool(env, out, "ok", true); set_prop_int(env, out, "id", id);
   set_prop_str(env, out, "gpuRenderer", label.c_str()); set_prop_int(env, out, "yuvBytes", yBytes);
   set_prop_bool(env, out, "nvencActive", nvActive); set_prop_bool(env, out, "nvofActive", ofActive);
+  set_prop_str(env, out, "flowSource", flowSrcOut.c_str());
   set_prop_str(env, out, "directEncoder", nvActive ? (encBackendOut == 2 ? "amf" : (encBackendOut == 1 ? "mf" : "nvenc")) : "");
   set_prop_str(env, out, "encoderName", encNameOut.c_str());
   return out;
@@ -5638,8 +6203,13 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       D3D11_BOX copyBox = { ox, oy, 0, ox + (UINT)e->W, oy + (UINT)e->H, 1 };
       if (!e->nvofHasPrev) {
         e->ctx->CopySubresourceRegion(e->ofFrameTex[0], 0, 0, 0, 0, srcTex, 0, &copyBox);
-        e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
-        { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+        if (e->flowSource == FLOW_COMPUTE) {
+          e->csPyrPrevIdx = 0;
+          e->buildCsFlowPyramid(0, e->ofFrameSrv[0]);
+        } else {
+          e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
+          { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+        }
         e->nvofHasPrev = true; e->nvofPrevSlot = 0; continue;
       }
       if (e->ofDonePending && e->ofDoneQuery) {
@@ -5649,12 +6219,14 @@ static napi_value js_processTexture(napi_env env, napi_callback_info info) {
       int prevSlot = e->nvofPrevSlot; int curSlot = 1 - prevSlot;
       double tOf = now_ms();
       e->ctx->CopySubresourceRegion(e->ofFrameTex[curSlot], 0, 0, 0, 0, srcTex, 0, &copyBox);
-      e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
-      { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
-      NV_OF_EXECUTE_INPUT_PARAMS exIn = {}; exIn.inputFrame = e->ofFrameBuf[prevSlot]; exIn.referenceFrame = e->ofFrameBuf[curSlot]; exIn.disableTemporalHints = 1;
-      NV_OF_EXECUTE_OUTPUT_PARAMS exOut = {}; exOut.outputBuffer = e->ofFlowBuf[0];
-      NV_OF_STATUS ofSt; { std::unique_lock<std::mutex> dlk(e->devMtx, std::defer_lock); if (dev_hot_lock_enabled()) dlk.lock(); ofSt = gGpu.nvofExecute(e->nvOf, &exIn, &exOut); }
-      if (ofSt != NV_OF_SUCCESS) { srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", "nvOFExecute failed"); return res; }
+      if (e->flowSource != FLOW_COMPUTE) {
+        e->ctx->End(e->ofDoneQuery); e->ctx->Flush();
+        { BOOL done = FALSE; while (e->ctx->GetData(e->ofDoneQuery, &done, sizeof(done), 0) == S_FALSE) SwitchToThread(); }
+      }
+      std::string flowErr;
+      if (!e->kickNvofExecute(prevSlot, curSlot, 0, flowErr)) {
+        srcTex->Release(); set_prop_str(env, res, "status", "fatal"); set_prop_str(env, res, "error", flowErr.c_str()); return res;
+      }
       e->syncNvofFlowOutput(0);
       ID3D11ShaderResourceView* prepSrvs[3] = { e->ofFrameSrv[prevSlot], e->ofFrameSrv[curSlot], e->ofFlowSrv[0] };
       e->ctx->CSSetShader(e->csNvofPrepFlow, nullptr, 0); e->ctx->CSSetConstantBuffers(0, 1, &e->cbNvof); e->ctx->CSSetSamplers(0, 1, &e->linSamp);

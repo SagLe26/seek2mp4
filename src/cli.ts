@@ -428,7 +428,10 @@ async function main(): Promise<void> {
     }
     const kb = (res.outputBytes / 1024).toFixed(1);
     const nvInfo = res.encoder === 'nvenc' && res.nvencEngines > 1 ? ` [${res.nvencEngines} NVENC engines]` : '';
-    const blurInfo = res.blurMode === 'optical-flow' ? ', NVOF blur' : '';
+    const isComputeFlow = res.blurMode === 'optical-flow' && /\+\s*Compute Flow\b/i.test(res.gpuRenderer || '');
+    const blurInfo = res.blurMode === 'optical-flow'
+      ? (isComputeFlow ? ', compute flow blur' : ', NVOF blur')
+      : '';
     const audioInfo = res.audio ? `, audio=${res.audioTrack?.codec ?? 'mp4a'}` : '';
     console.log(
       `Rendered ${res.frames} frames (${res.segments} segment${res.segments === 1 ? '' : 's'}, `

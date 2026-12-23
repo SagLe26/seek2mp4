@@ -106,6 +106,10 @@ export interface PersistentPoolOptions {
   /** Extra environment for the Electron processes (NVIDIA WebGL on the Linux CPU backend). */
   childEnv?: Record<string, string>;
   workers: number;
+  /** Upper bound for adaptive worker scaling (defaults to `workers`, disabling scaling). */
+  maxWorkers?: number;
+  /** Approximate hardware encoder ceiling in fps at this resolution (stops scaling when saturated). */
+  encoderCeilingFps?: number;
   tmpDir: string;
   waitReady?: boolean;
   /** Expected base GPU renderer from cached setup state; worker emits GPU_MISMATCH if actual GPU differs. */
@@ -162,6 +166,12 @@ export interface PoolJobOptions {
   seekMode?: string;
   loadTimeout?: number;
   segments: SegmentJob[];
+  /** Starting worker limit for this job when reusing a warm pool with more open slots. */
+  startWorkers?: number;
+  /** Maximum worker limit for this job (defaults to pool's maxWorkers). */
+  maxWorkers?: number;
+  /** True for short clips where adaptive scaling must stay off. */
+  isShortClip?: boolean;
   directStream?: DirectStreamConfig;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
   /** Takes each segment that arrives in memory, in completion order, instead of collecting them in avccSegments. */
@@ -181,6 +191,8 @@ export interface PoolJobResult {
   vtObservers?: { io: number; ro: number };
   vtAudio?: { ac: number; analyser: number };
   loadWarnings?: string[];
+  /** Number of distinct workers that actually executed work for this job. */
+  workersUsed?: number;
 }
 
 export interface PersistentPool {
@@ -233,6 +245,8 @@ interface WorkerSlot {
   navGenDone: number;
   ffmpegPids: Set<number>;
   pendingSegs: Set<number>;
+  spawnMs?: number;
+  readyMs?: number;
 }
 
 export interface StealCandidate {
@@ -270,14 +284,74 @@ export interface StealPolicy {
  * Picks the active splittable chunk with the largest estimated remaining capture time
  * when enough frames and time remain to amortize helper warm-up, without changing segment GOP boundaries.
  */
+export interface AdaptiveWorkerInput {
+  activeWorkers: number;
+  maxWorkers: number;
+  totalFrames: number;
+  doneFrames: number;
+  elapsedMs: number;
+  framesPerMs: number;
+  prevWorkers?: number;
+  prevFramesPerMs?: number;
+  startupCostMs: number;
+  hasUnstartedWork: boolean;
+  encoderSaturated: boolean;
+  isShortClip: boolean;
+  isVirtualTime: boolean;
+  hasPendingVtContig: boolean;
+  cooldownActive: boolean;
+}
+
+export interface AdaptiveWorkerDecision {
+  add: boolean;
+  stopScaling: boolean;
+  reason: string;
+}
+
+/**
+ * Adaptive worker-count rule:
+ * 1. Hardware limits only the max worker count; jobs start at the default count and short clips never scale.
+ * 2. While rendering with unstarted/splittable work and headroom on the encoder, add one worker when
+ *    estimated remaining time saved (`estRemainingMs / (activeWorkers + 1)`) beats `max(startupCostMs * 1.1, 450)`.
+ * 3. Stop adding workers for the job if the previous addition raised total throughput by less than 5%.
+ */
+export function decideAdaptiveWorkerAction(input: AdaptiveWorkerInput): AdaptiveWorkerDecision {
+  if (input.isShortClip) return { add: false, stopScaling: true, reason: 'short-clip' };
+  if (input.activeWorkers >= input.maxWorkers) return { add: false, stopScaling: true, reason: 'at-max-workers' };
+  if (input.cooldownActive) return { add: false, stopScaling: false, reason: 'cooldown' };
+  if (input.encoderSaturated) return { add: false, stopScaling: true, reason: 'encoder-saturated' };
+  if (
+    typeof input.prevFramesPerMs === 'number'
+    && input.prevFramesPerMs > 0
+    && typeof input.prevWorkers === 'number'
+    && input.activeWorkers > input.prevWorkers
+    && input.framesPerMs < input.prevFramesPerMs * 1.05
+  ) {
+    return { add: false, stopScaling: true, reason: 'no-throughput-gain' };
+  }
+  if (!input.hasUnstartedWork) return { add: false, stopScaling: false, reason: 'no-unstarted-work' };
+  if (input.isVirtualTime && !input.hasPendingVtContig) return { add: false, stopScaling: false, reason: 'vt-no-work' };
+  if (!(input.framesPerMs > 0) || input.doneFrames < 60 || input.elapsedMs < 500) {
+    return { add: false, stopScaling: false, reason: 'warming-up' };
+  }
+  const remFrames = Math.max(0, input.totalFrames - input.doneFrames);
+  const estRemMs = remFrames / input.framesPerMs;
+  const estSaveMs = estRemMs / (input.activeWorkers + 1);
+  const thresholdMs = Math.max(input.startupCostMs * 1.0, 450);
+  if (estSaveMs > thresholdMs) {
+    return { add: true, stopScaling: false, reason: `save=${Math.round(estSaveMs)}ms>thr=${Math.round(thresholdMs)}ms` };
+  }
+  return { add: false, stopScaling: false, reason: `save=${Math.round(estSaveMs)}ms<=thr=${Math.round(thresholdMs)}ms` };
+}
+
 export function selectCoopStealTarget(
   candidates: readonly StealCandidate[],
   policy: StealPolicy = {}
 ): StealPlan | null {
   const minRemainingFrames = policy.minRemainingFrames ?? 8;
   const minHelperFrames = policy.minHelperFrames ?? 4;
-  const minRemainingMs = policy.minRemainingMs ?? 800;
-  const minHelperMs = policy.minHelperMs ?? 350;
+  const minRemainingMs = policy.minRemainingMs ?? 450;
+  const minHelperMs = policy.minHelperMs ?? 200;
   const inFlightMargin = policy.inFlightMargin ?? 3;
 
   let best: StealPlan | null = null;
@@ -662,6 +736,19 @@ interface ActiveJobState {
   pendingTruncates: Map<number, PendingTruncate>;
   coopProbeInFlight: { probeId: number; pending: number } | null;
   coopReprobeTimer: ReturnType<typeof setTimeout> | null;
+  allowedSlotIds: Set<number>;
+  usedSlotIds: Set<number>;
+  jobMaxWorkers: number;
+  isShortClip: boolean;
+  scalingStopped: boolean;
+  scalePrevWorkers?: number;
+  scalePrevFps?: number;
+  scaleCooldownUntilMs: number;
+  scalePendingSlotId: number | null;
+  scaleTimer: ReturnType<typeof setTimeout> | null;
+  scaleWinMs: number;
+  scaleWinFrames: number;
+  recentFramesPerMs: number;
   results: SegmentStats[];
   avccSegments: Array<AvccSegment | undefined>;
   directSegments: Array<DirectSegmentRecord | undefined>;
@@ -682,7 +769,11 @@ interface ActiveJobState {
 
 export async function createPersistentPool(opts: PersistentPoolOptions): Promise<PersistentPool> {
   const { tmpDir } = opts;
-  const workerCount = Math.max(1, opts.workers);
+  const initialWorkerCount = Math.max(1, opts.workers);
+  let workerCount = initialWorkerCount;
+  const maxWorkers = Math.max(initialWorkerCount, opts.maxWorkers ?? initialWorkerCount);
+  const encPixelScale = Math.max(0.1, (opts.width * opts.height) / (1920 * 1080));
+  const encoderCeilingFps = opts.encoderCeilingFps ?? (600 / encPixelScale);
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
   const backend = opts.backend ?? resolveBackend();
@@ -890,7 +981,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   };
 
   const checkAllReady = () => {
-    if (slots.length === workerCount && slots.every((s) => s.ready && s.sock)) {
+    if (slots.length >= initialWorkerCount && slots.slice(0, initialWorkerCount).every((s) => s.ready && s.sock)) {
       while (readyWaiters.length > 0) {
         const fn = readyWaiters.shift();
         try { fn?.(); } catch {}
@@ -1050,7 +1141,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const scheduleCoopReprobe = (job: ActiveJobState) => {
     if (job.coopReprobeTimer || job.settled || closed || poolFatal) return;
     if (!isCoopJobActive(job) || job.pendingQueue.length > 0) return;
-    const hasIdle = slots.some((s) => !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
+    const hasIdle = slots.some((s) => job.allowedSlotIds.has(s.id) && !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
     if (!hasIdle) return;
     let hasSplittable = false;
     for (const chunks of job.coopSegments.values()) {
@@ -1060,21 +1151,21 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     job.coopReprobeTimer = setTimeout(() => {
       job.coopReprobeTimer = null;
       if (activeJob === job && !job.settled) requestCoopProbe(job);
-    }, 250);
+    }, 100);
   };
 
   const requestCoopProbe = (job: ActiveJobState): boolean => {
     if (closed || poolFatal || job.settled || job.pendingQueue.length > 0) return false;
     if (!isCoopJobActive(job)) return false;
     if (job.coopProbeInFlight) return true;
-    const hasIdle = slots.some((s) => !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
+    const hasIdle = slots.some((s) => job.allowedSlotIds.has(s.id) && !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported);
     if (!hasIdle) return false;
     const now = performance.now();
     const toProbe: Array<{ slot: WorkerSlot; segIndex: number; chunkId: number }> = [];
     for (const chunks of job.coopSegments.values()) {
       for (const c of chunks) {
         if (c.renderDone || c.lockedForFeed || c.truncating || c.nonSplittable) continue;
-        if (now - c.startMs < 400) continue;
+        if (now - c.startMs < 200) continue;
         const wSlot = slots[c.workerId];
         if (wSlot && wSlot.sock && !wSlot.exited) {
           toProbe.push({ slot: wSlot, segIndex: c.segIndex, chunkId: c.chunkId });
@@ -1103,15 +1194,127 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     if (closed || poolFatal || !activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return;
     if (!isCoopJobActive(activeJob)) return;
     for (const s of slots) {
-      if (!s.busy && s.ready && s.sock && !s.shuttingDown) {
+      if (activeJob.allowedSlotIds.has(s.id) && !s.busy && s.ready && s.sock && !s.shuttingDown) {
         tryStealForSlot(s);
       }
     }
     scheduleCoopReprobe(activeJob);
   };
 
+  const measuredStartupCostMs = (): number => {
+    const times = slots.map((s) => s.readyMs).filter((v): v is number => typeof v === 'number' && v > 0);
+    if (times.length === 0) return 550;
+    return Math.max(200, Math.min(2000, Math.max(...times)));
+  };
+
+  const clearScaleTimer = (job: ActiveJobState | null) => {
+    if (job && job.scaleTimer) {
+      clearTimeout(job.scaleTimer);
+      job.scaleTimer = null;
+    }
+  };
+
+  let spawnDynamicWorkerRef: (() => WorkerSlot | null) | null = null;
+  const checkAdaptiveScale = (job: ActiveJobState) => {
+    if (closed || poolFatal || job.settled || job.scalingStopped || job.isShortClip) return;
+    if (job.allowedSlotIds.size >= job.jobMaxWorkers) { job.scalingStopped = true; return; }
+    const now = performance.now();
+    const doneFrames = job.segFrameProgress.reduce((a, b) => a + b, 0);
+    const elapsedMs = Math.max(1, now - job.jobStartMs);
+    const winDt = now - job.scaleWinMs;
+    if (winDt >= 300) {
+      const df = Math.max(0, doneFrames - job.scaleWinFrames);
+      job.recentFramesPerMs = df / winDt;
+      job.scaleWinMs = now;
+      job.scaleWinFrames = doneFrames;
+    }
+    const avgFpsMs = doneFrames / elapsedMs;
+    const framesPerMs = (job.recentFramesPerMs > 0 && elapsedMs >= 800)
+      ? Math.min(avgFpsMs, job.recentFramesPerMs)
+      : avgFpsMs;
+    const warmSpare = slots.find((s) => !job.allowedSlotIds.has(s.id) && s.ready && s.sock && !s.exited && !s.shuttingDown);
+    let hasSplittable = false;
+    if (isCoopJobActive(job)) {
+      for (const chunks of job.coopSegments.values()) {
+        if (chunks.some((c) => !c.renderDone && !c.lockedForFeed && !c.truncating && !c.nonSplittable)) {
+          hasSplittable = true;
+          break;
+        }
+      }
+    }
+    const decision = decideAdaptiveWorkerAction({
+      activeWorkers: job.allowedSlotIds.size,
+      maxWorkers: job.jobMaxWorkers,
+      totalFrames: job.totalFrames,
+      doneFrames,
+      elapsedMs,
+      framesPerMs,
+      prevWorkers: job.scalePrevWorkers,
+      prevFramesPerMs: job.scalePrevFps,
+      startupCostMs: warmSpare ? 0 : measuredStartupCostMs(),
+      hasUnstartedWork: job.pendingQueue.length > 0 || hasSplittable,
+      encoderSaturated: (framesPerMs * 1000) >= encoderCeilingFps,
+      isShortClip: job.isShortClip,
+      isVirtualTime: job.isVirtualTime === true,
+      hasPendingVtContig: job.pendingQueue.length > 0,
+      cooldownActive: job.scalePendingSlotId !== null || now < job.scaleCooldownUntilMs
+    });
+    if (decision.stopScaling) {
+      job.scalingStopped = true;
+      clearScaleTimer(job);
+      return;
+    }
+    if (!decision.add) return;
+    if (warmSpare) {
+      job.scalePrevWorkers = job.allowedSlotIds.size;
+      job.scalePrevFps = framesPerMs;
+      job.allowedSlotIds.add(warmSpare.id);
+      job.activeWorkers = Math.max(job.activeWorkers, job.allowedSlotIds.size);
+      job.scaleCooldownUntilMs = now + 350;
+      const urlMtimeMs = getUrlMtimeMs(currentUrl);
+      if (currentUrl && (warmSpare.loadedUrl !== currentUrl || warmSpare.loadedSeekMode !== currentSeekMode || warmSpare.loadedMtimeMs !== urlMtimeMs)) {
+        const navGen = ++poolNavGen;
+        warmSpare.navGenSent = navGen;
+        warmSpare.loadedUrl = currentUrl;
+        warmSpare.loadedSeekMode = currentSeekMode;
+        warmSpare.sock!.write(JSON.stringify({
+          type: 'navigate', url: currentUrl, seekMode: currentSeekMode, navGen,
+          ...(typeof job.loadTimeout === 'number' && Number.isFinite(job.loadTimeout) && job.loadTimeout > 0 ? { loadTimeout: job.loadTimeout } : {})
+        }) + '\n');
+      } else {
+        dispatchNext(warmSpare);
+      }
+    } else if (!useSharedHost && spawnDynamicWorkerRef) {
+      const added = spawnDynamicWorkerRef();
+      if (!added) {
+        job.scalingStopped = true;
+        return;
+      }
+      job.scalePrevWorkers = job.allowedSlotIds.size;
+      job.scalePrevFps = framesPerMs;
+      job.allowedSlotIds.add(added.id);
+      job.activeWorkers = Math.max(job.activeWorkers, job.allowedSlotIds.size);
+      job.scalePendingSlotId = added.id;
+      job.scaleCooldownUntilMs = now + 1500;
+    }
+  };
+
+  const scheduleScaleCheck = (job: ActiveJobState) => {
+    if (job.scaleTimer || job.scalingStopped || job.settled || closed || poolFatal || job.isShortClip) return;
+    if (job.allowedSlotIds.size >= job.jobMaxWorkers) return;
+    job.scaleTimer = setTimeout(() => {
+      job.scaleTimer = null;
+      if (activeJob === job && !job.settled) {
+        checkAdaptiveScale(job);
+        scheduleScaleCheck(job);
+      }
+    }, 250);
+    job.scaleTimer.unref?.();
+  };
+
   const dispatchNext = (slot: WorkerSlot) => {
     if (closed || poolFatal || !activeJob || activeJob.settled || !isSlotNavReady(slot) || slot.busy) return;
+    if (!activeJob.allowedSlotIds.has(slot.id)) return;
     maybeInitJobVtState(activeJob, slot.seekDriver);
     const seg = takeNextJob(activeJob, slot);
     if (!seg) {
@@ -1143,6 +1346,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       return;
     }
     slot.busy = true;
+    activeJob.usedSlotIds.add(slot.id);
     if (activeJob.isVirtualTime) slot.vtStepped = true;
     slot.pendingSegs.add(seg.index);
     const now = performance.now();
@@ -1208,7 +1412,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         frames: seg.frames,
         times: seg.times,
         ffmpegArgs: seg.ffmpegArgs,
-        reportProgress: Boolean(activeJob.onProgress),
+        reportProgress: Boolean(activeJob.onProgress) || (!activeJob.scalingStopped && activeJob.allowedSlotIds.size < activeJob.jobMaxWorkers),
         ...(seg.rawH264Path ? { rawH264Path: seg.rawH264Path } : {}),
         ...(outMode > 0 ? { outMode, directTarget, directOffset, closeDirect, ...(outMode === 3 && ds?.mode === 'fmp4-shm' ? { chunkFrames: Number(ds.chunkFrames) || 15 } : {}) } : {})
       }) + '\n'
@@ -1279,6 +1483,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
         if (ev.type === 'ready') {
           slot.ready = true;
+          if (typeof slot.spawnMs === 'number') slot.readyMs = Math.max(0, performance.now() - slot.spawnMs);
           slot.coopSupported = Boolean(ev.coopSupported);
           slot.seekDriver = String(ev.seekDriver || '');
           slot.loadedUrl = currentUrl;
@@ -1290,6 +1495,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           if (ev.gpuRenderer) {
             slot.gpuRenderer = String(ev.gpuRenderer);
             if (!detectedGpuRenderer) detectedGpuRenderer = slot.gpuRenderer;
+          }
+          if (activeJob && activeJob.scalePendingSlotId === slot.id) {
+            activeJob.scalePendingSlotId = null;
+            activeJob.scaleCooldownUntilMs = performance.now() + 350;
           }
           checkAllReady();
           dispatchNext(slot);
@@ -1342,6 +1551,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             activeJob.segFrameProgress[ev.segIndex] = ev.frame;
           }
           emitProgress(activeJob);
+          checkAdaptiveScale(activeJob);
         } else if (ev.type === 'coop-probe-ack' && activeJob && typeof ev.probeId === 'number') {
           const chunks = activeJob.coopSegments.get(ev.segIndex);
           const c = chunks?.find((x) => x.chunkId === ev.chunkId);
@@ -1419,7 +1629,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             frames: helperFrames,
             times: sliceTimes,
             shmName,
-            reportProgress: Boolean(activeJob.onProgress)
+            reportProgress: Boolean(activeJob.onProgress) || (!activeJob.scalingStopped && activeJob.allowedSlotIds.size < activeJob.jobMaxWorkers)
           }) + '\n');
           tryFeedOwner(activeJob, pt.segIndex);
         } else if (ev.type === 'owner-need-next' && activeJob && typeof ev.segIndex === 'number') {
@@ -1614,7 +1824,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
                   : {}),
                 ...(finished.loadWarnings.size > 0
                   ? { loadWarnings: Array.from(finished.loadWarnings) }
-                  : {})
+                  : {}),
+                workersUsed: Math.max(1, finished.usedSlotIds.size)
               });
             };
             if (finished.pendingNavPromise) {
@@ -1739,11 +1950,13 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }
     attachHostProcess(proc, workerIds);
   } else {
-    for (let i = 0; i < workerCount; i++) {
-      const userDataDir = path.join(tmpDir, `electron-${i}`);
-      const profile = prepareProfile(userDataDir, [i]);
-      const cfgPath = path.join(tmpDir, `cfg-${i}.json`);
-      fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, i, [i])));
+    const spawnOneWorker = (id: number): WorkerSlot | null => {
+      if (closed || poolFatal) return null;
+      const userDataDir = path.join(tmpDir, `electron-${id}`);
+      const profile = prepareProfile(userDataDir, [id]);
+      const cfgPath = path.join(tmpDir, `cfg-${id}.json`);
+      fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, id, [id])));
+      const spawnMs = performance.now();
       const proc = spawn(opts.electronBin, launchArgs, {
         env: electronSpawnEnv({ ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1752,19 +1965,29 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       });
       releaseCacheOnExit(proc, profile.lease);
       const slot: WorkerSlot = {
-        id: i, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
+        id, proc, sock: null, ready: false, busy: false, coopSupported: false, shuttingDown: false,
         exited: false, stderr: '', gpuRenderer: '', loadedUrl: currentUrl, loadedSeekMode: currentSeekMode,
         loadedMtimeMs: getUrlMtimeMs(currentUrl), seekDriver: '', vtStepped: false, vtLastFrame: -1, vtStepFps: 0,
         navGenSent: 0, navGenDone: 0,
-        ffmpegPids: new Set(), pendingSegs: new Set()
+        ffmpegPids: new Set(), pendingSegs: new Set(), spawnMs
       };
       slots.push(slot);
-      const earlySock = pendingAuthSockets.get(i);
+      const earlySock = pendingAuthSockets.get(id);
       if (earlySock) {
-        pendingAuthSockets.delete(i);
+        pendingAuthSockets.delete(id);
         slot.sock = earlySock;
       }
-      attachHostProcess(proc, [i]);
+      attachHostProcess(proc, [id]);
+      return slot;
+    };
+    spawnDynamicWorkerRef = () => {
+      if (closed || poolFatal || slots.length >= maxWorkers) return null;
+      const id = slots.length;
+      workerCount = id + 1;
+      return spawnOneWorker(id);
+    };
+    for (let i = 0; i < initialWorkerCount; i++) {
+      spawnOneWorker(i);
     }
   }
 
@@ -1894,11 +2117,22 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     return await new Promise<PoolJobResult>((resolve, reject) => {
       const onAbort = () => failPool(new Error('Render aborted'));
       jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
+      const jobMaxW = Math.max(1, Math.min(jobOpts.maxWorkers ?? maxWorkers, maxWorkers, jobOpts.segments.length));
+      const jobStartW = Math.max(1, Math.min(jobOpts.startWorkers ?? initialWorkerCount, jobMaxW));
+      const allowedSlotIds = new Set<number>();
+      for (const s of slots) {
+        if (allowedSlotIds.size >= jobStartW) break;
+        allowedSlotIds.add(s.id);
+      }
+      for (const sid of slotAssignedSeg.keys()) {
+        if (allowedSlotIds.size < jobMaxW) allowedSlotIds.add(sid);
+      }
+      const isShort = Boolean(jobOpts.isShortClip) || jobStartW >= jobMaxW;
       const createdJob: ActiveJobState = {
         segments: jobOpts.segments,
         ...(typeof jobOpts.loadTimeout === 'number' && Number.isFinite(jobOpts.loadTimeout) && jobOpts.loadTimeout > 0
           ? { loadTimeout: jobOpts.loadTimeout } : {}),
-        activeWorkers: Math.max(1, Math.min(workerCount, jobOpts.segments.length)),
+        activeWorkers: Math.max(1, allowedSlotIds.size),
         totalFrames,
         pendingQueue: initialQueue,
         slotAssignedSeg,
@@ -1918,7 +2152,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         segDirectTarget: new Map(),
         coopAllowed: Boolean(
           process.env.SEEK2MP4_COOP_STEAL !== '0'
-          && Math.max(1, Math.min(workerCount, jobOpts.segments.length)) >= 2
+          && jobMaxW >= 2
           && jobOpts.segments.length >= 2
           && !opts.atlas
           && (opts.blurMode || 'subframe') === 'subframe'
@@ -1933,6 +2167,17 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         pendingTruncates: new Map(),
         coopProbeInFlight: null,
         coopReprobeTimer: null,
+        allowedSlotIds,
+        usedSlotIds: new Set<number>(),
+        jobMaxWorkers: jobMaxW,
+        isShortClip: isShort,
+        scalingStopped: isShort,
+        scaleCooldownUntilMs: 0,
+        scalePendingSlotId: null,
+        scaleTimer: null,
+        scaleWinMs: performance.now(),
+        scaleWinFrames: 0,
+        recentFramesPerMs: 0,
         segFrameProgress: new Array<number>(jobOpts.segments.length).fill(0),
         results: new Array<SegmentStats>(jobOpts.segments.length),
         avccSegments: new Array<AvccSegment | undefined>(jobOpts.segments.length).fill(undefined),
@@ -1951,10 +2196,12 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         settled: false,
         cleanupAbort: () => {
           clearCoopReprobeTimer(createdJob);
+          clearScaleTimer(createdJob);
           jobOpts.signal?.removeEventListener('abort', onAbort);
         }
       };
       activeJob = createdJob;
+      scheduleScaleCheck(createdJob);
       for (const s of slots) dispatchNext(s);
     });
   };
@@ -2063,7 +2310,8 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
   if (opts.signal?.aborted) throw new Error('Render aborted');
 
   const workerCount = Math.max(1, Math.min(opts.workers, opts.segments.length));
-  const pool = await createPersistentPool({ ...opts, workers: workerCount, waitReady: false });
+  const maxW = Math.max(workerCount, Math.min(opts.maxWorkers ?? workerCount, opts.segments.length));
+  const pool = await createPersistentPool({ ...opts, workers: workerCount, maxWorkers: maxW, waitReady: false });
   const deferShutdown = Boolean(opts.directStream || opts.deferShutdown);
   try {
     const res = await pool.runJob({

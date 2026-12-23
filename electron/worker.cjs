@@ -221,7 +221,7 @@ let detachCleanupRequest = null;
 // the end because the encoder name may contain "+".
 const stripRendererFeatures = (s) => String(s || '')
   .replace(/\s*\+\s*Media Foundation\b.*$/i, '')
-  .replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC|Direct AMF))+$/i, '')
+  .replace(/(?:\s*\+\s*(?:NVOF|Compute Flow|Direct NVENC|Direct AMF))+$/i, '')
   .trim();
 
 const failAndExit = async (err, workerId) => {
@@ -1586,7 +1586,7 @@ async function runWorkerSlot(slotId) {
       accReady = true;
       return { ok: true, gpuRenderer: nativeAcc.gpuRenderer };
     }
-    if (blurMode === 'optical-flow') throw new Error('--blur-mode optical-flow (--nvof) requires the native D3D11 addon (native/seek2mp4_gpu.node) on an NVIDIA Turing+ GPU.');
+    if (blurMode === 'optical-flow') throw new Error('--blur-mode optical-flow (--nvof) requires the native D3D11 addon (native/seek2mp4_gpu.node) on an NVIDIA Turing+ or AMD GPU.');
     if (atlas) throw new Error('SEEK2MP4_ATLAS needs the native D3D11 addon (native/seek2mp4_gpu.node).');
 
     acc = new BrowserWindow({

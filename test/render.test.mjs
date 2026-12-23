@@ -920,6 +920,49 @@ describe('seek2mp4 render integration', () => {
     assert.ok(nvofMid > crispMid + 3, `expected NVOF blur edge to have more intermediate pixels than crisp (crisp=${crispMid}, nvof=${nvofMid})`);
   });
 
+  it('renders compute-shader optical-flow motion blur deterministically across worker counts', async (t) => {
+    const caps = getGpuCapabilities({ live: true });
+    if (!caps.computeFlowAvailable) {
+      t.skip('D3D11 compute-shader optical flow unavailable on this machine');
+      return;
+    }
+    const prev = process.env.SEEK2MP4_FLOW_SOURCE;
+    process.env.SEEK2MP4_FLOW_SOURCE = 'compute';
+    try {
+      const outCrisp = path.join(tmpDir, 'csflow-crisp.mp4');
+      const out1 = path.join(tmpDir, 'csflow-w1.mp4');
+      const out2 = path.join(tmpDir, 'csflow-w2.mp4');
+      await render({ entry: motionHtml, output: outCrisp, width: W, height: H, fps: FPS, duration: 2, subframes: 1, segmentSeconds: 1, workers: 1 });
+      const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 2, blurMode: 'optical-flow', shutter: 0.9, segmentSeconds: 1 };
+      const r1 = await render({ ...base, output: out1, workers: 1 });
+      const r2 = await render({ ...base, output: out2, workers: 2 });
+      assert.equal(r1.frames, 60);
+      assert.equal(r2.frames, 60);
+      assert.equal(r1.blurMode, 'optical-flow');
+      assert.match(r1.gpuRenderer, /Compute Flow/i);
+      assert.equal(sha256File(out1), sha256File(out2), 'Compute-flow output must be byte-identical across workers=1 vs workers=2');
+      const crisp = decodeRgbFrames(outCrisp, W, H);
+      const blurred = decodeRgbFrames(out1, W, H);
+      const countIntermediate = (dec) => {
+        const f = 15;
+        const y = H >> 1;
+        let mid = 0;
+        for (let x = 0; x < W; x++) {
+          const off = f * dec.frameSize + (y * W + x) * 3;
+          const r = dec.buf[off];
+          if (r > 40 && r < 200) mid++;
+        }
+        return mid;
+      };
+      const crispMid = countIntermediate(crisp);
+      const csMid = countIntermediate(blurred);
+      assert.ok(csMid > crispMid + 3, `expected compute-flow blur edge to have more intermediate pixels than crisp (crisp=${crispMid}, cs=${csMid})`);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_FLOW_SOURCE;
+      else process.env.SEEK2MP4_FLOW_SOURCE = prev;
+    }
+  });
+
   it('auto-scales default workers to utilize all detected NVENC engines (SEEK2MP4_NVENC_ENGINES=3)', async (t) => {
     if (!probeNvenc(ffmpegBin)) {
       t.skip('h264_nvenc not available on this machine');

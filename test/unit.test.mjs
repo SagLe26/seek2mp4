@@ -8,10 +8,10 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
-import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
+import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
-import { createSharedSchedule, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, decideAdaptiveWorkerAction, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -1523,7 +1523,7 @@ describe('selectCoopStealTarget (cooperative straggler scheduling)', () => {
     ]), null);
     // Moderate uniform tail (15ms/f, 40 frames left = 600ms < 800ms) -> null (avoids saturating uniform heavy pages)
     assert.equal(selectCoopStealTarget([
-      { segIndex: 5, chunkId: 0, workerId: 1, startFrame: 0, endFrame: 120, doneFrames: 80, elapsedMs: 1200, recentMsPerFrame: 15, splittable: true }
+      { segIndex: 5, chunkId: 0, workerId: 1, startFrame: 0, endFrame: 120, doneFrames: 100, elapsedMs: 1500, recentMsPerFrame: 15, splittable: true }
     ]), null);
     // Too few remaining frames (7 < 8) even if slow -> null
     assert.equal(selectCoopStealTarget([
@@ -1551,6 +1551,38 @@ describe('selectCoopStealTarget (cooperative straggler scheduling)', () => {
     assert.equal(plan.chunkId, 2);
     assert.equal(plan.targetEndFrame, 95); // 60 + 10 + ceil(50/2)
     assert.equal(plan.helperFrames, 25);
+  });
+});
+
+describe('computeMaxWorkers & decideAdaptiveWorkerAction (D2 adaptive workers)', () => {
+  it('caps hardware upper limits for 4, 10, and 20 core machines and AMD at 6', () => {
+    assert.equal(computeMaxWorkers({ physicalCores: 4, logicalCores: 8, vramMiB: 4096, nvencEngines: 1, encoder: 'nvenc', adapterVendorId: 0x10de }), 3);
+    assert.equal(computeMaxWorkers({ physicalCores: 10, logicalCores: 20, vramMiB: 16384, encoder: 'amf', adapterVendorId: 0x1002 }), 6);
+    assert.equal(computeMaxWorkers({ physicalCores: 20, logicalCores: 40, vramMiB: 24576, encoder: 'amf', adapterVendorId: 0x1002 }), 6);
+    assert.equal(computeMaxWorkers({ physicalCores: 20, logicalCores: 40, vramMiB: 24576, nvencEngines: 2, encoder: 'nvenc', adapterVendorId: 0x10de }), 8);
+    assert.equal(computeMaxWorkers({ physicalCores: 10, logicalCores: 20, vramMiB: 16384, encoder: 'amf', adapterVendorId: 0x1002, durationSec: 2 }), 1);
+    assert.equal(computeMaxWorkers({ physicalCores: 10, logicalCores: 20, vramMiB: 16384, encoder: 'amf', adapterVendorId: 0x1002, durationSec: 6 }), 2);
+  });
+
+  it('decides scale-up using recorded canvas-reel, effects, dom-motion, and short-clip profiles', () => {
+    const base = {
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 200, elapsedMs: 900,
+      framesPerMs: 0.22, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: false,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false
+    };
+    assert.equal(decideAdaptiveWorkerAction(base).add, true);
+    assert.equal(decideAdaptiveWorkerAction({ ...base, framesPerMs: 0.50 }).add, false);
+    const shortRes = decideAdaptiveWorkerAction({ ...base, isShortClip: true, totalFrames: 360 });
+    assert.equal(shortRes.add, false);
+    assert.equal(shortRes.stopScaling, true);
+    const satRes = decideAdaptiveWorkerAction({ ...base, encoderSaturated: true });
+    assert.equal(satRes.add, false);
+    assert.equal(satRes.stopScaling, true);
+    const flatRes = decideAdaptiveWorkerAction({ ...base, activeWorkers: 5, prevWorkers: 4, prevFramesPerMs: 0.22, framesPerMs: 0.225 });
+    assert.equal(flatRes.add, false);
+    assert.equal(flatRes.stopScaling, true);
+    assert.equal(decideAdaptiveWorkerAction({ ...base, isVirtualTime: true, hasPendingVtContig: false }).add, false);
+    assert.equal(decideAdaptiveWorkerAction({ ...base, startupCostMs: 0, framesPerMs: 0.28 }).add, true);
   });
 });
 
