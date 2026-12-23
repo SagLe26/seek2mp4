@@ -117,7 +117,7 @@ Not measured: an Intel Mac (the addon is built for x86_64 too, but its GPU memor
 
 ## macOS
 
-Measured on 22 December 2026 on one cloud VM: Apple M5 Pro (Virtual), `VirtualMac2,1`, macOS 26.6.2 (25G83), 6 CPUs, 10 GiB, `kern.hv_vmm_present=1`. This is not a physical Mac. The research log, including the options that failed, is [round 62](PERFORMANCE-RESEARCH.md).
+Measured on 22 December 2026 on one cloud VM: Apple M5 Pro (Virtual), `VirtualMac2,1`, macOS 26.6.2 (25G83), 6 CPUs, 10 GiB, `kern.hv_vmm_present=1`. This is not a physical Mac. The research log, including the options that failed, is [round 62](research/rounds/r62.md).
 
 Default path: Chromium composites on Metal, seek2mp4 copies the IOSurface into a Buffer, converts YUV on the CPU, and encodes with libx264. `--stats` still prints `GPU: CPU (Chromium software compositor, SwiftShader WebGL)` on this path, so that line does not say which capture path ran.
 
@@ -144,7 +144,9 @@ Tried on this VM and not kept:
 | `--preset fast` on that clip | 0.81 s against 0.84 s, file 1244.2 KB against 369.5 KB, different hash |
 | Half-precision blur instead of the Q16 packer | 4.42–6.05% of pixels differed |
 
-A physical Apple Silicon Mac is still unmeasured in this repository. One comment on [PR #5](https://github.com/TongDucThanhNam/seek2mp4/pull/5) reported that `--encoder vt` ran on an M4 Max; that comment was not remeasured here, and it did not check repeatability, `<video>`, WebGL or long clips.
+**On a virtual Mac, try `--workers 2`.** On a second VM (Apple M6, 6 CPUs) the automatic count of 5 was slower than 2 on all four pages measured, by 1.1x to 2.0x. The default has not changed, because no physical Mac has been measured for it. Where each frame goes, which Apple APIs are still unused and what to measure next is in [research/macos.md](research/macos.md) (Vietnamese); `node bench/mac-probe.mjs` measures a Mac in one command.
+
+Everything except the M4 numbers above comes from virtual machines. One comment on [PR #5](https://github.com/TongDucThanhNam/seek2mp4/pull/5) reported that `--encoder vt` ran on an M4 Max; that comment was not remeasured here, and it did not check repeatability, `<video>`, WebGL or long clips.
 
 ## Colab: what to expect
 
