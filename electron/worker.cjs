@@ -624,25 +624,41 @@ async function runWorkerSlot(slotId) {
   }
   const loadUrlWithTimeout = async (target, timeoutMs) => {
     const ms = Math.max(100, Number(timeoutMs) || 30000);
-    let tid = null;
-    let timedOut = false;
-    const loadP = wc.loadURL(target);
+    const attemptLoad = async () => {
+      let tid = null;
+      let timedOut = false;
+      const loadP = wc.loadURL(target);
+      try {
+        await Promise.race([
+          loadP,
+          new Promise((_, reject) => {
+            tid = setTimeout(() => {
+              timedOut = true;
+              try { if (!wc.isDestroyed()) wc.stop(); } catch {}
+              reject(new Error(`Page load timed out after ${ms} ms while loading ${target} (use --load-timeout <ms> to increase).`));
+            }, ms);
+          })
+        ]);
+      } catch (err) {
+        if (timedOut) loadP.catch(() => {});
+        throw err;
+      } finally {
+        if (tid !== null) clearTimeout(tid);
+      }
+    };
     try {
-      await Promise.race([
-        loadP,
-        new Promise((_, reject) => {
-          tid = setTimeout(() => {
-            timedOut = true;
-            try { if (!wc.isDestroyed()) wc.stop(); } catch {}
-            reject(new Error(`Page load timed out after ${ms} ms while loading ${target} (use --load-timeout <ms> to increase).`));
-          }, ms);
-        })
-      ]);
+      await attemptLoad();
     } catch (err) {
-      if (timedOut) loadP.catch(() => {});
-      throw err;
-    } finally {
-      if (tid !== null) clearTimeout(tid);
+      const msg = String((err && err.message) || err || '');
+      let canRetry = false;
+      if (/^file:/i.test(target) && msg.includes('ERR_FAILED') && !msg.includes('ERR_FILE_NOT_FOUND')) {
+        try {
+          canRetry = fs.existsSync(require('node:url').fileURLToPath(target));
+        } catch {}
+      }
+      if (!canRetry) throw err;
+      await new Promise((r) => setTimeout(r, 150));
+      await attemptLoad();
     }
   };
   let idlePumpUsedInPrepare = false;

@@ -119,7 +119,9 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVENC_TUNING=hq\|ll\|ull` | NVENC tuning |
 | `SEEK2MP4_NVENC_ENGINES=<n>` | Override the detected NVENC engine count |
 | `SEEK2MP4_FLOW_SOURCE=compute` | Force the D3D11 compute-shader optical flow on NVIDIA (AMD always uses it; Intel/macOS/Linux keep returning an error) |
-| `SEEK2MP4_ADAPTIVE_WORKERS=0\|1` | Override adaptive worker scaling while rendering (default on for AMD, capped at 6 workers until 8-worker variance on `canvas-reel` is resolved; opt-in on NVIDIA). Ignored when `--workers` is explicit or on short clips (`duration × subframes <= 8 s`) |
+| `SEEK2MP4_ADAPTIVE_WORKERS=0\|1` | Override adaptive worker scaling while rendering using critical-path finish time (default on for AMD, capped at 6 workers; opt-in on NVIDIA). Ignored when `--workers` is explicit or on short clips (`duration × subframes <= 8 s`) |
+| `SEEK2MP4_COOP_MULTI=0\|1` | Split a straggler segment across all idle helpers in one `truncate` pass (default `1`); `0` falls back to one-helper-at-a-time halving |
+| `SEEK2MP4_ADAPTIVE_LOG=1` | Print adaptive scaling and cooperative steal decisions to `stderr` |
 | `SEEK2MP4_NVOF_PERF=slow\|medium\|fast` | Optical Flow Accelerator level (overrides `--preset`) |
 | `SEEK2MP4_NVOF_LOCK=1` | Global lock around `nvOFExecute` (debugging) |
 | `SEEK2MP4_NVOF_DIRECT_COMP=0` | Keep the intermediate `<video>` composite texture for `--nvof` |

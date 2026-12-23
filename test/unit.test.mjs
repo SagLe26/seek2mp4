@@ -11,7 +11,7 @@ import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/ca
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
-import { createSharedSchedule, decideAdaptiveWorkerAction, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
+import { createSharedSchedule, decideAdaptiveWorkerAction, orderPendingSegments, pickVtSegmentIndex, planCoopStealBatch, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -1564,25 +1564,82 @@ describe('computeMaxWorkers & decideAdaptiveWorkerAction (D2 adaptive workers)',
     assert.equal(computeMaxWorkers({ physicalCores: 10, logicalCores: 20, vramMiB: 16384, encoder: 'amf', adapterVendorId: 0x1002, durationSec: 6 }), 2);
   });
 
-  it('decides scale-up using recorded canvas-reel, effects, dom-motion, and short-clip profiles', () => {
-    const base = {
-      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 200, elapsedMs: 900,
+  it('splits a slow segment across all idle workers proportionally via planCoopStealBatch', () => {
+    const batch = planCoopStealBatch([
+      { segIndex: 3, chunkId: 0, workerId: 3, startFrame: 0, endFrame: 120, doneFrames: 20, elapsedMs: 400, recentMsPerFrame: 20, splittable: true },
+      { segIndex: 4, chunkId: 0, workerId: 2, startFrame: 0, endFrame: 120, doneFrames: 60, elapsedMs: 600, recentMsPerFrame: 10, splittable: true }
+    ], 4);
+    assert.equal(batch.length, 2);
+    const s3 = batch.find((p) => p.segIndex === 3);
+    const s4 = batch.find((p) => p.segIndex === 4);
+    assert.ok(s3 && s4);
+    assert.equal(s3.helperCount, 3);
+    assert.equal(s3.targetEndFrame, 20 + Math.ceil(100 / 4));
+    assert.equal(s4.helperCount, 1);
+    assert.equal(s4.targetEndFrame, 60 + Math.ceil(60 / 2));
+
+    const one = planCoopStealBatch([
+      { segIndex: 3, chunkId: 0, workerId: 0, startFrame: 0, endFrame: 120, doneFrames: 20, elapsedMs: 400, recentMsPerFrame: 20, splittable: true }
+    ], 4);
+    assert.equal(one.length, 1);
+    assert.equal(one[0].helperCount, 4);
+    assert.equal(one[0].targetEndFrame, 40);
+    assert.equal(one[0].helperFrames, 80);
+  });
+
+  it('decides scale-up using critical path on canvas-reel, effects, dom-motion, and short-clip traces', () => {
+    const satOpening = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 180, elapsedMs: 500,
+      framesPerMs: 0.68, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: true,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false,
+      chunkRemMs: [400, 400, 1800, 1800], splittableRemMs: [1800, 1800], unstartedSegMs: [400, 400, 400, 400, 400]
+    });
+    assert.equal(satOpening.add, false);
+    assert.equal(satOpening.stopScaling, false);
+
+    const crHeavy = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 320, elapsedMs: 950,
+      framesPerMs: 0.25, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: false,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false,
+      chunkRemMs: [80, 120, 1850, 1800], splittableRemMs: [1850, 1800], unstartedSegMs: [400, 400, 400]
+    });
+    assert.equal(crHeavy.add, true);
+    assert.equal(crHeavy.stopScaling, false);
+
+    const crWarmTail = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 680, elapsedMs: 1400,
+      framesPerMs: 0.15, startupCostMs: 0, hasUnstartedWork: true, encoderSaturated: false,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false,
+      chunkRemMs: [1700, 1650], splittableRemMs: [1700, 1650], unstartedSegMs: []
+    });
+    assert.equal(crWarmTail.add, true);
+    assert.equal(crWarmTail.stopScaling, false);
+
+    const dmEnd = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 360, doneFrames: 260, elapsedMs: 600,
+      framesPerMs: 0.45, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: false,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false,
+      chunkRemMs: [300, 300, 300, 300], splittableRemMs: [300, 300, 300, 300], unstartedSegMs: []
+    });
+    assert.equal(dmEnd.add, false);
+    assert.equal(dmEnd.stopScaling, true);
+
+    const fxSmall = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 900, doneFrames: 120, elapsedMs: 550,
+      framesPerMs: 0.30, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: false,
+      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false,
+      chunkRemMs: [400, 400, 400, 400], splittableRemMs: [400, 400, 400, 400], unstartedSegMs: [400, 400, 400, 400]
+    });
+    assert.equal(fxSmall.add, false);
+    assert.equal(fxSmall.stopScaling, false);
+
+    const shortRes = decideAdaptiveWorkerAction({
+      activeWorkers: 4, maxWorkers: 6, totalFrames: 360, doneFrames: 200, elapsedMs: 900,
       framesPerMs: 0.22, startupCostMs: 550, hasUnstartedWork: true, encoderSaturated: false,
-      isShortClip: false, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false
-    };
-    assert.equal(decideAdaptiveWorkerAction(base).add, true);
-    assert.equal(decideAdaptiveWorkerAction({ ...base, framesPerMs: 0.50 }).add, false);
-    const shortRes = decideAdaptiveWorkerAction({ ...base, isShortClip: true, totalFrames: 360 });
+      isShortClip: true, isVirtualTime: false, hasPendingVtContig: true, cooldownActive: false
+    });
     assert.equal(shortRes.add, false);
     assert.equal(shortRes.stopScaling, true);
-    const satRes = decideAdaptiveWorkerAction({ ...base, encoderSaturated: true });
-    assert.equal(satRes.add, false);
-    assert.equal(satRes.stopScaling, true);
-    const flatRes = decideAdaptiveWorkerAction({ ...base, activeWorkers: 5, prevWorkers: 4, prevFramesPerMs: 0.22, framesPerMs: 0.225 });
-    assert.equal(flatRes.add, false);
-    assert.equal(flatRes.stopScaling, true);
-    assert.equal(decideAdaptiveWorkerAction({ ...base, isVirtualTime: true, hasPendingVtContig: false }).add, false);
-    assert.equal(decideAdaptiveWorkerAction({ ...base, startupCostMs: 0, framesPerMs: 0.28 }).add, true);
   });
 });
 

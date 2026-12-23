@@ -43,7 +43,7 @@ seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --durat
 ```
 
 - **Works with any page**, including `http(s)://` URLs and `<video>` pages, without multiplying page copies or decoders.
-- **Close to real blur:** about 48.5 dB (NVIDIA OFA) and 49.1 dB (AMD compute flow) PSNR against real 8-subframe blur on `dom-motion` 4 s, keeping static text sharp.
+- **Close to real blur:** about 48.5 dB (NVIDIA OFA) and 47.1–47.2 dB (AMD compute flow with confidence weighting that suppresses broken rings/cuts) PSNR against real 8-subframe blur on `dom-motion` 4 s, keeping static text sharp.
 - **Deterministic:** flow resets at segment boundaries, so output is byte-identical across worker counts (`w=1, 2, 4`).
 - **Source label:** `--stats` and the result line show whether hardware `NVOF` or `Compute Flow` ran. On NVIDIA, `SEEK2MP4_FLOW_SOURCE=compute` forces the compute-shader path for comparison and testing.
 - **The OFA speed level follows `--preset`:** `fast` uses `NV_OF_PERF_LEVEL_FAST`; `balanced` and `quality` use `MEDIUM`. FAST costs about 0.35 dB and cuts OFA load from about 73% to 55–64%. `SEEK2MP4_NVOF_PERF` overrides it.

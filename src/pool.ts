@@ -279,6 +279,10 @@ export interface StealPolicy {
   inFlightMargin?: number;
 }
 
+export interface StealBatchPlan extends StealPlan {
+  helperCount: number;
+}
+
 /**
  * Pure cooperative work-stealing target selector.
  * Picks the active splittable chunk with the largest estimated remaining capture time
@@ -300,48 +304,131 @@ export interface AdaptiveWorkerInput {
   isVirtualTime: boolean;
   hasPendingVtContig: boolean;
   cooldownActive: boolean;
+  chunkRemMs?: readonly number[];
+  splittableRemMs?: readonly number[];
+  unstartedSegMs?: readonly number[];
 }
 
 export interface AdaptiveWorkerDecision {
   add: boolean;
   stopScaling: boolean;
   reason: string;
+  estCurMs?: number;
+  estNextMs?: number;
+  gainMs?: number;
+}
+
+function lptMakespan(initialLoads: readonly number[], queueMs: readonly number[]): number {
+  if (initialLoads.length === 0) return queueMs.reduce((a, b) => a + b, 0);
+  const lanes = initialLoads.slice();
+  const sorted = queueMs.filter((v) => v > 0).sort((a, b) => b - a);
+  for (const jobMs of sorted) {
+    let minIdx = 0;
+    for (let i = 1; i < lanes.length; i++) if (lanes[i] < lanes[minIdx]) minIdx = i;
+    lanes[minIdx] += jobMs;
+  }
+  let max = 0;
+  for (const l of lanes) if (l > max) max = l;
+  return max;
 }
 
 /**
- * Adaptive worker-count rule:
- * 1. Hardware limits only the max worker count; jobs start at the default count and short clips never scale.
- * 2. While rendering with unstarted/splittable work and headroom on the encoder, add one worker when
- *    estimated remaining time saved (`estRemainingMs / (activeWorkers + 1)`) beats `max(startupCostMs * 1.1, 450)`.
- * 3. Stop adding workers for the job if the previous addition raised total throughput by less than 5%.
+ * Critical-path adaptive worker-count rule:
+ * 1. Hardware sets only the max worker count (cap 6 on AMD); jobs start at default workers, and explicit --workers or short clips never scale.
+ * 2. Estimate finish time from each running chunk's remaining frames times its recent ms/frame plus the unstarted queue spread across workers,
+ *    compared against adding one worker arriving after startupCostMs (taking unstarted work or splitting the slowest splittable chunk).
+ * 3. Add a worker only when finish time moves earlier by more than max(startupCostMs * 0.5, 250); saturation and low gain re-check later,
+ *    and scaling stops permanently only at the limit or when remaining critical path is too short.
  */
 export function decideAdaptiveWorkerAction(input: AdaptiveWorkerInput): AdaptiveWorkerDecision {
   if (input.isShortClip) return { add: false, stopScaling: true, reason: 'short-clip' };
   if (input.activeWorkers >= input.maxWorkers) return { add: false, stopScaling: true, reason: 'at-max-workers' };
   if (input.cooldownActive) return { add: false, stopScaling: false, reason: 'cooldown' };
-  if (input.encoderSaturated) return { add: false, stopScaling: true, reason: 'encoder-saturated' };
-  if (
-    typeof input.prevFramesPerMs === 'number'
-    && input.prevFramesPerMs > 0
-    && typeof input.prevWorkers === 'number'
-    && input.activeWorkers > input.prevWorkers
-    && input.framesPerMs < input.prevFramesPerMs * 1.05
-  ) {
-    return { add: false, stopScaling: true, reason: 'no-throughput-gain' };
-  }
   if (!input.hasUnstartedWork) return { add: false, stopScaling: false, reason: 'no-unstarted-work' };
   if (input.isVirtualTime && !input.hasPendingVtContig) return { add: false, stopScaling: false, reason: 'vt-no-work' };
-  if (!(input.framesPerMs > 0) || input.doneFrames < 60 || input.elapsedMs < 500) {
+  if (!(input.framesPerMs > 0) || input.doneFrames < 60 || input.elapsedMs < 400) {
     return { add: false, stopScaling: false, reason: 'warming-up' };
   }
-  const remFrames = Math.max(0, input.totalFrames - input.doneFrames);
-  const estRemMs = remFrames / input.framesPerMs;
-  const estSaveMs = estRemMs / (input.activeWorkers + 1);
-  const thresholdMs = Math.max(input.startupCostMs * 1.0, 450);
-  if (estSaveMs > thresholdMs) {
-    return { add: true, stopScaling: false, reason: `save=${Math.round(estSaveMs)}ms>thr=${Math.round(thresholdMs)}ms` };
+  const W = Math.max(1, Math.floor(input.activeWorkers));
+  const startup = Math.max(0, input.startupCostMs);
+  const chunkLoads = input.chunkRemMs ? input.chunkRemMs.filter((v) => v > 0) : [];
+  const queueMs = input.unstartedSegMs ? input.unstartedSegMs.filter((v) => v > 0) : [];
+  let estCurMs: number;
+  let estNextMs: number;
+  if (chunkLoads.length > 0 || queueMs.length > 0) {
+    const curLanes: number[] = [];
+    for (let i = 0; i < Math.max(W, chunkLoads.length); i++) curLanes.push(i < chunkLoads.length ? chunkLoads[i] : 0);
+    estCurMs = lptMakespan(curLanes, queueMs);
+    const tWithQueue = lptMakespan([...curLanes, startup], queueMs);
+    const splitCands = input.splittableRemMs ? input.splittableRemMs.filter((v) => v > startup) : [];
+    const maxK = Math.max(1, Math.min(input.maxWorkers - W, 2));
+    let bestPerWorker = -Infinity;
+    let bestNext = tWithQueue;
+    let bestK = 1;
+    for (let k = 1; k <= maxK; k++) {
+      const kLanes = curLanes.slice();
+      for (let j = 0; j < k; j++) kLanes.push(startup);
+      let tK = lptMakespan(kLanes, queueMs);
+      if (splitCands.length > 0) {
+        const splitLanes = curLanes.slice();
+        const used = new Set<number>();
+        for (let j = 0; j < k; j++) {
+          let maxIdx = -1; let maxVal = -1;
+          for (let i = 0; i < splitLanes.length; i++) {
+            if (used.has(i)) continue;
+            if (splitLanes[i] > maxVal && splitLanes[i] > startup && splitCands.some((sv) => Math.abs(sv - splitLanes[i]) < 0.01)) {
+              maxVal = splitLanes[i]; maxIdx = i;
+            }
+          }
+          if (maxIdx < 0) break;
+          used.add(maxIdx);
+          const postSplit = startup + (maxVal - startup) / 2;
+          splitLanes[maxIdx] = postSplit;
+          splitLanes.push(postSplit);
+        }
+        const tSplit = lptMakespan(splitLanes, queueMs);
+        if (tSplit < tK) tK = tSplit;
+      }
+      const perWorker = (estCurMs - tK) / k;
+      if (perWorker > bestPerWorker) {
+        bestPerWorker = perWorker;
+        bestNext = tK;
+        bestK = k;
+      }
+    }
+    estNextMs = bestNext;
+    const minUsefulRemMs = Math.max(startup + 250, 700);
+    const perWorkerGain = (estCurMs - estNextMs) / bestK;
+    if (estCurMs < minUsefulRemMs) {
+      return { add: false, stopScaling: true, reason: `near-end(${Math.round(estCurMs)}ms<${Math.round(minUsefulRemMs)}ms)`, estCurMs, estNextMs, gainMs: Math.max(0, perWorkerGain) };
+    }
+    if (input.encoderSaturated) {
+      return { add: false, stopScaling: false, reason: 'encoder-saturated', estCurMs, estNextMs, gainMs: Math.max(0, perWorkerGain) };
+    }
+    const thresholdMs = Math.max(startup * 0.5, 250);
+    if (perWorkerGain > thresholdMs) {
+      return { add: true, stopScaling: false, reason: `gain=${Math.round(perWorkerGain)}ms/w(k=${bestK})>thr=${Math.round(thresholdMs)}ms(cur=${Math.round(estCurMs)}->${Math.round(estNextMs)})`, estCurMs, estNextMs, gainMs: perWorkerGain };
+    }
+    return { add: false, stopScaling: false, reason: `gain=${Math.round(perWorkerGain)}ms/w(k=${bestK})<=thr=${Math.round(thresholdMs)}ms(cur=${Math.round(estCurMs)}->${Math.round(estNextMs)})`, estCurMs, estNextMs, gainMs: perWorkerGain };
   }
-  return { add: false, stopScaling: false, reason: `save=${Math.round(estSaveMs)}ms<=thr=${Math.round(thresholdMs)}ms` };
+  const remFrames = Math.max(0, input.totalFrames - input.doneFrames);
+  const totalWorkMs = remFrames / input.framesPerMs;
+  estCurMs = totalWorkMs;
+  const remAtJoin = Math.max(0, totalWorkMs * W - W * startup);
+  estNextMs = totalWorkMs <= startup ? totalWorkMs : startup + remAtJoin / (W + 1);
+  const minUsefulRemMs = Math.max(startup + 250, 700);
+  const gainMs = estCurMs - estNextMs;
+  if (estCurMs < minUsefulRemMs) {
+    return { add: false, stopScaling: true, reason: `near-end(${Math.round(estCurMs)}ms<${Math.round(minUsefulRemMs)}ms)`, estCurMs, estNextMs, gainMs: Math.max(0, gainMs) };
+  }
+  if (input.encoderSaturated) {
+    return { add: false, stopScaling: false, reason: 'encoder-saturated', estCurMs, estNextMs, gainMs: Math.max(0, gainMs) };
+  }
+  const thresholdMs = Math.max(startup * 0.5, 250);
+  if (gainMs > thresholdMs) {
+    return { add: true, stopScaling: false, reason: `gain=${Math.round(gainMs)}ms>thr=${Math.round(thresholdMs)}ms(cur=${Math.round(estCurMs)}->${Math.round(estNextMs)})`, estCurMs, estNextMs, gainMs };
+  }
+  return { add: false, stopScaling: false, reason: `gain=${Math.round(gainMs)}ms<=thr=${Math.round(thresholdMs)}ms(cur=${Math.round(estCurMs)}->${Math.round(estNextMs)})`, estCurMs, estNextMs, gainMs };
 }
 
 export function selectCoopStealTarget(
@@ -403,6 +490,69 @@ export function selectCoopStealTarget(
   return best;
 }
 
+export function planCoopStealBatch(
+  candidates: readonly StealCandidate[],
+  helperCount: number,
+  policy: StealPolicy = {}
+): StealBatchPlan[] {
+  const maxHelpers = Math.max(0, Math.floor(helperCount));
+  if (maxHelpers <= 0) return [];
+  const minRemainingFrames = policy.minRemainingFrames ?? 8;
+  const minHelperFrames = policy.minHelperFrames ?? 4;
+  const minRemainingMs = policy.minRemainingMs ?? 450;
+  const minHelperMs = policy.minHelperMs ?? 200;
+  const inFlightMargin = policy.inFlightMargin ?? 3;
+  interface Eligible { c: StealCandidate; doneFrames: number; remFrames: number; msPerFrame: number; estRemainingMs: number; assigned: number; }
+  const eligible: Eligible[] = [];
+  for (const c of candidates) {
+    if (!c.splittable) continue;
+    const totalFrames = c.endFrame - c.startFrame;
+    const doneFrames = Math.max(0, Math.min(totalFrames, c.doneFrames));
+    const remFrames = totalFrames - doneFrames;
+    if (remFrames < minRemainingFrames) continue;
+    let msPerFrame = 0;
+    if (typeof c.recentMsPerFrame === 'number' && Number.isFinite(c.recentMsPerFrame) && c.recentMsPerFrame > 0 && doneFrames >= 4) msPerFrame = c.recentMsPerFrame;
+    else if (doneFrames >= 4 && c.elapsedMs > 0) msPerFrame = c.elapsedMs / doneFrames;
+    else if (doneFrames >= 1 && c.elapsedMs >= minRemainingMs) msPerFrame = c.elapsedMs / doneFrames;
+    else if (doneFrames === 0 && c.elapsedMs >= minRemainingMs) msPerFrame = c.elapsedMs;
+    else continue;
+    const estRemainingMs = remFrames * msPerFrame;
+    if (estRemainingMs < minRemainingMs) continue;
+    const safeVictimEnd = c.startFrame + doneFrames + inFlightMargin;
+    if (c.endFrame - safeVictimEnd < minHelperFrames) continue;
+    if ((c.endFrame - safeVictimEnd) * msPerFrame < minHelperMs) continue;
+    eligible.push({ c, doneFrames, remFrames, msPerFrame, estRemainingMs, assigned: 0 });
+  }
+  if (eligible.length === 0) return [];
+  for (let h = 0; h < maxHelpers; h++) {
+    let pick: Eligible | null = null; let pickProj = -1;
+    for (const e of eligible) {
+      const nextK = e.assigned + 1;
+      const victimKeep = Math.max(inFlightMargin, Math.ceil(e.remFrames / (nextK + 1)));
+      const remForHelpers = e.remFrames - victimKeep;
+      if (remForHelpers < nextK * minHelperFrames) continue;
+      if ((remForHelpers / nextK) * e.msPerFrame < minHelperMs) continue;
+      const proj = e.estRemainingMs / (1 + e.assigned);
+      if (!pick || proj > pickProj || (proj === pickProj && (e.c.segIndex < pick.c.segIndex || (e.c.segIndex === pick.c.segIndex && e.c.chunkId < pick.c.chunkId)))) {
+        pick = e; pickProj = proj;
+      }
+    }
+    if (!pick) break;
+    pick.assigned++;
+  }
+  const plans: StealBatchPlan[] = [];
+  for (const e of eligible) {
+    if (e.assigned <= 0) continue;
+    const victimKeep = Math.max(inFlightMargin, Math.ceil(e.remFrames / (e.assigned + 1)));
+    const targetEndFrame = e.c.startFrame + e.doneFrames + victimKeep;
+    const helperFrames = e.c.endFrame - targetEndFrame;
+    if (helperFrames < e.assigned * minHelperFrames) continue;
+    plans.push({ segIndex: e.c.segIndex, chunkId: e.c.chunkId, victimWorkerId: e.c.workerId, targetEndFrame, helperFrames, estRemainingMs: e.estRemainingMs, helperCount: e.assigned });
+  }
+  plans.sort((a, b) => b.estRemainingMs - a.estRemainingMs || a.segIndex - b.segIndex || a.chunkId - b.chunkId);
+  return plans;
+}
+
 interface CoopChunkState {
   chunkId: number;
   segIndex: number;
@@ -424,7 +574,7 @@ interface CoopChunkState {
 
 interface PendingTruncate {
   reqId: number;
-  helperSlot: WorkerSlot;
+  helperSlots: WorkerSlot[];
   victimSlot: WorkerSlot;
   segIndex: number;
   chunkId: number;
@@ -773,7 +923,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   let workerCount = initialWorkerCount;
   const maxWorkers = Math.max(initialWorkerCount, opts.maxWorkers ?? initialWorkerCount);
   const encPixelScale = Math.max(0.1, (opts.width * opts.height) / (1920 * 1080));
-  const encoderCeilingFps = opts.encoderCeilingFps ?? (600 / encPixelScale);
+  const baseEncCeilingFps = opts.encoder === 'amf' ? 750 : 600;
+  const encoderCeilingFps = opts.encoderCeilingFps ?? (baseEncCeilingFps / encPixelScale);
+  const coopMultiEnabled = process.env.SEEK2MP4_COOP_MULTI !== '0';
+  const adaptiveLog = process.env.SEEK2MP4_ADAPTIVE_LOG === '1';
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
   const backend = opts.backend ?? resolveBackend();
@@ -1080,55 +1233,61 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     }) + '\n');
   };
 
-  const tryStealForSlot = (slot: WorkerSlot): boolean => {
-    if (!activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return false;
-    if (!slot.ready || !slot.sock || slot.busy || slot.shuttingDown || !slot.coopSupported) return false;
-    if (!isCoopJobActive(activeJob)) return false;
+  const dispatchStealPlans = (idleSlots: WorkerSlot[]): number => {
+    if (!activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return 0;
+    if (!isCoopJobActive(activeJob) || idleSlots.length === 0) return 0;
     const now = performance.now();
     const candidates: StealCandidate[] = [];
     for (const chunks of activeJob.coopSegments.values()) {
       for (const c of chunks) {
         candidates.push({
-          segIndex: c.segIndex,
-          chunkId: c.chunkId,
-          workerId: c.workerId,
-          startFrame: c.startFrame,
-          endFrame: c.endFrame,
-          doneFrames: c.doneFrames,
+          segIndex: c.segIndex, chunkId: c.chunkId, workerId: c.workerId,
+          startFrame: c.startFrame, endFrame: c.endFrame, doneFrames: c.doneFrames,
           elapsedMs: Math.max(0, now - c.startMs),
-          recentMsPerFrame: c.doneFrames >= 4
-            ? Math.max(c.recentMsPerFrame, now - c.lastProgMs)
-            : c.recentMsPerFrame,
+          recentMsPerFrame: c.doneFrames >= 4 ? Math.max(c.recentMsPerFrame, now - c.lastProgMs) : c.recentMsPerFrame,
           splittable: !c.renderDone && !c.lockedForFeed && !c.truncating && !c.nonSplittable
         });
       }
     }
-    const plan = selectCoopStealTarget(candidates);
-    if (!plan) return false;
-    const victimSlot = slots[plan.victimWorkerId];
-    const chunks = activeJob.coopSegments.get(plan.segIndex);
-    const victimChunk = chunks?.find((c) => c.chunkId === plan.chunkId);
-    if (!victimSlot || !victimSlot.sock || !victimChunk || victimChunk.truncating) return false;
-
-    slot.busy = true;
-    victimChunk.truncating = true;
-    const reqId = ++activeJob.coopSeq;
-    activeJob.pendingTruncates.set(reqId, {
-      reqId,
-      helperSlot: slot,
-      victimSlot,
-      segIndex: plan.segIndex,
-      chunkId: plan.chunkId,
-      origEndFrame: victimChunk.endFrame
-    });
-    victimSlot.sock.write(JSON.stringify({
-      type: 'truncate',
-      reqId,
-      segIndex: plan.segIndex,
-      chunkId: plan.chunkId,
-      targetEndFrame: plan.targetEndFrame
-    }) + '\n');
-    return true;
+    const plans: StealBatchPlan[] = coopMultiEnabled
+      ? planCoopStealBatch(candidates, idleSlots.length)
+      : (() => {
+          const out: StealBatchPlan[] = [];
+          const usedIds = new Set<string>();
+          for (let i = 0; i < idleSlots.length; i++) {
+            const avail = candidates.filter((c) => c.splittable && !usedIds.has(`${c.segIndex}:${c.chunkId}`));
+            const p = selectCoopStealTarget(avail);
+            if (!p) break;
+            usedIds.add(`${p.segIndex}:${p.chunkId}`);
+            out.push({ ...p, helperCount: 1 });
+          }
+          return out;
+        })();
+    if (plans.length === 0) return 0;
+    let cursor = 0; let dispatched = 0;
+    for (const plan of plans) {
+      const victimSlot = slots[plan.victimWorkerId];
+      const chunks = activeJob.coopSegments.get(plan.segIndex);
+      const victimChunk = chunks?.find((c) => c.chunkId === plan.chunkId);
+      if (!victimSlot || !victimSlot.sock || !victimChunk || victimChunk.truncating) continue;
+      const assigned = idleSlots.slice(cursor, cursor + plan.helperCount);
+      if (assigned.length === 0) break;
+      cursor += assigned.length;
+      for (const hs of assigned) hs.busy = true;
+      victimChunk.truncating = true;
+      const reqId = ++activeJob.coopSeq;
+      activeJob.pendingTruncates.set(reqId, {
+        reqId, helperSlots: assigned, victimSlot, segIndex: plan.segIndex, chunkId: plan.chunkId, origEndFrame: victimChunk.endFrame
+      });
+      if (adaptiveLog) {
+        process.stderr.write(`[coop] seg=${plan.segIndex} c=${plan.chunkId} victim=${plan.victimWorkerId} helpers=[${assigned.map((s) => s.id).join(',')}] target=${plan.targetEndFrame}/${victimChunk.endFrame} remMs=${Math.round(plan.estRemainingMs)}\n`);
+      }
+      victimSlot.sock.write(JSON.stringify({
+        type: 'truncate', reqId, segIndex: plan.segIndex, chunkId: plan.chunkId, targetEndFrame: plan.targetEndFrame
+      }) + '\n');
+      dispatched += assigned.length;
+    }
+    return dispatched;
   };
 
   const clearCoopReprobeTimer = (job: ActiveJobState | null) => {
@@ -1193,11 +1352,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const tryDispatchIdleStealers = () => {
     if (closed || poolFatal || !activeJob || activeJob.settled || activeJob.pendingQueue.length > 0) return;
     if (!isCoopJobActive(activeJob)) return;
-    for (const s of slots) {
-      if (activeJob.allowedSlotIds.has(s.id) && !s.busy && s.ready && s.sock && !s.shuttingDown) {
-        tryStealForSlot(s);
-      }
-    }
+    const idleSlots = slots.filter(
+      (s) => activeJob!.allowedSlotIds.has(s.id) && !s.busy && s.ready && s.sock && !s.shuttingDown && s.coopSupported
+    );
+    if (idleSlots.length > 0) dispatchStealPlans(idleSlots);
     scheduleCoopReprobe(activeJob);
   };
 
@@ -1242,6 +1400,42 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         }
       }
     }
+    const chunkRemMs: number[] = [];
+    const splittableRemMs: number[] = [];
+    const costSamples: number[] = [];
+    for (const chunks of job.coopSegments.values()) {
+      for (const c of chunks) {
+        if (c.renderDone) continue;
+        const tot = Math.max(1, c.endFrame - c.startFrame);
+        const rem = Math.max(0, tot - c.doneFrames);
+        if (rem <= 0) continue;
+        const cElapsed = Math.max(1, now - c.startMs);
+        let mpf = 0;
+        if (c.doneFrames >= 8 && c.recentMsPerFrame > 0) {
+          mpf = Math.min(c.recentMsPerFrame, Math.max(cElapsed / c.doneFrames * 2, 1));
+        } else if (c.doneFrames >= 4) {
+          mpf = cElapsed / c.doneFrames;
+        } else if (avgFpsMs > 0) {
+          mpf = Math.min(60, job.allowedSlotIds.size / avgFpsMs);
+        }
+        if (mpf > 0) {
+          const rMs = rem * mpf;
+          chunkRemMs.push(rMs);
+          if (!c.lockedForFeed && !c.truncating && !c.nonSplittable) splittableRemMs.push(rMs);
+          if (c.doneFrames >= 8) costSamples.push(mpf);
+        }
+      }
+    }
+    for (const st of job.results) {
+      if (st && st.frames > 0 && st.runMs > 0) costSamples.push(st.runMs / st.frames);
+    }
+    costSamples.sort((a, b) => a - b);
+    const poolMpf = avgFpsMs > 0 ? job.allowedSlotIds.size / avgFpsMs : 0;
+    const medMpf = costSamples.length > 0
+      ? costSamples[Math.floor(costSamples.length / 2)]
+      : poolMpf;
+    const unstartedSegMs = medMpf > 0 ? job.pendingQueue.map((s) => s.frames * medMpf) : [];
+    const recentFps = (job.recentFramesPerMs > 0 && elapsedMs >= 600) ? job.recentFramesPerMs * 1000 : avgFpsMs * 1000;
     const decision = decideAdaptiveWorkerAction({
       activeWorkers: job.allowedSlotIds.size,
       maxWorkers: job.jobMaxWorkers,
@@ -1253,12 +1447,18 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       prevFramesPerMs: job.scalePrevFps,
       startupCostMs: warmSpare ? 0 : measuredStartupCostMs(),
       hasUnstartedWork: job.pendingQueue.length > 0 || hasSplittable,
-      encoderSaturated: (framesPerMs * 1000) >= encoderCeilingFps,
+      encoderSaturated: recentFps >= encoderCeilingFps,
       isShortClip: job.isShortClip,
       isVirtualTime: job.isVirtualTime === true,
       hasPendingVtContig: job.pendingQueue.length > 0,
-      cooldownActive: job.scalePendingSlotId !== null || now < job.scaleCooldownUntilMs
+      cooldownActive: job.scalePendingSlotId !== null || now < job.scaleCooldownUntilMs,
+      chunkRemMs,
+      splittableRemMs,
+      unstartedSegMs
     });
+    if (adaptiveLog) {
+      process.stderr.write(`[adaptive] t=${Math.round(elapsedMs)}ms w=${job.allowedSlotIds.size}/${job.jobMaxWorkers} done=${doneFrames}/${job.totalFrames} fps=${Math.round(recentFps)} q=${job.pendingQueue.length} add=${decision.add} stop=${decision.stopScaling} ${decision.reason}\n`);
+    }
     if (decision.stopScaling) {
       job.scalingStopped = true;
       clearScaleTimer(job);
@@ -1538,9 +1738,9 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               const now = performance.now();
               const df = ev.frame - c.lastProgFrames;
               const dt = now - c.lastProgMs;
-              if (df >= 1 && dt >= 20) {
+              if (df >= 2 && dt >= 20) {
                 const inst = dt / df;
-                c.recentMsPerFrame = c.recentMsPerFrame > 0 ? (0.25 * c.recentMsPerFrame + 0.75 * inst) : inst;
+                c.recentMsPerFrame = c.recentMsPerFrame > 0 ? (0.6 * c.recentMsPerFrame + 0.4 * inst) : inst;
                 c.lastProgFrames = ev.frame;
                 c.lastProgMs = now;
               }
@@ -1583,55 +1783,58 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             if (ev.nonSplittable) victimChunk.nonSplittable = true;
           }
           if (!ev.accepted || !victimChunk || !chunks || typeof ev.splitFrame !== 'number') {
-            pt.helperSlot.busy = false;
+            for (const hs of pt.helperSlots) hs.busy = false;
             tryFeedOwner(activeJob, pt.segIndex);
             continue;
           }
           const splitFrame = ev.splitFrame;
           const helperFrames = pt.origEndFrame - splitFrame;
           if (helperFrames <= 0) {
-            pt.helperSlot.busy = false;
+            for (const hs of pt.helperSlots) hs.busy = false;
             tryFeedOwner(activeJob, pt.segIndex);
             continue;
           }
+          const activeCount = Math.max(1, Math.min(pt.helperSlots.length, Math.floor(helperFrames / 4)));
+          const activeHelpers = pt.helperSlots.slice(0, activeCount);
+          const unusedHelpers = pt.helperSlots.slice(activeCount);
+          for (const hs of unusedHelpers) hs.busy = false;
           victimChunk.endFrame = splitFrame;
-          const newChunkId = ++activeJob.coopSeq;
-          const shmName = `${activeJob.coopPrefix}-s${pt.segIndex}-c${newChunkId}`;
-          const newChunk: CoopChunkState = {
-            chunkId: newChunkId,
-            segIndex: pt.segIndex,
-            workerId: pt.helperSlot.id,
-            startFrame: splitFrame,
-            endFrame: pt.origEndFrame,
-            doneFrames: 0,
-            startMs: performance.now(),
-            lastProgFrames: 0,
-            lastProgMs: performance.now(),
-            recentMsPerFrame: 0,
-            shmName,
-            isOwner: false,
-            lockedForFeed: false,
-            truncating: false,
-            renderDone: false
-          };
-          const idx = chunks.indexOf(victimChunk);
-          chunks.splice(idx + 1, 0, newChunk);
-          activeJob.coopShmOwner.set(shmName, pt.helperSlot);
           const seg = activeJob.segments[pt.segIndex];
           const sub = Math.max(1, Math.round(seg.times.length / Math.max(1, seg.frames)));
-          const sliceTimes = seg.times.slice(splitFrame * sub, pt.origEndFrame * sub);
-          pt.helperSlot.sock?.write(JSON.stringify({
-            type: 'coop-chunk',
-            segIndex: pt.segIndex,
-            chunkId: newChunkId,
-            activeWorkers: activeJob.activeWorkers,
-            startFrame: splitFrame,
-            frames: helperFrames,
-            times: sliceTimes,
-            shmName,
-            reportProgress: Boolean(activeJob.onProgress) || (!activeJob.scalingStopped && activeJob.allowedSlotIds.size < activeJob.jobMaxWorkers)
-          }) + '\n');
+          const base = Math.floor(helperFrames / activeHelpers.length);
+          const rem = helperFrames % activeHelpers.length;
+          let curStart = splitFrame;
+          const nowTs = performance.now();
+          const newChunks: CoopChunkState[] = [];
+          const writes: Array<{ slot: WorkerSlot; msg: string }> = [];
+          for (let hi = 0; hi < activeHelpers.length; hi++) {
+            const hs = activeHelpers[hi];
+            const sliceLen = base + (hi < rem ? 1 : 0);
+            const curEnd = curStart + sliceLen;
+            const newChunkId = ++activeJob.coopSeq;
+            const shmName = `${activeJob.coopPrefix}-s${pt.segIndex}-c${newChunkId}`;
+            newChunks.push({
+              chunkId: newChunkId, segIndex: pt.segIndex, workerId: hs.id,
+              startFrame: curStart, endFrame: curEnd, doneFrames: 0, startMs: nowTs,
+              lastProgFrames: 0, lastProgMs: nowTs, recentMsPerFrame: 0, shmName,
+              isOwner: false, lockedForFeed: false, truncating: false, renderDone: false
+            });
+            activeJob.coopShmOwner.set(shmName, hs);
+            writes.push({
+              slot: hs,
+              msg: JSON.stringify({
+                type: 'coop-chunk', segIndex: pt.segIndex, chunkId: newChunkId,
+                activeWorkers: activeJob.activeWorkers, startFrame: curStart, frames: sliceLen,
+                times: seg.times.slice(curStart * sub, curEnd * sub), shmName,
+                reportProgress: Boolean(activeJob.onProgress) || (!activeJob.scalingStopped && activeJob.allowedSlotIds.size < activeJob.jobMaxWorkers)
+              }) + '\n'
+            });
+            curStart = curEnd;
+          }
+          chunks.splice(chunks.indexOf(victimChunk) + 1, 0, ...newChunks);
+          for (const w of writes) w.slot.sock?.write(w.msg);
           tryFeedOwner(activeJob, pt.segIndex);
+          if (unusedHelpers.length > 0) tryDispatchIdleStealers();
         } else if (ev.type === 'owner-need-next' && activeJob && typeof ev.segIndex === 'number') {
           const chunks = activeJob.coopSegments.get(ev.segIndex);
           const ownerChunk = chunks?.find((c) => c.isOwner);
@@ -2223,6 +2426,18 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       return;
     }
     closed = true;
+    if (activeJob) {
+      clearScaleTimer(activeJob);
+      clearCoopReprobeTimer(activeJob);
+      activeJob.pendingTruncates.clear();
+      if (!activeJob.settled) {
+        const job = activeJob;
+        job.settled = true;
+        job.cleanupAbort();
+        activeJob = null;
+        job.reject(new Error('Render aborted: pool closed.'));
+      }
+    }
     for (const s of slots) {
       s.shuttingDown = true;
       try { s.sock?.write(JSON.stringify({ type: 'shutdown' }) + '\n'); } catch {}

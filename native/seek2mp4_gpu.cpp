@@ -1049,6 +1049,312 @@ void main(uint3 id : SV_DispatchThreadID) {
   outFlow[id.xy] = q;
 }
 )HLSL";
+static const char* kCsFlowCutDetectHlsl = R"HLSL(
+cbuffer CsFlowParams : register(b0) {
+  int dstW; int dstH; int srcW; int srcH;
+  int cw; int ch; int radius; int fullW;
+  int fullH; int useBwd; int coordScale; int pad1;
+};
+Texture2D<float4> prevL3 : register(t0);
+Texture2D<float4> nextL3 : register(t1);
+Texture2D<float2> flowL3 : register(t2);
+RWTexture2D<float> outCut : register(u0);
+groupshared float gsStatic[256];
+groupshared float gsWarp[256];
+groupshared float gsBig[256];
+groupshared float gsCnt[256];
+[numthreads(256, 1, 1)]
+void main(uint3 gtid : SV_GroupThreadID) {
+  float sSum = 0.0, wSum = 0.0, bSum = 0.0, cSum = 0.0;
+  int2 lim = int2(srcW - 1, srcH - 1);
+  for (int idx = (int)gtid.x; idx < 576; idx += 256) {
+    int gy = idx / 32;
+    int gx = idx - gy * 32;
+    int2 p = int2(((gx * 2 + 1) * srcW) / 64, ((gy * 2 + 1) * srcH) / 36);
+    p = clamp(p, int2(0, 0), lim);
+    int2 v = int2(round(flowL3.Load(int3(p, 0))));
+    int2 pw = clamp(p + v, int2(0, 0), lim);
+    float3 c0 = prevL3.Load(int3(p, 0)).rgb;
+    float3 c1 = nextL3.Load(int3(p, 0)).rgb;
+    float3 cw1 = nextL3.Load(int3(pw, 0)).rgb;
+    float ds = (abs(c0.r - c1.r) + abs(c0.g - c1.g) + abs(c0.b - c1.b)) * (1.0 / 3.0);
+    float dw = (abs(c0.r - cw1.r) + abs(c0.g - cw1.g) + abs(c0.b - cw1.b)) * (1.0 / 3.0);
+    sSum += ds;
+    wSum += dw;
+    if (ds > 0.12) bSum += 1.0;
+    cSum += 1.0;
+  }
+  gsStatic[gtid.x] = sSum;
+  gsWarp[gtid.x] = wSum;
+  gsBig[gtid.x] = bSum;
+  gsCnt[gtid.x] = cSum;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (gtid.x < s) {
+      gsStatic[gtid.x] += gsStatic[gtid.x + s];
+      gsWarp[gtid.x] += gsWarp[gtid.x + s];
+      gsBig[gtid.x] += gsBig[gtid.x + s];
+      gsCnt[gtid.x] += gsCnt[gtid.x + s];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (gtid.x == 0u) {
+    float cnt = max(gsCnt[0], 1.0);
+    float meanS = gsStatic[0] / cnt;
+    float meanW = gsWarp[0] / cnt;
+    float bigFrac = gsBig[0] / cnt;
+    float warpRatio = meanW / max(meanS, 1e-4);
+    // Suppress hard scene cuts where most of the frame jumps and coarse warping fails to align it.
+    float cutBig = smoothstep(0.55, 0.80, bigFrac);
+    float cutBad = smoothstep(0.30, 0.55, warpRatio);
+    float cutScale = 1.0 - cutBig * cutBad;
+    outCut[uint2(0, 0)] = cutScale;
+  }
+}
+)HLSL";
+
+static const char* kCsFlowPrepConfCsHlsl = R"HLSL(
+cbuffer Params : register(b0) {
+  int uW; int uH; int uFlowW; int uFlowH; float uShutter; uint uSeed; int uYuvBytes; int uTotalWords;
+};
+Texture2D<float4> prevTex : register(t0);
+Texture2D<float4> nextTex : register(t1);
+Texture2D<int2> rawFlow : register(t2);
+Texture2D<float2> bwdFlowL1 : register(t3);
+Texture2D<float> cutTex : register(t4);
+SamplerState linSamp : register(s0);
+RWTexture2D<float2> cleanFlow : register(u0);
+RWTexture2D<float> confTex : register(u1);
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  if ((int)dtid.x >= uFlowW || (int)dtid.y >= uFlowH) return;
+  float cutScale = cutTex.Load(int3(0, 0, 0));
+  if (cutScale < 0.01) {
+    cleanFlow[dtid.xy] = float2(0.0, 0.0);
+    confTex[dtid.xy] = 0.0;
+    return;
+  }
+  float2 v = float2(rawFlow.Load(int3(dtid.xy, 0))) * (1.0 / 32.0);
+  float vLen = length(v);
+  if (vLen < 0.5) {
+    cleanFlow[dtid.xy] = float2(0.0, 0.0);
+    confTex[dtid.xy] = 0.0;
+    return;
+  }
+  if (vLen > 160.0) {
+    v *= 160.0 / vLen;
+    vLen = 160.0;
+  }
+  int bx = (int)dtid.x * 4;
+  int by = (int)dtid.y * 4;
+  if (bx >= uW || by >= uH) {
+    cleanFlow[dtid.xy] = float2(0.0, 0.0);
+    confTex[dtid.xy] = 0.0;
+    return;
+  }
+  float2 invTexSz = float2(1.0 / float(uFlowW * 4), 1.0 / float(uFlowH * 4));
+  float2 maxPt = float2(float(uW - 1), float(uH - 1));
+  // Evaluate 5 points (4 corners + center) across the 4x4 block for static vs warp error and local contrast.
+  float errStatic0 = 0.0, errStatic1 = 0.0, errWarp = 0.0;
+  float minP = 1e6, maxP = -1e6, minN = 1e6, maxN = -1e6;
+  int2 sOffs[5] = { int2(0, 0), int2(3, 0), int2(0, 3), int2(3, 3), int2(2, 2) };
+  [unroll]
+  for (int si = 0; si < 5; si++) {
+    int2 p0 = min(int2(bx, by) + sOffs[si], int2(uW - 1, uH - 1));
+    float2 pw = clamp(float2(p0) + v, float2(0.0, 0.0), maxPt);
+    float2 uvW = (pw + 0.5) * invTexSz;
+    float3 c0 = prevTex.Load(int3(p0, 0)).rgb;
+    float3 c1 = nextTex.Load(int3(p0, 0)).rgb;
+    float3 pW = prevTex.SampleLevel(linSamp, uvW, 0.0).rgb;
+    float3 nW = nextTex.SampleLevel(linSamp, uvW, 0.0).rgb;
+    float lp = dot(c0, float3(0.299, 0.587, 0.114));
+    float ln = dot(nW, float3(0.299, 0.587, 0.114));
+    minP = min(minP, lp); maxP = max(maxP, lp);
+    minN = min(minN, ln); maxN = max(maxN, ln);
+    float3 ds0 = abs(c0 - c1);
+    float3 ds1 = abs(pW - nW);
+    float3 dw = abs(c0 - nW);
+    errStatic0 += ds0.r + ds0.g + ds0.b;
+    errStatic1 += ds1.r + ds1.g + ds1.b;
+    errWarp += dw.r + dw.g + dw.b;
+  }
+  errStatic0 *= (1.0 / 15.0);
+  errStatic1 *= (1.0 / 15.0);
+  errWarp *= (1.0 / 15.0);
+  float rangeMin = min(maxP - minP, maxN - minN);
+
+  // 1. Static zero-motion smooth gate.
+  float motionEv = max(errStatic0, errStatic1);
+  float cStatic = smoothstep(0.008, 0.018, motionEv);
+
+  // 2. Warp error confidence: compare against motionEv (not just origin) so moving edges stay sharp.
+  float rel = errWarp / max(motionEv, 1e-4);
+  float cRel = 1.0 - smoothstep(0.32, 0.62, rel);
+  float cAbs = 1.0 - smoothstep(0.035, 0.095, errWarp);
+  float cWarp = min(cRel, cAbs);
+
+  // 3. Symmetric L0 forward-backward consistency using min error across 3x3 L0 neighborhood
+  //    (bwdFlowL1 slot actually binds median-filtered L0 backward flow, scaled x2 to full-res px).
+  float2 dstPt = clamp(float2(bx + 1.5, by + 1.5) + v, float2(0.0, 0.0), maxPt);
+  uint bwdW, bwdH;
+  bwdFlowL1.GetDimensions(bwdW, bwdH);
+  int2 blim = int2((int)bwdW - 1, (int)bwdH - 1);
+  int2 bCenter = clamp(int2(round((dstPt + 0.5) * invTexSz * float2((float)bwdW, (float)bwdH) - 0.5)), int2(0, 0), blim);
+  float fbErr = 1e6;
+  [unroll]
+  for (int by0 = -1; by0 <= 1; by0++) {
+    [unroll]
+    for (int bx0 = -1; bx0 <= 1; bx0++) {
+      int2 bp = clamp(bCenter + int2(bx0, by0), int2(0, 0), blim);
+      float2 vb = bwdFlowL1.Load(int3(bp, 0)) * 2.0;
+      fbErr = min(fbErr, length(v + vb));
+    }
+  }
+  float cFb = 1.0 - smoothstep(max(1.5, 0.14 * vLen), max(3.5, 0.28 * vLen), fbErr);
+
+  // 4. 3x3 moving-neighbor agreement confidence: ignore static background (0) neighbors so sharp
+  //    moving edges keep full confidence while chaotic/conflicting blocks on fast zooms fade to 0.
+  int2 flim = int2(uFlowW - 1, uFlowH - 1);
+  float2 movSum = float2(0.0, 0.0);
+  float movCnt = 0.0;
+  float agree = 0.0;
+  [unroll]
+  for (int ny = -1; ny <= 1; ny++) {
+    [unroll]
+    for (int nx = -1; nx <= 1; nx++) {
+      if (nx == 0 && ny == 0) continue;
+      int2 np = clamp(int2(dtid.xy) + int2(nx, ny), int2(0, 0), flim);
+      float2 nv = float2(rawFlow.Load(int3(np, 0))) * (1.0 / 32.0);
+      float nl = length(nv);
+      if (nl >= 0.5) {
+        movSum += nv;
+        movCnt += 1.0;
+        float diff = length(nv - v);
+        if (diff <= max(3.5, 0.32 * vLen) && dot(nv, v) > 0.5 * vLen * nl) {
+          agree += 1.0;
+        }
+      }
+    }
+  }
+  float2 movAvg = (movCnt > 0.5) ? (movSum / movCnt) : v;
+  float nDev = length(v - movAvg);
+  float cNeighDev = 1.0 - smoothstep(max(3.0, 0.28 * vLen), max(7.0, 0.65 * vLen), nDev);
+  float cNeighCnt = smoothstep(0.0, 2.0, agree);
+  float cNeigh = min(cNeighDev, cNeighCnt);
+
+  // 5. Smooth sub-pixel onset (min avoids compounding five 0.85 terms into 0.44).
+  float cMag = smoothstep(0.5, 1.0, vLen);
+  float conf = min(cutScale, min(cStatic, min(cWarp, min(cFb, min(cNeigh, cMag)))));
+
+  // Attenuate uncertain vectors smoothly and keep only supported vectors in cleanFlow so
+  // max-dilate never smears bad blocks across +-48 px while edges transition smoothly.
+  cleanFlow[dtid.xy] = (conf >= 0.30) ? v : float2(0.0, 0.0);
+  confTex[dtid.xy] = conf;
+}
+)HLSL";
+
+static const char* kCsFlowBlurNv12CsHlsl = R"HLSL(
+cbuffer Params : register(b0) {
+  int uW; int uH; int uFlowW; int uFlowH; float uShutter; uint uSeed; int uYuvBytes; int uTotalWords;
+};
+Texture2D<float4> prevTex : register(t0);
+Texture2D<float4> nextTex : register(t1);
+Texture2D<float2> cleanFlow : register(t2);
+Texture2D<float2> dilateFlow : register(t3);
+Texture2D<float> confTex : register(t4);
+SamplerState linSamp : register(s0);
+RWTexture2D<unorm float> outY : register(u0);
+RWTexture2D<unorm float2> outUV : register(u1);
+uint3 pcg(uint3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+float3 ditherAndQuant(float3 rgb, int2 p) {
+  float3 q = floor(rgb * 255.0 + 0.5);
+  float3 n = float3(pcg(uint3(uint2(p), uSeed)) % 3u) - 1.0;
+  return clamp(q + n, 0.0, 255.0);
+}
+float rgbToY(float3 c) {
+  return clamp(floor(16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b) + 0.5), 16.0, 235.0) / 255.0;
+}
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  uint x2 = dtid.x * 2u;
+  uint y2 = dtid.y * 2u;
+  if ((int)x2 >= uW || (int)y2 >= uH) return;
+  int2 p00 = int2(x2, y2);
+  int2 gp = int2(min((int)(x2 >> 2u), uFlowW - 1), min((int)(y2 >> 2u), uFlowH - 1));
+  float2 vDom = dilateFlow.Load(int3(gp, 0));
+  float domLen2 = dot(vDom, vDom);
+  float4 f00 = 0.0, f10 = 0.0, f01 = 0.0, f11 = 0.0;
+  float invTaps = 0.0;
+  float cLoc = 0.0;
+  float locActive = 0.0;
+  [branch]
+  if (domLen2 >= 0.25 && uShutter > 0.0001) {
+    float2 invTexSz = float2(1.0 / float(uFlowW * 4), 1.0 / float(uFlowH * 4));
+    float4 uvBase = (float4(float2(p00), float2(p00) + 1.0) + 0.5) * invTexSz.xyxy;
+    float4 uvLim = float4(0.5 * invTexSz, (float2(float(uW), float(uH)) - 0.5) * invTexSz);
+    float2 uvC = 0.5 * (uvBase.xy + uvBase.zw);
+    float2 vLoc = cleanFlow.SampleLevel(linSamp, uvC, 0.0);
+    cLoc = saturate(confTex.SampleLevel(linSamp, uvC, 0.0));
+    float locLen2 = dot(vLoc, vLoc);
+    locActive = smoothstep(0.25, 1.0, locLen2);
+    float2 vUse = (locLen2 > 0.25 && dot(vLoc, vDom) < 0.45 * domLen2) ? vLoc : vDom;
+    float useLen2 = dot(vUse, vUse);
+    int taps = clamp((int)ceil(sqrt(useLen2) * uShutter * 1.5), 4, 16);
+    invTaps = 1.0 / float(taps);
+    float2 stepUv = vUse * (uShutter * invTaps) * invTexSz;
+    float wOff = 0.10 * useLen2;
+    float wScale = 1.0 / max(0.20 * useLen2, 1e-4);
+    [loop]
+    for (int i = 0; i < taps; i++) {
+      float4 uv = clamp(uvBase - (float(i) + 0.5) * stepUv.xyxy, uvLim.xyxy, uvLim.zwzw);
+      float2 uvM = 0.5 * (uv.xy + uv.zw);
+      float cQ = smoothstep(0.15, 0.80, saturate(confTex.SampleLevel(linSamp, uvM, 0.0)));
+      float wFg = cQ * saturate((dot(cleanFlow.SampleLevel(linSamp, uvM, 0.0), vUse) - wOff) * wScale);
+      f00 += wFg * float4(prevTex.SampleLevel(linSamp, uv.xy, 0.0).rgb, 1.0);
+      f10 += wFg * float4(prevTex.SampleLevel(linSamp, uv.zy, 0.0).rgb, 0.0);
+      f01 += wFg * float4(prevTex.SampleLevel(linSamp, uv.xw, 0.0).rgb, 0.0);
+      f11 += wFg * float4(prevTex.SampleLevel(linSamp, uv.zw, 0.0).rgb, 0.0);
+    }
+  }
+  float3 pC00 = prevTex.Load(int3(p00, 0)).rgb;
+  float3 pC10 = prevTex.Load(int3(p00 + int2(1, 0), 0)).rgb;
+  float3 pC01 = prevTex.Load(int3(p00 + int2(0, 1), 0)).rgb;
+  float3 pC11 = prevTex.Load(int3(p00 + int2(1, 1), 0)).rgb;
+  float wNext = smoothstep(0.15, 0.80, saturate(cLoc * locActive));
+  float3 c00 = pC00, c10 = pC10, c01 = pC01, c11 = pC11;
+  [branch]
+  if (wNext > 0.001) {
+    c00 = lerp(pC00, nextTex.Load(int3(p00, 0)).rgb, wNext);
+    c10 = lerp(pC10, nextTex.Load(int3(p00 + int2(1, 0), 0)).rgb, wNext);
+    c01 = lerp(pC01, nextTex.Load(int3(p00 + int2(0, 1), 0)).rgb, wNext);
+    c11 = lerp(pC11, nextTex.Load(int3(p00 + int2(1, 1), 0)).rgb, wNext);
+  }
+  float bgKeep = 1.0 - f00.w * invTaps;
+  c00 = c00 * bgKeep + f00.rgb * invTaps;
+  c10 = c10 * bgKeep + f10.rgb * invTaps;
+  c01 = c01 * bgKeep + f01.rgb * invTaps;
+  c11 = c11 * bgKeep + f11.rgb * invTaps;
+  c00 = ditherAndQuant(c00, p00);
+  c10 = ditherAndQuant(c10, p00 + int2(1, 0));
+  c01 = ditherAndQuant(c01, p00 + int2(0, 1));
+  c11 = ditherAndQuant(c11, p00 + int2(1, 1));
+  outY[uint2(x2, y2)] = rgbToY(c00);
+  outY[uint2(x2 + 1u, y2)] = rgbToY(c10);
+  outY[uint2(x2, y2 + 1u)] = rgbToY(c01);
+  outY[uint2(x2 + 1u, y2 + 1u)] = rgbToY(c11);
+  float3 ca = 0.25 * (c00 + c10 + c01 + c11);
+  float u = clamp(floor(128.0 + (-0.100644 * ca.r - 0.338572 * ca.g + 0.439216 * ca.b) + 0.5), 16.0, 240.0) / 255.0;
+  float v = clamp(floor(128.0 + (0.439216 * ca.r - 0.398942 * ca.g - 0.040274 * ca.b) + 0.5), 16.0, 240.0) / 255.0;
+  outUV[dtid.xy] = float2(u, v);
+}
+)HLSL";
+
 
 static const int MK = 8;
 static const int STAGING_SLOTS = 10;
@@ -2120,6 +2426,9 @@ struct Engine {
   ID3D11ComputeShader* csFlowMatchRefine = nullptr;
   ID3D11ComputeShader* csFlowMedian3x3 = nullptr;
   ID3D11ComputeShader* csFlowFinalizeL0 = nullptr;
+  ID3D11ComputeShader* csFlowCutDetect = nullptr;
+  ID3D11ComputeShader* csFlowPrepConf = nullptr;
+  ID3D11ComputeShader* csFlowBlurNv12 = nullptr;
   ID3D11ComputeShader* csCompositeVideoNv12 = nullptr;
   ID3D11ComputeShader* csCompositeVideoBgra = nullptr;
 
@@ -2325,10 +2634,16 @@ struct Engine {
   ID3D11Texture2D* csPyrTex[2][4] = {};
   ID3D11ShaderResourceView* csPyrSrv[2][4] = {};
   ID3D11UnorderedAccessView* csPyrUav[2][4] = {};
-  ID3D11Texture2D* csFlowTex[10] = {};
-  ID3D11ShaderResourceView* csFlowSrv[10] = {};
-  ID3D11UnorderedAccessView* csFlowUav[10] = {};
+  ID3D11Texture2D* csFlowTex[12] = {};
+  ID3D11ShaderResourceView* csFlowSrv[12] = {};
+  ID3D11UnorderedAccessView* csFlowUav[12] = {};
   ID3D11Buffer* cbCsFlow = nullptr;
+  ID3D11Texture2D* csFlowConfTex = nullptr;
+  ID3D11ShaderResourceView* csFlowConfSrv = nullptr;
+  ID3D11UnorderedAccessView* csFlowConfUav = nullptr;
+  ID3D11Texture2D* csCutTex = nullptr;
+  ID3D11ShaderResourceView* csCutSrv = nullptr;
+  ID3D11UnorderedAccessView* csCutUav = nullptr;
 
   ID3D11Query* texQueries[TEX_QUERY_SLOTS] = {};
   int texQueryNext = 0;
@@ -2746,6 +3061,9 @@ struct Engine {
         !create_cs_dxbc(dev, kCsFlowMatchRefineDxbc, sizeof(kCsFlowMatchRefineDxbc), &csFlowMatchRefine, errOut) ||
         !create_cs_dxbc(dev, kCsFlowMedian3x3Dxbc, sizeof(kCsFlowMedian3x3Dxbc), &csFlowMedian3x3, errOut) ||
         !create_cs_dxbc(dev, kCsFlowFinalizeL0Dxbc, sizeof(kCsFlowFinalizeL0Dxbc), &csFlowFinalizeL0, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowCutDetectDxbc, sizeof(kCsFlowCutDetectDxbc), &csFlowCutDetect, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowPrepConfCsDxbc, sizeof(kCsFlowPrepConfCsDxbc), &csFlowPrepConf, errOut) ||
+        !create_cs_dxbc(dev, kCsFlowBlurNv12CsDxbc, sizeof(kCsFlowBlurNv12CsDxbc), &csFlowBlurNv12, errOut) ||
         !create_cs_dxbc(dev, kCompositeVideoNv12CsDxbc, sizeof(kCompositeVideoNv12CsDxbc), &csCompositeVideoNv12, errOut) ||
         !create_cs_dxbc(dev, kCompositeVideoBgraCsDxbc, sizeof(kCompositeVideoBgraCsDxbc), &csCompositeVideoBgra, errOut) ||
         !create_cs_dxbc(dev, kStillDigestCsDxbc, sizeof(kStillDigestCsDxbc), &csStillDigest, errOut)) return false;
@@ -2765,6 +3083,9 @@ struct Engine {
         !compile_cs(dev, kCsFlowMatchRefineHlsl, &csFlowMatchRefine, errOut) ||
         !compile_cs(dev, kCsFlowMedian3x3Hlsl, &csFlowMedian3x3, errOut) ||
         !compile_cs(dev, kCsFlowFinalizeL0Hlsl, &csFlowFinalizeL0, errOut) ||
+        !compile_cs(dev, kCsFlowCutDetectHlsl, &csFlowCutDetect, errOut) ||
+        !compile_cs(dev, kCsFlowPrepConfCsHlsl, &csFlowPrepConf, errOut) ||
+        !compile_cs(dev, kCsFlowBlurNv12CsHlsl, &csFlowBlurNv12, errOut) ||
         !compile_cs(dev, kCompositeVideoNv12CsHlsl, &csCompositeVideoNv12, errOut) ||
         !compile_cs(dev, kCompositeVideoBgraCsHlsl, &csCompositeVideoBgra, errOut) ||
         !compile_cs(dev, kStillDigestCsHlsl, &csStillDigest, errOut)) return false;
@@ -4420,7 +4741,9 @@ struct Engine {
     for (int s = 0; s < 2; s++) {
       for (int l = 0; l < 4; l++) { rel(csPyrUav[s][l]); rel(csPyrSrv[s][l]); rel(csPyrTex[s][l]); }
     }
-    for (int i = 0; i < 10; i++) { rel(csFlowUav[i]); rel(csFlowSrv[i]); rel(csFlowTex[i]); }
+    for (int i = 0; i < 12; i++) { rel(csFlowUav[i]); rel(csFlowSrv[i]); rel(csFlowTex[i]); }
+    rel(csFlowConfUav); rel(csFlowConfSrv); rel(csFlowConfTex);
+    rel(csCutUav); rel(csCutSrv); rel(csCutTex);
     rel(cbCsFlow);
     rel(ofDoneQuery);
     ofDonePending = false; ofPendingFlow = false;
@@ -4515,6 +4838,8 @@ struct Engine {
     runCoarse(curPyr, prevPyr, 7);
     runRefine(curPyr, prevPyr, 2, csPyrW[2], csPyrH[2], 7, csPyrW[3], csPyrH[3], 1, 8, 2);
     runRefine(curPyr, prevPyr, 1, csPyrW[1], csPyrH[1], 8, csPyrW[2], csPyrH[2], 1, 9, 2);
+    runRefine(curPyr, prevPyr, 0, flowW, flowH, 9, csPyrW[1], csPyrH[1], 2, 10, 2);
+    runMedian(10, 11, flowW, flowH);
 
     CsFlowParams fp = { flowW, flowH, ofW, ofH, flowW, flowH, 2, W, H, 1, 1, 0 };
     setCsFlowParams(fp);
@@ -4530,6 +4855,18 @@ struct Engine {
     ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
     ctx->CSSetSamplers(0, 1, &nullSamp);
 
+    {
+      CsFlowParams cp = { 1, 1, csPyrW[3], csPyrH[3], csPyrW[3], csPyrH[3], 0, ofW, ofH, 0, 1, 0 };
+      setCsFlowParams(cp);
+      ID3D11ShaderResourceView* cutSrvs[3] = { csPyrSrv[prevPyr][3], csPyrSrv[curPyr][3], csFlowSrv[0] };
+      ctx->CSSetShader(csFlowCutDetect, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbCsFlow);
+      ctx->CSSetShaderResources(0, 3, cutSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &csCutUav, nullptr);
+      ctx->Dispatch(1, 1, 1);
+      ctx->CSSetShaderResources(0, 3, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    }
     csPyrPrevIdx = curPyr;
     return true;
   }
@@ -4672,12 +5009,16 @@ struct Engine {
           }
         }
       }
-      int fw[10] = { csPyrW[3], csPyrW[2], csPyrW[1], flowW, csPyrW[2], csPyrW[1], flowW, csPyrW[3], csPyrW[2], csPyrW[1] };
-      int fh[10] = { csPyrH[3], csPyrH[2], csPyrH[1], flowH, csPyrH[2], csPyrH[1], flowH, csPyrH[3], csPyrH[2], csPyrH[1] };
-      for (int i = 0; i < 10; i++) {
+      int fw[12] = { csPyrW[3], csPyrW[2], csPyrW[1], flowW, csPyrW[2], csPyrW[1], flowW, csPyrW[3], csPyrW[2], csPyrW[1], flowW, flowW };
+      int fh[12] = { csPyrH[3], csPyrH[2], csPyrH[1], flowH, csPyrH[2], csPyrH[1], flowH, csPyrH[3], csPyrH[2], csPyrH[1], flowH, flowH };
+      for (int i = 0; i < 12; i++) {
         if (!makeFlowBufSz(fw[i], fh[i], DXGI_FORMAT_R16G16_FLOAT, &csFlowTex[i], &csFlowSrv[i], &csFlowUav[i])) {
           errOut = "Compute flow intermediate grid creation failed"; destroyNvof(); return false;
         }
+      }
+      if (!makeFlowBufSz(flowW, flowH, DXGI_FORMAT_R16_FLOAT, &csFlowConfTex, &csFlowConfSrv, &csFlowConfUav) ||
+          !makeFlowBufSz(1, 1, DXGI_FORMAT_R16_FLOAT, &csCutTex, &csCutSrv, &csCutUav)) {
+        errOut = "Compute flow confidence texture creation failed"; destroyNvof(); return false;
       }
       D3D11_BUFFER_DESC fcd = {};
       fcd.Usage = D3D11_USAGE_DYNAMIC; fcd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; fcd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -4742,15 +5083,29 @@ struct Engine {
     ID3D11SamplerState* nullSamp = nullptr;
     const UINT fgx = (UINT)((flowW + 15) / 16), fgy = (UINT)((flowH + 15) / 16);
     double tOf = now_ms();
-    ID3D11ShaderResourceView* prepSrvs[3] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv[flowIdx] };
-    ctx->CSSetShader(csNvofPrepFlow, nullptr, 0);
-    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-    ctx->CSSetSamplers(0, 1, &linSamp);
-    ctx->CSSetShaderResources(0, 3, prepSrvs);
-    ctx->CSSetUnorderedAccessViews(0, 1, &ofCleanFlowUav, nullptr);
-    ctx->Dispatch(fgx, fgy, 1);
-    ctx->CSSetShaderResources(0, 3, nullSrvs);
-    ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+    if (flowSource == FLOW_COMPUTE) {
+      ID3D11ShaderResourceView* prepSrvs[5] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv[flowIdx], csFlowSrv[11], csCutSrv };
+      ID3D11UnorderedAccessView* prepUavs[2] = { ofCleanFlowUav, csFlowConfUav };
+      ctx->CSSetShader(csFlowPrepConf, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+      ctx->CSSetSamplers(0, 1, &linSamp);
+      ctx->CSSetShaderResources(0, 5, prepSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 2, prepUavs, nullptr);
+      ctx->Dispatch(fgx, fgy, 1);
+      ID3D11ShaderResourceView* null5[5] = {};
+      ctx->CSSetShaderResources(0, 5, null5);
+      ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
+    } else {
+      ID3D11ShaderResourceView* prepSrvs[3] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofFlowSrv[flowIdx] };
+      ctx->CSSetShader(csNvofPrepFlow, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+      ctx->CSSetSamplers(0, 1, &linSamp);
+      ctx->CSSetShaderResources(0, 3, prepSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, &ofCleanFlowUav, nullptr);
+      ctx->Dispatch(fgx, fgy, 1);
+      ctx->CSSetShaderResources(0, 3, nullSrvs);
+      ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
+    }
 
     ctx->CSSetShader(csNvofDilateH, nullptr, 0);
     ctx->CSSetConstantBuffers(0, 1, &cbNvof);
@@ -4769,18 +5124,27 @@ struct Engine {
     ctx->CSSetUnorderedAccessViews(0, 1, nullUav2, nullptr);
     accumMs += now_ms() - tOf;
 
-    ID3D11ShaderResourceView* blurSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv };
     int nvSlot = acquireNvencSlot(errOut);
     if (nvSlot < 0) return false;
     double tPack = now_ms();
     ID3D11UnorderedAccessView* uavs[2] = { nvUavY[nvSlot], nvUavUV[nvSlot] };
-    ctx->CSSetShader(csNvofBlurNv12, nullptr, 0);
-    ctx->CSSetConstantBuffers(0, 1, &cbNvof);
-    ctx->CSSetSamplers(0, 1, &linSamp);
-    ctx->CSSetShaderResources(0, 4, blurSrvs);
+    if (flowSource == FLOW_COMPUTE) {
+      ID3D11ShaderResourceView* blurSrvs[5] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv, csFlowConfSrv };
+      ctx->CSSetShader(csFlowBlurNv12, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+      ctx->CSSetSamplers(0, 1, &linSamp);
+      ctx->CSSetShaderResources(0, 5, blurSrvs);
+    } else {
+      ID3D11ShaderResourceView* blurSrvs[4] = { ofFrameSrv[prevSlot], ofFrameSrv[curSlot], ofCleanFlowSrv, ofDilateFlowSrv };
+      ctx->CSSetShader(csNvofBlurNv12, nullptr, 0);
+      ctx->CSSetConstantBuffers(0, 1, &cbNvof);
+      ctx->CSSetSamplers(0, 1, &linSamp);
+      ctx->CSSetShaderResources(0, 4, blurSrvs);
+    }
     ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
     ctx->Dispatch((UINT)((W / 2 + 15) / 16), (UINT)((H / 2 + 15) / 16), 1);
-    ctx->CSSetShaderResources(0, 4, nullSrvs);
+    ID3D11ShaderResourceView* nullBlur5[5] = {};
+    ctx->CSSetShaderResources(0, flowSource == FLOW_COMPUTE ? 5 : 4, nullBlur5);
     ctx->CSSetUnorderedAccessViews(0, 2, nullUav2, nullptr);
     ctx->CSSetSamplers(0, 1, &nullSamp);
     if (nvofInSyncMode == 1 && ctx4 && ofFence) {
@@ -5520,7 +5884,7 @@ struct Engine {
     rel(nvFence); rel(texFence); rel(mkFence); rel(ofFence);
     rel(csAccum); rel(csPackYuvSum); rel(csPackYuvDirect); rel(csPackNv12Sum); rel(csPackNv12Direct);
     rel(csNvofPrepFlow); rel(csNvofDilateH); rel(csNvofDilateV); rel(csNvofBlurNv12); rel(csNvofBlurYuv);
-    rel(csFlowDownsample); rel(csFlowMatchCoarse); rel(csFlowMatchRefine); rel(csFlowMedian3x3); rel(csFlowFinalizeL0);
+    rel(csFlowDownsample); rel(csFlowMatchCoarse); rel(csFlowMatchRefine); rel(csFlowMedian3x3); rel(csFlowFinalizeL0); rel(csFlowCutDetect); rel(csFlowPrepConf); rel(csFlowBlurNv12);
     rel(csCompositeVideoNv12); rel(csCompositeVideoBgra); rel(csStillDigest);
     rel(linSamp);
     rel(mkStgBgra); rel(mkStgRgba); rel(fallbackStgBgra); rel(fallbackStgRgba);
