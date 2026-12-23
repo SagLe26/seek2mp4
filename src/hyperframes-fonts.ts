@@ -14,6 +14,18 @@ const requireNode = createRequire(import.meta.url);
 /** Lower-case family name -> the Google Fonts family HyperFrames draws it with. */
 const ALIASES = requireNode('../electron/hf-font-aliases.json') as Record<string, string>;
 
+/** Weights HyperFrames ships as Latin files of their own, in families of ALIASES (no italics). */
+const shippedWeights = (family: string): string[] => (
+  /^(?:Archivo Black|League Gothic)$/.test(family) ? ['400']
+    : /^(?:Inter|Lato|Montserrat|Nunito|Outfit|Playfair Display|Poppins|Roboto)$/.test(family) ? ['400', '700', '900'] : ['400', '700']
+);
+const SHIPPED = new Set(Object.values(ALIASES));
+const SHIPPED_NAMES = new Set(Object.keys(ALIASES));
+const LATIN = /U\+0000-00FF/i;
+/** Longest encoded `text=` of a request. */
+const TEXT_LIMIT = 1700;
+const STANDALONE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\uAC00-\uD7A3]$/u;
+
 /** hyperframes.cjs, like HyperFrames, puts Inter in front of a list that starts with one of these. */
 const GENERIC = /^(?:(?:ui-)?(?:sans-serif|serif|monospace)|cursive|fantasy|system-ui|emoji|math|fangsong|-apple-system|blinkmacsystemfont)$/i;
 const NOT_A_FONT = /^(?:sans-serif|serif|monospace|cursive|fantasy|system-ui|ui-.*|emoji|math|fangsong|-apple-system|blinkmacsystemfont|inherit|initial|unset|revert|revert-layer|none|normal|auto|apple color emoji|segoe ui emoji|segoe ui symbol|noto color emoji)$/i;
@@ -90,8 +102,46 @@ export function loadedFontFamilies(text: string): Set<string> {
   return out;
 }
 
+/** Google Fonts links of the text: lower-case family -> its `family=` value ("Lobster:wght@400"). */
+function linkedFamilies(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of text.matchAll(/fonts\.googleapis\.com\/css2\?([^"')\s>]+)/gi)) {
+    for (const f of m[1].replace(/&amp;/g, '&').matchAll(/(?:^|&)family=([^&]+)/g)) {
+      const name = decodeURIComponent(f[1].split(':')[0].replace(/\+/g, ' ')).trim().toLowerCase();
+      if (!SHIPPED_NAMES.has(name)) out.set(name, f[1]);
+    }
+  }
+  return out;
+}
+
+/**
+ * The characters of the project as `text=` requests; null when those that shape together (all but
+ * CJK) do not fit one. Google answers with one file that has them all, so a Vietnamese word keeps
+ * its kerning. Its usual files split Latin from Vietnamese, the browser shapes each part on its own,
+ * and lines get wider and break elsewhere than in HyperFrames.
+ */
+export function textRuns(text: string): string[] | null {
+  const characters = [...new Set([...text, ...text.toUpperCase(), ...text.toLowerCase()])].filter((c) => !/\p{C}/u.test(c)).sort();
+  const size = (s: string): number => encodeURIComponent(s).length;
+  const whole = characters.join('');
+  if (size(whole) <= TEXT_LIMIT) return [whole];
+  const runs = [characters.filter((c) => !STANDALONE.test(c)).join('')];
+  if (size(runs[0]) > TEXT_LIMIT) return null;
+  for (const c of characters.filter((x) => STANDALONE.test(x))) {
+    if (size(runs[runs.length - 1] + c) > TEXT_LIMIT) runs.push('');
+    runs[runs.length - 1] += c;
+  }
+  return runs;
+}
+
 interface Face { block: string; url: string; covers: (codes: number[]) => boolean }
 const hex = (code: number): string => `U+${code.toString(16).toUpperCase()}`;
+
+/** The faces, claiming exactly these characters. */
+function ranged(faces: Face[], characters: string): Face[] {
+  const range = `unicode-range: ${[...characters].map((c) => hex(c.codePointAt(0)!)).join(', ')};`;
+  return faces.map((f) => ({ ...f, block: f.block.replace(/\s*unicode-range:[^;}]*;?/i, '').replace(/\s*\}$/, `\n  ${range}\n}`) }));
+}
 
 function parseFaces(css: string): Face[] {
   return [...css.matchAll(/@font-face\s*\{[^}]*\}/g)].flatMap(([block]) => {
@@ -118,9 +168,9 @@ function writeAtomic(file: string, data: string | Uint8Array): void {
 }
 
 /** The family's stylesheet, '' when Google Fonts has no such family, null when it cannot be reached. */
-async function familyCss(family: string, dir: string | null, characters = ''): Promise<string | null> {
-  const url = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family.replace(/\+/g, ' '))}`
-    + ':ital,wght@0,100;0,200;0,300;0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,700'
+async function familyCss(family: string, dir: string | null, characters = '', link = ''): Promise<string | null> {
+  const url = `https://fonts.googleapis.com/css2?family=${link || `${encodeURIComponent(family.replace(/\+/g, ' '))}`
+    + ':ital,wght@0,100;0,200;0,300;0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,700'}`
     + (characters ? `&text=${encodeURIComponent(characters)}` : '');
   const file = dir && path.join(dir, `${sha(url)}.css`);
   let kept: string | null = null;
@@ -158,6 +208,16 @@ async function fontFile(url: string, dir: string): Promise<string | null> {
   }
 }
 
+const rename = (block: string, name: string): string => (
+  block.replace(/font-family:\s*[^;]+;/, `font-family: ${JSON.stringify(name)};`).replace(/font-display:\s*[^;]+;/, 'font-display: block;')
+);
+
+/** The rule of a face with its file kept in `dir`; null when there is no such file. */
+async function pageFace(face: Face, name: string, dir: string, remote?: boolean): Promise<string | null> {
+  const file = await fontFile(face.url, dir);
+  return file && rename(remote ? face.block : face.block.replace(face.url, `"${pathToFileURL(file).href}"`), name);
+}
+
 export interface FontSheet { file: string | null; css: string; unavailable: string[] }
 
 /**
@@ -169,14 +229,20 @@ export interface FontSheet { file: string | null; css: string; unavailable: stri
 export async function hyperframesFontSheet(texts: string[], opts: { styles?: string[]; remote?: boolean } = {}): Promise<FontSheet | null> {
   const text = texts.join('\n');
   const loaded = loadedFontFamilies(text);
-  const wanted = [...usedFontFamilies(texts.filter((t) => !opts.styles?.includes(t)).join('\n')).values()].filter((n) => !loaded.has(n.toLowerCase()));
-  if (wanted.length === 0) return null;
+  const used = [...usedFontFamilies(texts.filter((t) => !opts.styles?.includes(t)).join('\n')).values()];
+  const wanted = used.filter((n) => !loaded.has(n.toLowerCase()));
+  // The page loads these itself, split by script. The file with all its characters is added.
+  const faced = loadedFontFamilies(text.replace(/fonts\.googleapis\.com/gi, ''));
+  const links = linkedFamilies(text);
+  const linked = used.filter((n) => links.has(n.toLowerCase()) && !faced.has(n.toLowerCase()));
+  if (wanted.length === 0 && linked.length === 0) return null;
   const root = resolveCacheRoot();
   let dir = root && path.join(root, 'hyperframes-fonts');
   if (dir) { try { fs.mkdirSync(dir, { recursive: true }); } catch { dir = null; } }
 
   // text-transform and scripts can change the case of what is written.
   const codes = [...new Set([...text, ...text.toUpperCase(), ...text.toLowerCase()])].map((c) => c.codePointAt(0)!);
+  const runs = textRuns(text);
   const sheets = new Map<string, Promise<string | null>>();
   const unavailable: string[] = [];
   const rules = await Promise.all(wanted.map(async (name) => {
@@ -185,23 +251,42 @@ export async function hyperframesFontSheet(texts: string[], opts: { styles?: str
     const css = await sheets.get(family)!;
     if (css === null) unavailable.push(name);
     if (!css) return '';
-    // An arrow or a check mark can be in the font and in none of the ranges Google lists. Asked for
-    // by name it comes as a face of its own.
     const listed = parseFaces(css);
-    const unlisted = codes.filter((c) => c > 0xff && !/\p{C}|\p{Z}|\p{M}|\p{Emoji_Presentation}/u.test(String.fromCodePoint(c))
-      && !listed.some((f) => f.covers([c]))).sort((a, b) => a - b).slice(0, 200);
-    const extra = unlisted.length > 0 ? await familyCss(family, dir, String.fromCodePoint(...unlisted)) : null;
-    const range = `unicode-range: ${unlisted.map(hex).join(', ')};`;
-    const all = [...listed, ...parseFaces(extra ?? '').map((f) => ({ ...f, block: f.block.replace(/\s*\}$/, `\n  ${range}\n}`) }))];
-    const faces = await Promise.all(all.map(async (face) => {
-      const file = dir && (!opts.remote || !listed.includes(face)) && face.covers(codes) ? await fontFile(face.url, dir) : null;
-      if (!file && !listed.includes(face)) return ''; // the font does not have them
-      // Characters nobody saw in the files (data loaded by a script): Chromium fetches those itself.
-      const block = file && !opts.remote ? face.block.replace(face.url, `"${pathToFileURL(file).href}"`) : face.block;
-      return block.replace(/font-family:\s*[^;]+;/, `font-family: ${JSON.stringify(name)};`).replace(/font-display:\s*[^;]+;/, 'font-display: block;');
+    const parts = dir && runs ? await Promise.all(runs.map((run) => familyCss(family, dir, run))) : [null];
+    const whole = parts.every(Boolean);
+    let extra = whole ? parts.flatMap((part, i) => ranged(parseFaces(part!), runs![i])) : [];
+    if (whole && SHIPPED.has(family)) {
+      // HyperFrames draws the Latin of these weights with files it ships. They come last to win.
+      const latin = listed.filter((f) => LATIN.test(f.block) && /font-style:\s*normal/.test(f.block)
+        && shippedWeights(family).includes(/font-weight:\s*(\d+)\s*;/.exec(f.block)?.[1] ?? ''));
+      extra.push(...latin);
+    }
+    if (!whole) {
+      // An arrow or a check mark can be in the font and in none of the ranges Google lists. Asked for
+      // by name it comes as a face of its own.
+      const unlisted = codes.filter((c) => c > 0xff && !/\p{C}|\p{Z}|\p{M}|\p{Emoji_Presentation}/u.test(String.fromCodePoint(c))
+        && !listed.some((f) => f.covers([c]))).sort((a, b) => a - b).slice(0, 200);
+      const characters = String.fromCodePoint(...unlisted);
+      if (characters) extra = ranged(parseFaces(await familyCss(family, dir, characters) ?? ''), characters);
+    }
+    // Later faces win where ranges overlap. The listed ones stay for characters nobody saw in the
+    // files (data loaded by a script): Chromium fetches those itself.
+    const own = new Set(extra);
+    const faces = await Promise.all([...listed, ...extra].map(async (face) => {
+      const local = own.has(face) || (!whole && !opts.remote && face.covers(codes));
+      const block = dir && local ? await pageFace(face, name, dir, opts.remote) : null;
+      if (!block && own.has(face) && !listed.includes(face)) return ''; // the font does not have them
+      return block || rename(face.block, name);
     }));
     return faces.join('\n');
   }));
+  if (dir && runs) {
+    rules.push(...await Promise.all(linked.map(async (name) => {
+      const parts = await Promise.all(runs.map((run) => familyCss(name, dir, run, links.get(name.toLowerCase()))));
+      const faces = parts.flatMap((part, i) => ranged(parseFaces(part ?? ''), runs[i]));
+      return (await Promise.all(faces.map((face) => pageFace(face, name, dir!, opts.remote)))).filter(Boolean).join('\n');
+    })));
+  }
   const css = rules.filter(Boolean).join('\n');
   if (!css) return unavailable.length > 0 ? { file: null, css, unavailable } : null;
   if (!dir) return { file: null, css, unavailable };

@@ -2,7 +2,7 @@
 // times, <video>, audio, and the errors that replace a silent black video. The expected frames were
 // compared with `hyperframes render` 0.10.60 on a project with the same cases.
 import assert from 'node:assert/strict';
-import { hyperframesFontSheet, loadedFontFamilies } from '../dist/hyperframes-fonts.js';
+import { hyperframesFontSheet, loadedFontFamilies, textRuns } from '../dist/hyperframes-fonts.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -178,6 +178,16 @@ describe('HyperFrames fonts', () => {
     assert.deepEqual([...loadedFontFamilies(link('EB+Garamond:wght@400'))], []);
     assert.deepEqual([...loadedFontFamilies(link('Lobster'))], ['lobster']);
     assert.deepEqual([...loadedFontFamilies('@font-face { font-family: "EB Garamond"; src: url(a.woff2) }')], ['eb garamond']);
+  });
+  it('asks for the characters that shape together in one file', () => {
+    const runs = textRuns('Mạng cũ nén cả câu vào một “ký ức”');
+    assert.equal(runs.length, 1);
+    for (const c of 'MạngcũnéảâộýứcỨ“”') assert.ok(runs[0].includes(c), c);
+    const kanji = String.fromCodePoint(...Array.from({ length: 400 }, (_, i) => 0x4e00 + i));
+    const split = textRuns(`abcấ${kanji}`);
+    assert.ok(split.length > 1 && split.every((x) => encodeURIComponent(x).length <= 1700));
+    assert.ok(split[0].includes('ấ') && split[0].includes('a'));
+    assert.equal(textRuns(String.fromCodePoint(...Array.from({ length: 400 }, (_, i) => 0x400 + i))), null);
   });
   it('supplies no font that only a linked stylesheet names', async () => {
     const css = 'h1 { font-family: "Lobster" }';

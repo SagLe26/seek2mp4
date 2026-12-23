@@ -461,7 +461,13 @@ function addFonts(win, state) {
   if (/@font-face/.test(state.fontCss)) style.textContent = state.fontCss;
   else { try { style.textContent = fs.readFileSync(state.fontCss, 'utf8'); } catch { /* missingFonts() reports it */ } }
   state.fontCss = null;
-  parent.appendChild(style);
+  state.fontStyle = parent.appendChild(style);
+}
+
+// Where two faces cover a character the later one wins, so the sheet goes behind the page's own font
+// links and those of its scenes. After <body>, where no :last-child of the page can see it.
+function fontsLast(win, state) {
+  if (state.fontStyle) win.document.documentElement.appendChild(state.fontStyle);
 }
 
 // A font list in a <style> or a style attribute that starts with a generic or system family gets Inter
@@ -576,6 +582,7 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
     mountPending(win, state);
     normalizeFonts(win, state, observer.takeRecords()); // of the scenes mounted just now
     observer.disconnect();
+    fontsLast(win, state);
     if (localMedia) useLocalMedia(win, state);
     clockFrames(win, state);
   }, { once: true });
