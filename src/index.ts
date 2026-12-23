@@ -210,6 +210,8 @@ export interface GpuCapabilities {
   adapterVendorId: number;
   /** Hardware H.264 encoder MFT of an Intel or AMD render adapter ("" if none). */
   mfEncoder: string;
+  /** Direct AMF runtime (amfrt64.dll) available on an AMD render adapter. */
+  amfAvailable?: boolean;
 }
 
 export interface DefaultWorkersInput {
@@ -788,7 +790,8 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
         nvofAvailable: Boolean(c.nvofAvailable),
         nvofApiVersion: String(c.nvofApiVersion || ''),
         adapterVendorId: Number(c.adapterVendorId) || 0,
-        mfEncoder: String(c.mfEncoder || '')
+        mfEncoder: String(c.mfEncoder || ''),
+        amfAvailable: Boolean(c.amfAvailable)
       };
       const sanitized = sanitizeNvencForVendor(caps);
       if (!process.env.SEEK2MP4_NVENC_ENGINES) {
@@ -809,7 +812,8 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
     nvofAvailable: false,
     nvofApiVersion: '',
     adapterVendorId: 0,
-    mfEncoder: ''
+    mfEncoder: '',
+    amfAvailable: false
   };
   return applyNvencEnginesEnvOverride(fallback);
 }
@@ -902,20 +906,33 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   return Math.max(1, workers);
 }
 
-// The driver's encoder was found but could not start in this process (an old GPU or driver, a frame size
-// it refuses, no free session): the rest of the process encodes through ffmpeg.
+// Direct encoders that were found but could not start in this process (old GPU/driver, refused frame
+// size, no free session): the rest of the process moves down the chain (AMF -> Media Foundation -> ffmpeg).
+let amfStartFailed = false;
 let mfStartFailed = false;
+
+export function directAmfStartFailed(): boolean {
+  return amfStartFailed;
+}
 
 export function mediaFoundationStartFailed(): boolean {
   return mfStartFailed;
 }
 
 /**
- * True when `err` says that the Media Foundation encoder could not start, which happens before any
- * frame is encoded. The caller renders again, and then nativeMfEncoder() returns null.
+ * True when `err` says that Direct AMF or the Media Foundation encoder could not start, which happens
+ * before any frame is encoded. The caller renders again with the next encoder in the chain.
  */
 export function noteMfStartFailure(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
+  const am = /Direct AMF encoder could not start: (.*?) failed/.exec(msg);
+  if (am) {
+    if (!amfStartFailed) {
+      amfStartFailed = true;
+      process.stderr.write(`warning: Direct AMF encoder could not start (${am[1]}). Encoding with the next available encoder instead.\n`);
+    }
+    return true;
+  }
   const m = /Media Foundation encoder \(([^)]*)\) could not start: (.*?) failed/.exec(msg);
   if (!m) return false;
   if (!mfStartFailed) {
@@ -926,21 +943,38 @@ export function noteMfStartFailure(err: unknown): boolean {
 }
 
 /**
- * The hardware encoder that the native engine drives through Media Foundation on this machine:
- * 'qsv' on an Intel render adapter, 'amf' on AMD, else null. Frames stay on the GPU as with Direct
- * NVENC, and ffmpeg is not needed. SEEK2MP4_MF=0 turns it off (QuickSync and AMF then go through
- * ffmpeg).
+ * Whether the native engine drives AMD's AMF runtime (amfrt64.dll) directly on this machine.
+ * SEEK2MP4_AMF=0 returns to Media Foundation; SEEK2MP4_MF=0 turns both off (ffmpeg).
+ */
+export function nativeAmfEncoder(gpuCaps?: GpuCapabilities): boolean {
+  if (process.platform !== 'win32' || resolveBackend() !== 'gpu') return false;
+  if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return false;
+  if (String(process.env.SEEK2MP4_MF ?? '').trim() === '0') return false;
+  if (String(process.env.SEEK2MP4_AMF ?? '').trim() === '0' || amfStartFailed) return false;
+  const caps = gpuCaps ?? getGpuCapabilities();
+  const isAmd = caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022;
+  if (!isAmd || caps.amfAvailable !== true) return false;
+  return getNativeDirectAddon() !== null;
+}
+
+/**
+ * The hardware encoder that the native engine drives directly without NVENC on this machine:
+ * 'qsv' on an Intel render adapter (Media Foundation), 'amf' on AMD (Direct AMF, or Media
+ * Foundation with SEEK2MP4_AMF=0), else null. Frames stay on the GPU as with Direct NVENC, and
+ * ffmpeg is not needed. SEEK2MP4_MF=0 turns both off (ffmpeg).
  */
 export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null {
   if (process.platform !== 'win32' || resolveBackend() !== 'gpu') return null;
   if (String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() === 'webgl') return null;
   const mf = String(process.env.SEEK2MP4_MF ?? '').trim();
-  if (mf === '0' || mfStartFailed) return null;
+  if (mf === '0') return null;
   const caps = gpuCaps ?? getGpuCapabilities();
-  if (!caps.mfEncoder) return null;
-  const kind = caps.adapterVendorId === 0x8086 ? 'qsv'
-    : (caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022) ? 'amf' : null;
+  const isAmd = caps.adapterVendorId === 0x1002 || caps.adapterVendorId === 0x1022;
+  const kind = caps.adapterVendorId === 0x8086 ? 'qsv' : isAmd ? 'amf' : null;
   if (!kind) return null;
+  const hasAmf = isAmd && String(process.env.SEEK2MP4_AMF ?? '').trim() !== '0' && !amfStartFailed && caps.amfAvailable === true;
+  const hasMf = !mfStartFailed && Boolean(caps.mfEncoder);
+  if (!hasAmf && !hasMf) return null;
   return getNativeDirectAddon() !== null ? kind : null;
 }
 
@@ -2157,11 +2191,20 @@ async function muxOutput(params: {
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
-/** Environment of the Electron workers. They pick Media Foundation from the encoder's name alone, so they are told when it is not to be used. */
+/** Environment of the Electron workers. They pick Direct AMF / Media Foundation from the encoder's name alone, so they are told which step down the chain to use. */
 function workerEnv(options: Parameters<typeof cpuWebglPlan>[0], rc: { backend: ReturnType<typeof resolveBackend>; encoder: ResolvedEncoder; gpuCaps: GpuCapabilities }): Record<string, string> | undefined {
-  const env = cpuWebglPlan(options, rc.backend)?.env;
-  const viaFfmpeg = (rc.encoder === 'qsv' || rc.encoder === 'amf') && nativeMfEncoder(rc.gpuCaps) === null;
-  return viaFfmpeg ? { ...env, SEEK2MP4_MF: '0' } : env;
+  const env: Record<string, string> = { ...(cpuWebglPlan(options, rc.backend)?.env) };
+  let changed = Object.keys(env).length > 0;
+  if (rc.encoder === 'qsv' || rc.encoder === 'amf') {
+    if (nativeMfEncoder(rc.gpuCaps) === null) {
+      env.SEEK2MP4_MF = '0';
+      changed = true;
+    } else if (rc.encoder === 'amf' && !nativeAmfEncoder(rc.gpuCaps)) {
+      env.SEEK2MP4_AMF = '0';
+      changed = true;
+    }
+  }
+  return changed ? env : undefined;
 }
 
 function isWorkerGpuMismatchError(err: unknown): boolean {
@@ -2466,7 +2509,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
   });
   let liveGpuProbe = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     const rc = resolveRuntimeConfig({
       ...options,
       format,
@@ -2800,14 +2843,19 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     throw err;
   }
 
-  // The workers start the driver's encoder in the background, so a failure shows in the first job: open
-  // new workers that encode through ffmpeg and render that job again.
+  // The workers start Direct AMF / Media Foundation in the background, so a failure shows in the first job:
+  // open new workers using the next encoder in the chain and render that job again.
   let reopening: Promise<void> | null = null;
-  const reopenWithoutMf = (): Promise<void> => (reopening ??= (async () => {
-    await pool.close();
-    rc = resolveRuntimeConfig(options);
-    pool = await openPool(false);
-  })());
+  const reopenNextEncoder = (): Promise<void> => {
+    if (!reopening) {
+      reopening = (async () => {
+        await pool.close();
+        rc = resolveRuntimeConfig(options);
+        pool = await openPool(false);
+      })().finally(() => { reopening = null; });
+    }
+    return reopening;
+  };
 
   let activeUrl = initialUrl;
   const audioCache = new Map<string, ExtractedAudioTrack>();
@@ -2870,6 +2918,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
       let writer: SegmentWriter | null = null;
+      let directStream: DirectStreamConfig | undefined;
       try {
       const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
         ffmpegPath: options.ffmpegPath,
@@ -2890,7 +2939,6 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
         let reserveBytes = 0;
-        let directStream: DirectStreamConfig | undefined;
         if (useDirect && format === 'fmp4') {
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fmp4Fd = fs.openSync(outPath, 'w');
@@ -2984,8 +3032,11 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         };
       } catch (err) {
         writer?.abort();
-        if (usedMf && !closed && format !== 'fmp4' && noteMfStartFailure(err)) {
-          await reopenWithoutMf();
+        if (fmp4Fd !== null) { try { fs.closeSync(fmp4Fd); } catch {} fmp4Fd = null; }
+        const canRetryStart = usedMf && !closed && (format !== 'fmp4' || (fmp4Emitter?.totalBytes ?? 0) === 0);
+        if (canRetryStart && noteMfStartFailure(err)) {
+          if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
+          await reopenNextEncoder();
           return await renderer.render(job);
         }
         throw err;

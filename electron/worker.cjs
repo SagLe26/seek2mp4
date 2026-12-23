@@ -221,7 +221,7 @@ let detachCleanupRequest = null;
 // the end because the encoder name may contain "+".
 const stripRendererFeatures = (s) => String(s || '')
   .replace(/\s*\+\s*Media Foundation\b.*$/i, '')
-  .replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC))+$/i, '')
+  .replace(/(?:\s*\+\s*(?:NVOF|Direct NVENC|Direct AMF))+$/i, '')
   .trim();
 
 const failAndExit = async (err, workerId) => {
@@ -2093,11 +2093,11 @@ async function runWorkerSlot(slotId) {
   sock.on('error', markIpcEnd);
   sock.write(JSON.stringify({ type: 'auth', token: cfg.ipcToken, workerId: slotId }) + '\n');
 
-  // Cooperative segments work on Direct NVENC and Direct Media Foundation (Intel/AMD).
+  // Cooperative segments work on Direct NVENC, Direct AMF, and Direct Media Foundation (Intel/AMD).
   const isCoopSupported = () => Boolean(
     nativeAcc
     && nativeAcc.nvencActive
-    && (nativeAcc.directEncoder === 'nvenc' || nativeAcc.directEncoder === 'mf')
+    && (nativeAcc.directEncoder === 'nvenc' || nativeAcc.directEncoder === 'mf' || nativeAcc.directEncoder === 'amf')
     && !atlas
     && cfg.blurMode !== 'optical-flow'
     && !String(currentSeekDriver || '').startsWith('virtual-time')

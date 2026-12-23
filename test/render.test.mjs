@@ -718,11 +718,41 @@ describe('seek2mp4 render integration', () => {
       } else out.push(await render({ ...size, ...job(0), workers: 1 }));
       console.log(JSON.stringify(out.map((r) => [r.frames, r.muxer])));`;
     for (const mode of ['cold', 'warm']) {
-      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, mode], { encoding: 'utf8', env: { ...process.env, SEEK2MP4_TEST_MF_FAIL: '1' } });
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, mode], { encoding: 'utf8', env: { ...process.env, SEEK2MP4_AMF: '0', SEEK2MP4_TEST_MF_FAIL: '1' } });
       assert.equal(res.status, 0, res.stderr);
       const jobs = JSON.parse(res.stdout.trim().split('\n').pop());
       assert.deepEqual(jobs.map((j) => j[0]), mode === 'warm' ? [30, 30] : [30]);
       assert.equal(res.stderr.match(/could not start/g)?.length, 1, 'one warning, for the first failure');
+    }
+  });
+
+  it('falls back Direct AMF -> Media Foundation -> ffmpeg when encoders cannot start', (t) => {
+    if (nativeMfEncoder() !== 'amf') return t.skip('needs an AMD GPU');
+    const page = path.join(tmpDir, 'amf-fail.html');
+    fs.writeFileSync(page, '<!doctype html><body style="margin:0;background:#123"><div id="b" style="width:40px;height:40px;background:#fa0"></div><script>window.seek=(t)=>{document.getElementById("b").style.transform="translateX("+t*50+"px)"};</script></body>');
+    const script = `import { createRenderer, render } from ${JSON.stringify(new URL('../dist/index.js', import.meta.url).href)};
+      const size = { width: ${W}, height: ${H}, fps: 30 }, job = (n) => ({ entry: ${JSON.stringify(page)}, output: ${JSON.stringify(tmpDir)} + '/amf-fail-' + process.argv[2] + '-' + n + '.mp4', duration: 1 });
+      const out = [];
+      if (process.argv[1] === 'warm') {
+        const r = await createRenderer({ entry: job(0).entry, ...size, workers: 1 });
+        for (const n of [1, 2]) out.push(await r.render(job(n)));
+        await r.close();
+      } else out.push(await render({ ...size, ...job(0), workers: 1 }));
+      console.log(JSON.stringify(out.map((r) => [r.frames, r.muxer, r.gpuRenderer])));`;
+    for (const [label, extraEnv, expectedWarns] of [
+      ['amf-only', { SEEK2MP4_TEST_AMF_FAIL: '1' }, 1],
+      ['amf-and-mf', { SEEK2MP4_TEST_AMF_FAIL: '1', SEEK2MP4_TEST_MF_FAIL: '1' }, 2]
+    ]) {
+      for (const mode of ['cold', 'warm']) {
+        const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, mode, label], {
+          encoding: 'utf8',
+          env: { ...process.env, ...extraEnv }
+        });
+        assert.equal(res.status, 0, `${label}/${mode}: ${res.stderr}`);
+        const jobs = JSON.parse(res.stdout.trim().split('\n').pop());
+        assert.deepEqual(jobs.map((j) => j[0]), mode === 'warm' ? [30, 30] : [30]);
+        assert.equal(res.stderr.match(/could not start/g)?.length, expectedWarns, `${label}/${mode}: ${res.stderr}`);
+      }
     }
   });
 

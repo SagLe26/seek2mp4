@@ -182,7 +182,7 @@ Benchmark pages: `canvas-reel` (default), `motion-dom` and `effects` load the Ch
 
 ## Keeping this file useful
 
-- Agents load it in every session. Keep it under 200 lines and 20 KB (Antigravity cuts a rules file at 24,000 bytes), and put detail in `docs/`.
+- Agents load it in every session. Keep under 200 lines and 20 KB (Antigravity cuts at 24 KB); detail goes in `docs/`.
 - A new round goes into `docs/PERFORMANCE-RESEARCH.md`, not here. Change this file when a topic's outcome changes or a doc is added, with a short title and its cost (bytes / 3 is close enough).
 - Point to headings, not line numbers.
 - Don't put an at sign in front of a doc path: Claude Code would load that whole file at launch. Don't add a `CLAUDE.md` that doesn't import this file: Claude Code would stop reading this one.

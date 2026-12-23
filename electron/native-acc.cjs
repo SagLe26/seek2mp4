@@ -704,8 +704,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
         code: fRes && fRes.ok ? 0 : 1,
         signal: null,
         err: '',
-        // VideoToolbox: report the OSStatus here, or the worker only says "ffmpeg exited with code 1".
-        fatalError: fatalError || (directEncoder === 'vt' && !fRes.ok ? fRes.error : null),
+        fatalError: fatalError || (!fRes || !fRes.ok ? ((fRes && fRes.error) || `${directEncoder || 'native'} encoder failed`) : null),
         frames: st.frames,
         subframes: st.subframes,
         paints: st.subframes,

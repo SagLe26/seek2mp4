@@ -147,7 +147,8 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [r56](research/rounds/r56.md) ✅ | Chồng ffmpeg ở ranh giới segment (QuickSync) | `dom-motion` 12 s −8,5% | 3.4k |
 | [r57](research/rounds/r57.md) ✅ | Direct QuickSync, không copy, qua Media Foundation | `dom-motion` 6 s: 8,23 → 4,08 s | 2.2k |
 | [r58](research/rounds/r58.md) ✅ | Nút thắt chuyển sang engine 3D: encode low-power (VDENC) | `dom-motion` 6 s: 4,08 → 3,49 s, file nhỏ một nửa | 2.9k |
-| [r64](research/rounds/r64.md) ✅ | Direct AMF trên RX 9060 XT: bỏ marker treo 2 s, tắt cờ low-latency nối tiếp hoá, mở `coopSteal` cho MF, bật mặc định | `dom-motion` 6 s: 3,67 → 0,90 s lạnh (4,7× Playwright), 0,48 s ấm (748 fps, 96,6% VCN); `canvas-reel`: 6,16 → 4,22 s lạnh, 2,65 s ấm (w=6) | 3.3k |
+| [r64](research/rounds/r64.md) ✅ | Media Foundation (`AMDh264Encoder`) trên RX 9060 XT: bỏ marker treo 2 s, tắt cờ low-latency nối tiếp hoá, mở `coopSteal` cho AMD MF (không Intel), bật mặc định (trần 775–790 fps là suy diễn) | `dom-motion` 6 s: 3,67 → 0,90 s lạnh (4,7× Playwright), 0,48 s ấm (748 fps, 96,6% VCN); `canvas-reel`: 6,16 → 4,22 s lạnh, 2,65 s ấm (w=6) | 3.3k |
+| [r65](research/rounds/r65.md) ✅ | Direct AMF (`amfrt64.dll`) mặc định trên AMD + `QueryTimeout` poller + fallback AMF→MF→ffmpeg + `CoCreateInstance` sửa `0x80070057` + khảo sát D3D11 flow blur | `canvas-reel`: −237 ms lạnh (4,18 s) / −78 ms ấm (3,34 s) vs MF; pixel & byte khớp MF; 254/254 test AMD pass, 60/60 soak sạch; D3D11 flow blur 0,70 ms/khung (+1,91 dB vs sub1) | 3.8k |
 
 - **Đã bác bỏ:** phần cứng QuickSync là trần, cờ khởi tạo QSV, nhiều lệnh ghi pipe, 2 worker trên 2 nhân, đọc về NV12 (r56); capture là nút thắt, kích hoạt encoder sớm, kernel bận do driver đồ hoạ (r58); `MF_LOW_LATENCY`/`AVLowLatencyMode` có lợi hoặc vô hại trên AMD, AMD có vách QP như NVENC, `h264_mf` chậm hơn `h264_amf` là do phần cứng MFT chứ không phải cờ low-latency (r64). [Bằng chứng](research/refuted.md#intel-igpu)
 - **Còn mở:** page fault của canvas 2D trong Chromium trên Intel 2 nhân; ICQ cho Intel; iGPU Intel mới hơn; nâng trần 4 worker cho máy mạnh khi chạy ấm.
@@ -194,7 +195,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 
 ## Thêm một vòng
 
-1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r64), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
+1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r66), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
 2. Thêm **một dòng** vào bảng chủ đề ở trang này: đã thử gì, kết quả bằng số, giá token (số byte / 3).
 3. Ý tưởng bị bác bỏ: thêm một hàng vào [refuted.md](research/refuted.md) và vài chữ vào dòng **Đã bác bỏ**.
 4. Vòng mới lật kết luận cũ: ghi "Về sau" ở đầu file vòng cũ và ⚠️ ở dòng của nó.

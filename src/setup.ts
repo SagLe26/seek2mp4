@@ -23,7 +23,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
+import { directAmfStartFailed, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeAmfEncoder, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -325,6 +325,11 @@ function isValidCachedGpuCaps(c: unknown): c is GpuCapabilities {
     && typeof o.nvofApiVersion === 'string'
     && typeof o.adapterVendorId === 'number'
     && typeof o.mfEncoder === 'string'
+    && (
+      (o.adapterVendorId !== 0x1002 && o.adapterVendorId !== 0x1022)
+        ? (o.amfAvailable === undefined || typeof o.amfAvailable === 'boolean')
+        : typeof o.amfAvailable === 'boolean'
+    )
     && Array.isArray(o.gpus)
   );
 }
@@ -565,8 +570,9 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   }
 
   // Encoder the native engine drives itself (frames stay on the GPU, no ffmpeg): Direct NVENC, or
-  // QuickSync / AMF through the Media Foundation encoder.
+  // QuickSync / AMF through Direct AMF or Media Foundation.
   const mfKind = backend === 'cpu' || caps.nvencAvailable ? null : nativeMfEncoder(caps);
+  const usingDirectAmf = mfKind === 'amf' && nativeAmfEncoder(caps);
   const directEncode = backend !== 'cpu' && (caps.nvencAvailable || mfKind !== null);
   if (backend === 'cpu') {
     // Encoding goes through ffmpeg; the ffmpeg check below reports which encoders it has.
@@ -582,7 +588,9 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   } else if (mfKind) {
     checks.push({
       id: 'encoder', status: 'ok',
-      summary: `Direct ${mfKind === 'qsv' ? 'QuickSync' : 'AMF'} through Media Foundation: ${caps.mfEncoder} (frames stay on the GPU; ffmpeg not needed)`
+      summary: usingDirectAmf
+        ? 'Direct AMF (amfrt64.dll; frames stay on the GPU; ffmpeg not needed)'
+        : `Direct ${mfKind === 'qsv' ? 'QuickSync' : 'AMF'} through Media Foundation: ${caps.mfEncoder} (frames stay on the GPU; ffmpeg not needed)`
     });
   } else if (caps.nvencAvailable) {
     checks.push({ id: 'nvenc', status: 'ok', summary: `Direct NVENC: ${caps.nvencEngines} engine${caps.nvencEngines === 1 ? '' : 's'}` });
@@ -657,14 +665,19 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       } finally {
         if (prevWebgl === undefined) delete process.env.SEEK2MP4_CPU_WEBGL;
       }
-      if (mfKind && mediaFoundationStartFailed()) {
-        // Saved with the capabilities, so renders on this machine go to ffmpeg at once.
+      const amfFailed = usingDirectAmf && directAmfStartFailed();
+      const mfFailed = mfKind !== null && mediaFoundationStartFailed();
+      if (amfFailed) caps = { ...caps, amfAvailable: false };
+      if (mfFailed) caps = { ...caps, mfEncoder: '' };
+      if (amfFailed || mfFailed) {
+        // Saved with the capabilities, so renders on this machine skip broken encoders at once.
         const check = checks.find((c) => c.id === 'encoder');
         if (check) {
           check.status = 'warn';
-          check.summary = `${caps.mfEncoder} could not start: encoding goes through ffmpeg (${t.encoder}), which is slower. Updating the GPU driver may fix it; then run setup again.`;
+          check.summary = (mfFailed || !caps.mfEncoder)
+            ? `${amfFailed ? 'Direct AMF and ' : ''}${caps.mfEncoder || 'Media Foundation encoder'} could not start: encoding goes through ffmpeg (${t.encoder}), which is slower. Updating the GPU driver may fix it; then run setup again.`
+            : `Direct AMF could not start: encoding through Media Foundation (${caps.mfEncoder}) instead. Updating the GPU driver may fix it; then run setup again.`;
         }
-        caps = { ...caps, mfEncoder: '' };
       }
       checks.push({ id: 'self-test', status: 'ok', summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})` });
     } catch (err) {
