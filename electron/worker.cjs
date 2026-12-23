@@ -1820,7 +1820,7 @@ async function runWorkerSlot(slotId) {
   //   it, but a page on the virtual clock cannot.
   // - The GPU process died, and every canvas of the page is blank (onChildGone).
   // The new page is stepped from the start of the segment to the first missing frame and goes on there.
-  const capturePage = async ({ times, sub: steps, frames, epoch, maxInFlight: depth, sharedMemory = false, canReuseFrame = false, lockstepFirstFrame = false }) => {
+  const capturePage = async ({ times, sub: steps, frames, epoch, maxInFlight: depth, sharedMemory = false, canReuseFrame = false, lockstepFirstFrame = false, layerTime = times[0] }) => {
     engineNext = { idx: 0, epoch };
     segReplays = 0;
     let useShm = false;
@@ -1881,8 +1881,8 @@ async function runWorkerSlot(slotId) {
       await Promise.race([prepareSourcePage(currentUrl, currentSeekMode), fatalPromise]);
       activeWorkers = workers;
       inSegment = true;
-      await withFrameTimeout(resetCompositorForNextSegment(times[0]), 'segment reset');
-      await purgeAndWarmupAt(times[0]);
+      await withFrameTimeout(resetCompositorForNextSegment(layerTime), 'segment reset');
+      await purgeAndWarmupAt(layerTime);
       await Promise.race([
         wc.executeJavaScript('window.__seek2mp4ReplayFrames(' + JSON.stringify(times.slice(0, engineNext.idx)) + ')'),
         fatalPromise
@@ -2274,12 +2274,16 @@ async function runWorkerSlot(slotId) {
         inSegment = false;
         throw new Error('seek2mp4 coop-chunk beginSegment failed: ' + (beginRes?.error || 'unknown error'));
       }
+      // Build the layers at the segment's first frame, as the segment's own worker did: Chromium
+      // keeps the subpixel offset a layer was first rastered with, so layers built at the chunk's
+      // first frame draw moving text a fraction of a pixel off, and the bytes follow the split.
+      const layerTime = cmd.segStartTime ?? chunkTimes[0];
       if (chunkTimes.length > 0) {
-        await withFrameTimeout(resetCompositorForNextSegment(chunkTimes[0]), 'segment reset');
+        await withFrameTimeout(resetCompositorForNextSegment(layerTime), 'segment reset');
       }
       segSeq++;
       if (chunkTimes.length > 0) {
-        await purgeAndWarmupAt(chunkTimes[0]);
+        await purgeAndWarmupAt(layerTime);
       }
       pendingPaintReq = null;
       segFrameMs = new Array(chunkFrames).fill(0);
@@ -2289,7 +2293,7 @@ async function runWorkerSlot(slotId) {
       const tRun = performance.now();
       segPrevFrameTs = tRun;
       try {
-        await capturePage({ times: chunkTimes, sub, frames: chunkFrames, epoch: segEpoch, maxInFlight: segMaxInFlight });
+        await capturePage({ times: chunkTimes, sub, frames: chunkFrames, epoch: segEpoch, maxInFlight: segMaxInFlight, layerTime });
       } finally {
         capturing = false;
         inSegment = false;

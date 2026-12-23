@@ -1699,6 +1699,35 @@ window.seek(0);
     }
   });
 
+  it('a worker that helps with a slow segment draws moving text exactly as the segment\'s own worker', async () => {
+    // The card moves by fractions of a pixel, and Chromium keeps the offset its layer was first rastered with.
+    const html = path.join(tmpDir, 'coop-subpixel.html');
+    fs.writeFileSync(html, `<!doctype html><html><body style="margin:0;background:#0d1117;overflow:hidden">
+<div id="c" style="position:absolute;left:40px;top:60px;font:800 48px sans-serif;color:#f0f6fc">seek2mp4</div>
+<script>
+const c = document.getElementById('c');
+window.seek = (t) => {
+  const end = performance.now() + (t >= 2 ? 25 : 1);
+  while (performance.now() < end) {}
+  c.style.transform = 'translate3d(0,' + (Math.sin(t * Math.PI * 2) * 18).toFixed(2) + 'px,0)';
+};
+</script></body></html>`);
+    const hash = async (name) => {
+      const output = path.join(tmpDir, name);
+      await render({ entry: html, output, width: 320, height: 180, fps: 30, duration: 4, segmentSeconds: 2, workers: 2 });
+      return sha256File(output);
+    };
+    const saved = process.env.SEEK2MP4_COOP_STEAL;
+    let alone;
+    try {
+      process.env.SEEK2MP4_COOP_STEAL = '0';
+      alone = await hash('coop-subpixel-alone.mp4');
+    } finally {
+      if (saved === undefined) delete process.env.SEEK2MP4_COOP_STEAL; else process.env.SEEK2MP4_COOP_STEAL = saved;
+    }
+    assert.equal(await hash('coop-subpixel-helped.mp4'), alone);
+  });
+
   it('cooperative straggler rendering keeps byte-identical output across repeat runs and worker counts', async () => {
     const coopHtml = path.join(tmpDir, 'coop-straggler.html');
     fs.writeFileSync(coopHtml, `<!doctype html><html><body style="margin:0;background:#101820;overflow:hidden">

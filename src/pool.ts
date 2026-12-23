@@ -1825,7 +1825,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               msg: JSON.stringify({
                 type: 'coop-chunk', segIndex: pt.segIndex, chunkId: newChunkId,
                 activeWorkers: activeJob.activeWorkers, startFrame: curStart, frames: sliceLen,
-                times: seg.times.slice(curStart * sub, curEnd * sub), shmName,
+                times: seg.times.slice(curStart * sub, curEnd * sub), segStartTime: seg.times[0], shmName,
                 reportProgress: Boolean(activeJob.onProgress) || (!activeJob.scalingStopped && activeJob.allowedSlotIds.size < activeJob.jobMaxWorkers)
               }) + '\n'
             });
