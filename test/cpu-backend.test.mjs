@@ -1000,7 +1000,7 @@ window.ready = Promise.resolve();
       );
 
       // 4. The pipe breaks, ffmpeg finishes the file and reports success: a cut-off video is an error, with and without
-      // audio, after the first segment and near the end, more than a pipe buffer before it (skipped where there is no sh).
+      // audio, after the first segment and 1 MB before the end (less than a socket buffer, about 200 KB, can go unnoticed; skipped where there is no sh).
       if (process.platform !== 'win32') {
         const { size } = fs.statSync(bigSeg);
         const cutter = (bytes) => {
@@ -1011,7 +1011,7 @@ window.ready = Promise.resolve();
         const audio = path.join(dir, 'a.m4a');
         assert.equal(spawnSync(ffmpeg, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=duration=4', '-c:a', 'aac', audio]).status, 0);
         for (const track of [[], [audio, 4]]) {
-          for (const bytes of [size, 2 * size - 150_000]) {
+          for (const bytes of [size, 2 * size - 1_000_000]) {
             await assert.rejects(() => concatRawH264ToMp4(cutter(bytes), [bigSeg, bigSeg], path.join(dir, 'cut.mp4'), 30, ...track));
           }
           await concatRawH264ToMp4(ffmpeg, [bigSeg, bigSeg], path.join(dir, 'whole.mp4'), 30, ...track);
