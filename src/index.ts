@@ -31,6 +31,8 @@ import {
   type LinuxGpuWebglPlan,
   type NvidiaWebglPlan,
   ARC_ARGS,
+  ARC_NVIDIA_ARGS,
+  arcChildEnv,
   arcKey,
   arcPlan,
   DITHER_SEED,
@@ -2358,7 +2360,7 @@ function resolveRuntimeConfig(opts: {
     process.stderr.write(`seek2mp4: SEEK2MP4_ARC=1 is ignored for this render: ${plan.reason}. Using the CPU backend.\n`);
   }
   if (opts.arcDevice && plan?.device !== opts.arcDevice) throw new Error('Arc zero-copy: the GPU changed during the check');
-  const arc = plan?.device ? { device: plan.device } : null;
+  const arc = plan?.device ? { device: plan.device, nvidia: plan.nvidia } : null;
   const ensureFfmpeg = () => {
     if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
     return ffmpegBin;
@@ -2404,7 +2406,7 @@ function resolveRuntimeConfig(opts: {
     if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
     encoder = resolvedEnc.encoder;
   }
-  const qp = opts.qp ?? defaultQpFor(encoder);
+  const qp = opts.qp ?? defaultQpFor(arc?.nvidia ? 'nvenc' : encoder);
 
   const estFrames = opts.estimatedFrames ?? Math.round(opts.fps * 15);
   const canMemoryMux = !transparent && shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames, gpuCaps);
@@ -2731,9 +2733,9 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED,
-          chromiumArgs: rc.arc ? ARC_ARGS : chromiumArgsFor(options, rc.backend),
+          chromiumArgs: rc.arc ? (rc.arc.nvidia ? ARC_NVIDIA_ARGS : ARC_ARGS) : chromiumArgsFor(options, rc.backend),
           // After a zero-copy failure the X server may be gone. SwiftShader then has no WebGL while DISPLAY still names it.
-          childEnv: rc.arc ? { SEEK2MP4_VAAPI_DEVICE: rc.arc.device } : arcFailed ? { ...workerEnv(options, rc), DISPLAY: '' } : workerEnv(options, rc),
+          childEnv: rc.arc ? arcChildEnv(rc.arc) : arcFailed ? { ...workerEnv(options, rc), DISPLAY: '' } : workerEnv(options, rc),
           workers: effectiveWorkers,
           maxWorkers: options.workers !== undefined || options.atlas ? effectiveWorkers : Math.min(rc.maxWorkers, segments.length),
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
@@ -2839,7 +2841,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         frames: totalFrames,
         wallMs: Math.round(performance.now() - tStart),
         outputBytes: muxRes!.outputBytes,
-        encoder: rc.encoder,
+        encoder: rc.arc?.nvidia ? 'nvenc' : rc.encoder,
         blurMode: rc.blurMode,
         muxer: muxRes!.muxer,
         muxMs: muxRes!.muxMs,

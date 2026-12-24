@@ -41,9 +41,9 @@ const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs 
 // --encoder vt skips that copy: the IOSurface goes to Metal and VideoToolbox (electron/vt-acc.cjs), on
 // the shared-texture path of the Windows engine.
 const macVt = macGpu && cfg.encoder === 'vt';
-// Linux Arc zero-copy (env.ts ARC_ARGS): Chromium composites on the GPU and paints into a dma-buf;
-// the fd goes straight to VA-API (electron/arc-acc.cjs).
-const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).includes('--use-angle=vulkan');
+// Linux Arc zero-copy (env.ts ARC_ARGS / ARC_NVIDIA_ARGS): Chromium composites on the GPU and paints into a dma-buf;
+// the fd goes straight to VA-API or NVENC (electron/arc-acc.cjs).
+const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).some((a) => a.startsWith('--enable-features=Vulkan'));
 // The desktop's dark mode must not reach the page; headless Chromium is light.
 if (arcCapture) nativeTheme.themeSource = 'light';
 const gpuEngine = macVt || arcCapture;
@@ -1577,7 +1577,7 @@ async function runWorkerSlot(slotId) {
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
     if (cfg.encoder === 'vt' && !macVt) throw new Error('--encoder vt needs macOS GPU capture, which is off for this render.');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: arcCapture ? createArcAddon() : (macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null)),
+      addonOverride: arcCapture ? createArcAddon(null, cfg.chromiumArgs.includes('--use-angle=gl-egl')) : (macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null)),
       W,
       H,
       sub,
