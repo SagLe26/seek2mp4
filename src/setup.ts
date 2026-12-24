@@ -749,7 +749,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       ...(cpuWebglKey ? { cpuWebglKey } : {})
     };
 
-    if (process.platform === 'linux' && backend === 'cpu' && process.env.SEEK2MP4_ARC !== '0' && arcBuilt()) {
+    const hasArc = arcBuilt() || arcBuilt(undefined, true);
+    if (process.platform === 'linux' && backend === 'cpu' && process.env.SEEK2MP4_ARC !== '0' && hasArc) {
       const plan = arcPlan({ oneShot: true, fps: 60, subframes: 1, transparent: false, encoder: 'auto' }, { ...process.env, SEEK2MP4_ARC: '1' });
       if (plan && !plan.device) {
         checks.push(replaceSetupState(state, statePath)
@@ -764,7 +765,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       }
     } else {
       // Only an install that has the helper can have an older approval to lose.
-      const unsaved = arcBuilt() ? replaceSetupState(state, statePath) : (writeSetupState(state, statePath), null);
+      const unsaved = hasArc ? replaceSetupState(state, statePath) : (writeSetupState(state, statePath), null);
       if (unsaved) checks.push(unsaved);
     }
   } else {
