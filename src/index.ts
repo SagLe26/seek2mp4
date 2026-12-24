@@ -1786,12 +1786,17 @@ async function concatRawH264ToMp4(
 // Extensions ffmpeg itself maps to a container that holds H.264; anything else gets MP4.
 const FFMPEG_NAMES_CONTAINER = /\.(mp4|m4v|mov|mkv|ts|3gp)$/i;
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error('Render aborted');
+}
+
 /** Runs write() on a temporary file beside outputPath and renames it over outputPath when that worked. */
-async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>): Promise<void> {
+async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>, signal?: AbortSignal): Promise<void> {
   fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
   const target = resolveWriteTarget(outputPath, path.extname(outputPath));
   try {
     await write(target.writePath);
+    throwIfAborted(signal);
     if (target.finalPath) {
       if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
       fs.renameSync(target.writePath, target.finalPath);
@@ -2219,6 +2224,7 @@ async function muxOutput(params: {
   /** Raw H.264 from a Media Foundation encoder: add the BT.709 colour description to the SPS. */
   bt709Vui?: boolean;
   format?: OutputFormat;
+  signal?: AbortSignal;
 }): Promise<{ muxer: ResolvedMuxer; muxMs: number; outputBytes: number }> {
   const tMux = performance.now();
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
@@ -2238,7 +2244,7 @@ async function muxOutput(params: {
   await writeThenReplace(params.outputPath, (file) => concatSegments(
     ff, params.segments, params.segmentStats, file, params.tmpDir, params.fps,
     params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui, params.format ?? 'mp4'
-  ));
+  ), params.signal);
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
@@ -2547,6 +2553,7 @@ export function arcStartError(err: unknown): string | null {
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   validateOptions(options);
+  throwIfAborted(options.signal); // before an existing output file is opened
   assertBackendSupports(options);
   const format: OutputFormat = resolveOutputFormat(options.output, options.format, options.transparent);
   const transparent = Boolean(options.transparent);
@@ -2717,6 +2724,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
       let muxErr: unknown = null;
       try {
+        throwIfAborted(options.signal);
         if (directStream?.mode === 'direct-file' && (rc.encoder === 'vt' || poolResult.directSegments.every((s) => Boolean(s)))) {
           muxRes = finalizeDirectMp4({
             directSegments: poolResult.directSegments,
@@ -2736,6 +2744,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
             throw new Error(`The GPU encoder returned no video for segment ${lost + 1} of ${segments.length}. The GPU may be overloaded: render again with fewer programs using it.`);
           }
           muxRes = await muxOutput({
+            signal: options.signal,
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
             width: options.width, height: options.height, fps: options.fps,
             durationSec: totalFrames / options.fps, audioTrack,
@@ -3117,6 +3126,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         });
         let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number };
         try {
+          throwIfAborted(job.signal);
           if (directStream?.mode === 'fmp4-shm' && fmp4Emitter) {
             if (fmp4Fd !== null) { fs.closeSync(fmp4Fd); fmp4Fd = null; }
             muxRes = { muxer: 'fmp4-stream', muxMs: fmp4Emitter.muxMs, outputBytes: fmp4Emitter.totalBytes };
@@ -3130,6 +3140,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             muxRes = { muxer: 'direct-stream', ...writer.finish() };
           } else {
             muxRes = await muxOutput({
+              signal: job.signal,
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
               width: options.width, height: options.height, fps: options.fps,
               durationSec: totalFrames / options.fps, audioTrack,
