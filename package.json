@@ -42,6 +42,7 @@
     "dist",
     "electron",
     "native",
+    "!native/arc/gbmtile.c",
     "examples",
     "scripts/bench.mjs",
     "skills",

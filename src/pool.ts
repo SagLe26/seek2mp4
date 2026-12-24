@@ -930,7 +930,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
   const backend = opts.backend ?? resolveBackend();
-  const launchArgs = [...electronLaunchArgs(backend), workerScript];
+  const launchArgs = [...electronLaunchArgs(backend, process.platform, opts.chromiumArgs), workerScript];
   const addonPath = path.resolve(electronDir(), '..', 'native', 'seek2mp4_gpu.node');
   const useSharedHost = shouldUseSharedHost({
     workerCount,

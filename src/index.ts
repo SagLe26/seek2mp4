@@ -29,6 +29,8 @@ import {
   findVaapiDevice,
   type LinuxGpuWebglPlan,
   type NvidiaWebglPlan,
+  ARC_ARGS,
+  arcPlan,
   DITHER_SEED,
   electronDir,
   electronLaunchArgs,
@@ -2290,6 +2292,8 @@ function resolveRuntimeConfig(opts: {
   estimatedFrames?: number;
   durationSec?: number;
   liveGpuProbe?: boolean;
+  /** The caller can use the Linux zero-copy path (arcPlan); 'failed': it did not start, so do not try again. */
+  arc?: boolean | 'failed';
 }) {
   const transparent = Boolean(opts.transparent);
   const defaultBackend = resolveBackend();
@@ -2321,7 +2325,14 @@ function resolveRuntimeConfig(opts: {
     }
   }
 
-  const encChoice = opts.encoder ?? 'auto';
+  let encChoice = opts.encoder ?? 'auto';
+  const plan = opts.arc === 'failed'
+    ? null
+    : arcPlan({ oneShot: opts.arc, fps: opts.fps, subframes, transparent, encoder: encChoice });
+  if (plan && !plan.device) {
+    process.stderr.write(`seek2mp4: SEEK2MP4_ARC=1 is ignored for this render: ${plan.reason}. Using the CPU backend.\n`);
+  }
+  const arc = plan?.device ? { device: plan.device } : null;
   const ensureFfmpeg = () => {
     if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
     return ffmpegBin;
@@ -2329,9 +2340,16 @@ function resolveRuntimeConfig(opts: {
   // Setup already trial-encoded with each hardware encoder; reuse that answer while the ffmpeg binary
   // and GPU driver are unchanged instead of sequential ffmpeg launches per render.
   let cachedProbe: ReturnType<typeof readCachedEncoderProbe> | undefined;
+  // Not after a failed zero-copy start: the driver can have broken since, so the encoders are tried again.
+  if (opts.arc === 'failed') cachedProbe = null;
   const probeCache = () => (cachedProbe === undefined ? (cachedProbe = readCachedEncoderProbe(ensureFfmpeg())) : cachedProbe);
+  // SEEK2MP4_ARC=1 --encoder vaapi without a working VA-API driver is no error: the CPU backend picks its own encoder.
+  const arcFellBack = !arc && !transparent && encChoice === 'vaapi' && (plan !== null || opts.arc === 'failed');
+  if (arcFellBack && !probeVaapi(ensureFfmpeg())) encChoice = 'auto';
   let encoder: ResolvedEncoder;
-  if (transparent) {
+  if (arc) {
+    encoder = 'vaapi';
+  } else if (transparent) {
     ensureFfmpeg();
     if (opts.format === 'webm') {
       encoder = 'vp9';
@@ -2349,7 +2367,7 @@ function resolveRuntimeConfig(opts: {
       nativeMf: () => nativeMfEncoder(gpuCaps),
       probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
       probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
-      probeVaapi: () => probeCache()?.vaapi ?? probeVaapi(ensureFfmpeg()),
+      probeVaapi: () => arcFellBack || (probeCache()?.vaapi ?? probeVaapi(ensureFfmpeg())),
       probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg()),
       probeVt: () => {
         const vt = nativeVtStatus(opts.width, opts.height);
@@ -2379,7 +2397,8 @@ function resolveRuntimeConfig(opts: {
     backend,
     subframes
   });
-  const requestedWorkers = opts.workers ?? defaultWorkers;
+  // Zero-copy: one worker until there is a better rule. At 4K two were slower on a page that is mostly GPU work.
+  const requestedWorkers = opts.workers ?? (arc ? 1 : defaultWorkers);
   // Opt-in: 13-18% faster on 60 s canvas-reel (RX 9060 XT), but cold 15 s motion-dom lost 5.6% (r67).
   const adaptiveOn = String(process.env.SEEK2MP4_ADAPTIVE_WORKERS ?? '').trim() === '1';
   const maxWorkers = (opts.workers !== undefined || !adaptiveOn || backend !== 'gpu')
@@ -2396,7 +2415,7 @@ function resolveRuntimeConfig(opts: {
         adapterVendorId: gpuCaps.adapterVendorId
       }));
 
-  return { backend, transparent, blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, maxWorkers, gpuCaps, usedCachedGpuCaps };
+  return { backend, transparent, blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, maxWorkers, gpuCaps, usedCachedGpuCaps, arc };
 }
 
 /**
@@ -2515,6 +2534,16 @@ function assertBackendSupports(opts: { atlas?: boolean; blurMode?: BlurMode }): 
   }
 }
 
+/**
+ * Why the zero-copy path could not start (no DRI3, no X server, a Vulkan driver that crashes Chromium's GPU
+ * process, a VA-API driver that refuses the size or the frames), or null for errors of the page itself, which
+ * the CPU backend would only repeat. Failures after the first frame are not looked at here: they stay errors.
+ */
+export function arcStartError(err: unknown): string | null {
+  const line = (err instanceof Error ? err.message : String(err)).split(/\r?\n/, 1)[0];
+  return /Arc zero-copy: |^Worker \d+ (?:exited unexpectedly|failed to start)|stalled: the page produced no frame|stream stalled waiting for subframe 1\/|^Chromium's GPU process died/.test(line) ? line : null;
+}
+
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   validateOptions(options);
@@ -2575,6 +2604,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     variables: options.variables,
     page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
   });
+  let arcFailed = false;
   let liveGpuProbe = false;
   for (let attempt = 0; attempt < 4; attempt++) {
     const rc = resolveRuntimeConfig({
@@ -2583,7 +2613,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       transparent,
       estimatedFrames: totalFramesEst,
       durationSec: options.duration,
-      liveGpuProbe
+      liveGpuProbe,
+      arc: arcFailed ? 'failed' : true
     });
     if (format === 'webm') assertWebmEncoders(rc.ffmpegBin, options.audio);
     const useDirect = !transparent && shouldUseDirectStream(rc.encoder, rc.gpuCaps);
@@ -2591,7 +2622,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       ?? (rc.backend === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = !transparent && shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
-    const streamSegments = !transparent && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
+    const streamSegments = !transparent && !rc.arc && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
@@ -2601,7 +2632,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
         preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux, streamSegments,
-        directEncode: !transparent && hasDirectEncoder(rc.encoder, rc.gpuCaps),
+        directEncode: !transparent && (Boolean(rc.arc) || hasDirectEncoder(rc.encoder, rc.gpuCaps)),
         format
       });
 
@@ -2634,6 +2665,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         : null;
 
       const verifyCachedGpu = rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+      let arcStarted = false;
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
         poolResult = await runWorkerPool({
@@ -2642,18 +2674,32 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           compositeTransforms: options.compositeTransforms !== false,
           backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: workerEnv(options, rc),
+          ditherSeed: DITHER_SEED,
+          chromiumArgs: rc.arc ? ARC_ARGS : chromiumArgsFor(options, rc.backend),
+          childEnv: rc.arc ? { SEEK2MP4_VAAPI_DEVICE: rc.arc.device } : workerEnv(options, rc),
           workers: effectiveWorkers,
           maxWorkers: options.workers !== undefined || options.atlas ? effectiveWorkers : Math.min(rc.maxWorkers, segments.length),
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
           onAvccSegment: writer?.push,
-          onProgress: options.onProgress, signal: options.signal
+          onProgress: rc.arc
+            ? (done: number, total: number) => {
+                arcStarted = true;
+                options.onProgress?.(done, total);
+              }
+            : options.onProgress,
+          signal: options.signal
         });
       } catch (err) {
         writer?.abort();
         if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
+        const arcError = rc.arc && !arcStarted && !options.signal?.aborted ? arcStartError(err) : null;
+        if (arcError) {
+          process.stderr.write(`seek2mp4: the zero-copy path did not start (${arcError}). Using the CPU backend.\n`);
+          arcFailed = true;
+          continue;
+        }
         if (nativeMfEncoder(rc.gpuCaps) === rc.encoder && noteMfStartFailure(err)) continue;
         if (!liveGpuProbe && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
           liveGpuProbe = true;

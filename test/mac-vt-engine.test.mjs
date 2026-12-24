@@ -147,9 +147,10 @@ describe('--encoder vt hot path, from the source', () => {
   it('does not load the IOSurface copy or the CPU packer', () => {
     const worker = read('electron/worker.cjs');
     assert.match(worker, /const macSurface = macGpu && !macVt \? require\('\.\/mac-iosurface\.node'\) : null;/);
-    assert.match(worker, /if \(cpuBackend && !macVt\) \{\n\s+\/\/ Software OSR/);
+    assert.match(worker, /const gpuEngine = macVt \|\| arcCapture;/);
+    assert.match(worker, /if \(cpuBackend && !gpuEngine\) \{\n\s+\/\/ Software OSR/);
     assert.equal(worker.match(/macSurface\.copy\(/g).length, 1);
-    assert.match(worker, /addonOverride: macVt \? createVtAddon\(\)/);
+    assert.match(worker, /addonOverride: arcCapture \? createArcAddon\(\) : \(macVt \? createVtAddon\(\)/);
     const vtAcc = read('electron/vt-acc.cjs').replace(/^\s*\/\/.*$/gm, '');
     assert.doesNotMatch(vtAcc, /packBgra|readYuvFrame|child_process|spawn|cpu-acc|mac-iosurface/);
   });
