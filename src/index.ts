@@ -31,7 +31,6 @@ import {
   type LinuxGpuWebglPlan,
   type NvidiaWebglPlan,
   ARC_ARGS,
-  ARC_NVIDIA_ARGS,
   arcChildEnv,
   arcKey,
   arcPlan,
@@ -2737,7 +2736,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED,
-          chromiumArgs: rc.arc ? (rc.arc.nvidia ? ARC_NVIDIA_ARGS : ARC_ARGS) : chromiumArgsFor(options, rc.backend),
+          chromiumArgs: rc.arc ? ARC_ARGS : chromiumArgsFor(options, rc.backend),
           // After a zero-copy failure the X server may be gone. SwiftShader then has no WebGL while DISPLAY still names it.
           childEnv: rc.arc ? arcChildEnv(rc.arc) : arcFailed ? { ...workerEnv(options, rc), DISPLAY: '' } : workerEnv(options, rc),
           workers: effectiveWorkers,

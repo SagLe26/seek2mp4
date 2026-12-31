@@ -5,7 +5,8 @@ import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it, mock } from './parts.mjs';
-import { ARC_ARGS, ARC_NVIDIA_ARGS, CPU_BACKEND_GPU_WEBGL_ARGS, arcChildEnv, arcKey, arcPlan, electronLaunchArgs } from '../dist/env.js';
+import { ARC_ARGS, arcChildEnv, arcKey, arcPlan, electronLaunchArgs, findNvidiaRenderNode } from '../dist/env.js';
+import { comparePictures } from '../dist/arc-check.js';
 import { arcStartError, monotonicProgress, render, resolveFfmpeg } from '../dist/index.js';
 
 const require = createRequire(import.meta.url);
@@ -385,7 +386,7 @@ describe('render() with SEEK2MP4_ARC=1 on a display that does not exist', { skip
       process.stderr.write = (chunk, ...rest) => { notes.push(String(chunk)); return write.call(process.stderr, chunk, ...rest); };
       let res;
       try {
-        res = await render({ entry, output, width: 128, height: 96, fps: 30, duration: 0.5, encoder });
+        res = await render({ entry, output, width: 160, height: 96, fps: 30, duration: 0.5, encoder });
       } finally {
         process.stderr.write = write;
       }
@@ -393,7 +394,7 @@ describe('render() with SEEK2MP4_ARC=1 on a display that does not exist', { skip
       assert.notEqual(res.encoder, 'vaapi');
       assert.equal(res.frames, 15);
       const frames = execFileSync(resolveFfmpeg(), ['-v', 'error', '-i', output, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 26 });
-      assert.equal(frames.length, 15 * 128 * 96);
+      assert.equal(frames.length, 15 * 160 * 96);
     });
   }
 });
@@ -571,15 +572,25 @@ describe('arcPlan automatic mode, arcKey, and ARC_ARGS', () => {
     }
   });
 
-  it('ARC_NVIDIA_ARGS uses gl-egl + Vulkan and x11 launch args, while CPU_BACKEND_GPU_WEBGL_ARGS stays headless', () => {
-    assert.ok(ARC_NVIDIA_ARGS.includes('--use-angle=gl-egl'));
-    assert.ok(ARC_NVIDIA_ARGS.includes('--enable-features=Vulkan'));
-    assert.ok(!ARC_NVIDIA_ARGS.includes('--use-angle=vulkan'));
-    assert.ok(!ARC_NVIDIA_ARGS.includes('--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan'));
-    assert.ok(ARC_NVIDIA_ARGS.includes('--system-font-family=sans'));
-    assert.ok(ARC_NVIDIA_ARGS.includes('--force-prefers-no-reduced-motion'));
-    assert.deepEqual(electronLaunchArgs('cpu', 'linux', ARC_NVIDIA_ARGS), ['--no-sandbox', '--ozone-platform=x11']);
-    assert.deepEqual(electronLaunchArgs('cpu', 'linux', CPU_BACKEND_GPU_WEBGL_ARGS), ['--no-sandbox', '--ozone-platform=headless']);
+  it('findNvidiaRenderNode skips an integrated GPU that comes first', { skip: process.platform !== 'linux' }, () => {
+    // Two character devices that always exist stand in for the render nodes: the vendor is looked up by device number.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-two-gpus-'));
+    try {
+      const dri = path.join(tmp, 'dri');
+      const sysRoot = path.join(tmp, 'sys');
+      fs.mkdirSync(dri);
+      for (const [node, dev, id, vendor] of [['renderD128', '/dev/null', '1:3', '0x1002'], ['renderD129', '/dev/zero', '1:5', '0x10de']]) {
+        fs.symlinkSync(dev, path.join(dri, node));
+        fs.mkdirSync(path.join(sysRoot, 'dev', 'char', id, 'device'), { recursive: true });
+        fs.writeFileSync(path.join(sysRoot, 'dev', 'char', id, 'device', 'vendor'), vendor + '\n');
+      }
+      assert.equal(findNvidiaRenderNode(sysRoot, dri), path.join(dri, 'renderD129'));
+      fs.rmSync(path.join(dri, 'renderD129'));
+      assert.equal(findNvidiaRenderNode(sysRoot, dri), null);
+      assert.equal(findNvidiaRenderNode(sysRoot, path.join(tmp, 'missing')), null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('arcKey separates Intel and NVIDIA fingerprints', { skip: process.platform === 'win32' }, () => {
@@ -643,6 +654,7 @@ describe('arcPlan automatic mode, arcKey, and ARC_ARGS', () => {
     });
     assert.deepEqual(arcChildEnv({ device: '/dev/dri/renderD129', nvidia: true }, {}, helperDir), {
       SEEK2MP4_VAAPI_DEVICE: '/dev/dri/renderD129',
+      SEEK2MP4_ARC_NVIDIA: '1',
       VK_ADD_LAYER_PATH: path.join(helperDir, 'nvidia'),
       VK_INSTANCE_LAYERS: 'VK_LAYER_SEEK2MP4_dmabuf_import'
     });
@@ -654,6 +666,7 @@ describe('arcPlan automatic mode, arcKey, and ARC_ARGS', () => {
       ),
       {
         SEEK2MP4_VAAPI_DEVICE: '/dev/dri/renderD129',
+        SEEK2MP4_ARC_NVIDIA: '1',
         VK_ADD_LAYER_PATH: `${path.join(helperDir, 'nvidia')}:/user/layers`,
         VK_INSTANCE_LAYERS: 'VK_LAYER_SEEK2MP4_dmabuf_import:VK_LAYER_USER'
       }
@@ -671,5 +684,38 @@ describe('arcPlan automatic mode, arcKey, and ARC_ARGS', () => {
     assert.equal(res.ok, false);
     assert.ok(startedArgv[0].endsWith(path.join('nvidia', 'nvarcenc')));
     assert.match(res.error, /nvarcenc timed out/);
+  });
+});
+
+const packageDir = path.resolve(import.meta.dirname, '..');
+const nvidiaPlan = process.platform === 'linux' && process.arch === 'x64'
+  ? arcPlan({ oneShot: true, fps: 30, subframes: 1, transparent: false, encoder: 'nvenc' }, { ...process.env, SEEK2MP4_ARC: '1' })
+  : null;
+describe('NVIDIA zero-copy render', { skip: !nvidiaPlan?.nvidia && 'needs an NVIDIA GPU, native/arc built for it, and an X display' }, () => {
+  it('draws a high-performance WebGL canvas and fract() noise like the CPU backend', { timeout: 60000 }, async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-nv-webgl-'));
+    const before = { arc: process.env.SEEK2MP4_ARC, webgl: process.env.SEEK2MP4_CPU_WEBGL };
+    try {
+      // The background shader of bench/pages/webgl.html, from the time on where fused arithmetic tears it.
+      const page = fs.readFileSync(path.join(packageDir, 'bench', 'pages', 'webgl.html'), 'utf8');
+      const entry = path.join(tmp, 'page.html');
+      fs.writeFileSync(entry, page.replace('</body>', '<script>{ const seek = window.seek; window.seek = (t) => seek(14.5 + t); }</script></body>'));
+      const files = {};
+      for (const arc of ['0', '1']) {
+        process.env.SEEK2MP4_ARC = arc;
+        process.env.SEEK2MP4_CPU_WEBGL = 'swiftshader';
+        files[arc] = path.join(tmp, `${arc}.mp4`);
+        const res = await render({ entry, output: files[arc], width: 1920, height: 1080, fps: 30, duration: 0.5, workers: 1, encoder: arc === '1' ? 'nvenc' : 'x264', qp: arc === '1' ? 6 : undefined });
+        assert.equal(res.frames, 15);
+        if (arc === '1') assert.equal(res.encoder, 'nvenc');
+      }
+      const { frame } = await comparePictures(resolveFfmpeg(), files['0'], files['1'], 1920, 1080);
+      assert.ok(frame.psnr >= 40, `frame ${frame.index} differs from the CPU backend: ${frame.psnr.toFixed(1)} dB`);
+    } finally {
+      for (const [name, value] of [['SEEK2MP4_ARC', before.arc], ['SEEK2MP4_CPU_WEBGL', before.webgl]]) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

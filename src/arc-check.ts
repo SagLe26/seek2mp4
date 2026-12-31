@@ -19,7 +19,7 @@ body{margin:0;background:#20262e;color:#fff;overflow:hidden;font:600 44px system
 <div class="b" id="card"><p>Zero-copy check 0123<br><span id="n"></span></p></div><div class="b" id="dot"></div>
 <script>
 const bits=[...Array(8)].map((_,i)=>{const d=document.createElement('div');d.className='bit';d.style.left=(80+i*130)+'px';document.getElementById('bits').append(d);return d});
-const gl=document.getElementById('gl').getContext('webgl',{antialias:false}),c=document.getElementById('c2').getContext('2d');let P;
+const gl=document.getElementById('gl').getContext('webgl',{antialias:false,powerPreference:'high-performance'}),c=document.getElementById('c2').getContext('2d');let P;
 if(gl){const s=(t,x)=>{const o=gl.createShader(t);gl.shaderSource(o,x);gl.compileShader(o);return o};P=gl.createProgram();gl.attachShader(P,s(gl.VERTEX_SHADER,'attribute vec2 p;varying vec2 v;void main(){v=p;gl_Position=vec4(p,0.,1.);}'));gl.attachShader(P,s(gl.FRAGMENT_SHADER,'precision mediump float;varying vec2 v;uniform float t;void main(){gl_FragColor=vec4(.5+.4*sin(v.x*3.+t*4.),.5+.4*cos(v.y*3.-t*3.),.5+.3*sin(t*5.),1.);}'));gl.linkProgram(P);gl.useProgram(P);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);const l=gl.getAttribLocation(P,'p');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0)}
 window.seek=t=>{const f=Math.round(t*60);bits.forEach((d,i)=>d.style.background=(f>>i)&1?'#e5e7eb':'#4b5563');
 if(gl){gl.uniform1f(gl.getUniformLocation(P,'t'),t);gl.drawArrays(gl.TRIANGLES,0,3)}

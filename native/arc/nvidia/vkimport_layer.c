@@ -24,6 +24,7 @@ typedef struct {
     PFN_vkGetDeviceProcAddr next_gdpa;
     PFN_vkDestroyDevice next_destroy;
     PFN_vkAllocateMemory next_alloc;
+    PFN_vkCreateShaderModule next_shader;
     atomic_uint_fast64_t removals;
 } DeviceSlot;
 
@@ -116,6 +117,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkimport_CreateDevice(
         slot->next_gdpa = next_gdpa;
         slot->next_destroy = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
         slot->next_alloc = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
+        slot->next_shader = (PFN_vkCreateShaderModule)next_gdpa(*pDevice, "vkCreateShaderModule");
         atomic_init(&slot->removals, 0);
     }
     pthread_mutex_unlock(&g_lock);
@@ -199,10 +201,69 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkimport_AllocateMemory(
     return next_alloc(device, &alloc_copy, pAllocator, pMemory);
 }
 
+// Float arithmetic whose result the driver may fuse or reorder (SPIR-V opcode numbers).
+static bool is_float_arithmetic(uint32_t op) {
+    return op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 140 || op == 141 || (op >= 142 && op <= 148);
+}
+
+// Decorates every float operation with NoContraction, as `precise` does in GLSL. Without it the driver computes the same
+// value differently in two places of a shader, and noise built on fract(x * big) tears into blocks.
+static uint32_t *without_contraction(const uint32_t *code, size_t words, size_t *out_words) {
+    if (words < 5 || code[0] != 0x07230203u) return NULL;
+    size_t insert = 0, count = 0, bound = code[3];
+    if (bound > words * 4) return NULL;
+    bool *done = calloc(bound, 1); // decorated by the page's own "precise"
+    if (!done) return NULL;
+    for (size_t i = 5; i < words;) {
+        uint32_t len = code[i] >> 16, op = code[i] & 0xffffu;
+        if (len == 0 || i + len > words) { free(done); return NULL; }
+        if (op == 71 && len == 3 && code[i + 2] == 42u && code[i + 1] < bound) done[code[i + 1]] = true;
+        // Annotations (71-75, 332, 5632, 5633) come right before types and constants (19-52) and global variables (59).
+        if (!insert && ((op >= 71 && op <= 75) || op == 332 || op == 5632 || op == 5633 || (op >= 19 && op <= 52) || op == 59)) insert = i;
+        if (is_float_arithmetic(op) && len >= 3 && code[i + 2] < bound && !done[code[i + 2]]) count++;
+        i += len;
+    }
+    uint32_t *out = insert && count ? malloc((words + count * 3) * sizeof(*out)) : NULL;
+    if (!out) { free(done); return NULL; }
+    memcpy(out, code, insert * sizeof(*out));
+    size_t w = insert;
+    for (size_t i = insert; i < words; i += code[i] >> 16) {
+        if (!is_float_arithmetic(code[i] & 0xffffu) || (code[i] >> 16) < 3 || code[i + 2] >= bound || done[code[i + 2]]) continue;
+        out[w++] = (3u << 16) | 71u; // OpDecorate <result> NoContraction
+        out[w++] = code[i + 2];
+        out[w++] = 42u;
+    }
+    memcpy(out + w, code + insert, (words - insert) * sizeof(*out));
+    *out_words = w + words - insert;
+    free(done);
+    return out;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkimport_CreateShaderModule(
+    VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkShaderModule *pShaderModule) {
+    pthread_mutex_lock(&g_lock);
+    DeviceSlot *slot = find_device(*(void **)device);
+    PFN_vkCreateShaderModule next_shader = slot ? slot->next_shader : NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (!next_shader) return VK_ERROR_INITIALIZATION_FAILED;
+    VkShaderModuleCreateInfo info = *pCreateInfo;
+    size_t words = 0;
+    uint32_t *code = without_contraction(pCreateInfo->pCode, pCreateInfo->codeSize / 4, &words);
+    if (code) {
+        info.pCode = code;
+        info.codeSize = words * 4;
+    }
+    VkResult res = next_shader(device, &info, pAllocator, pShaderModule);
+    free(code);
+    return res;
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkimport_GetDeviceProcAddr(VkDevice device, const char *pName) {
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)vkimport_GetDeviceProcAddr;
     if (strcmp(pName, "vkDestroyDevice") == 0) return (PFN_vkVoidFunction)vkimport_DestroyDevice;
     if (strcmp(pName, "vkAllocateMemory") == 0) return (PFN_vkVoidFunction)vkimport_AllocateMemory;
+    if (strcmp(pName, "vkCreateShaderModule") == 0) return (PFN_vkVoidFunction)vkimport_CreateShaderModule;
     pthread_mutex_lock(&g_lock);
     DeviceSlot *slot = device ? find_device(*(void **)device) : NULL;
     PFN_vkGetDeviceProcAddr next_gdpa = slot ? slot->next_gdpa : NULL;
@@ -218,6 +279,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkimport_GetInstanceProcAddr(VkI
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)vkimport_GetDeviceProcAddr;
     if (strcmp(pName, "vkDestroyDevice") == 0) return (PFN_vkVoidFunction)vkimport_DestroyDevice;
     if (strcmp(pName, "vkAllocateMemory") == 0) return (PFN_vkVoidFunction)vkimport_AllocateMemory;
+    if (strcmp(pName, "vkCreateShaderModule") == 0) return (PFN_vkVoidFunction)vkimport_CreateShaderModule;
     pthread_mutex_lock(&g_lock);
     InstanceSlot *slot = instance ? find_instance(*(void **)instance) : NULL;
     PFN_vkGetInstanceProcAddr next_gipa = slot ? slot->next_gipa : NULL;

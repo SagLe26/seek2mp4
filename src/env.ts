@@ -103,15 +103,6 @@ export const ARC_ARGS: string[] = [
   '--force-prefers-no-reduced-motion'
 ];
 
-// With ANGLE on Vulkan, NVIDIA's driver refuses the buffers of powerPreference: 'high-performance' canvases.
-export const ARC_NVIDIA_ARGS: string[] = ARC_ARGS.map((a) =>
-  a === '--use-angle=vulkan'
-    ? '--use-angle=gl-egl'
-    : a.startsWith('--enable-features=Vulkan')
-      ? '--enable-features=Vulkan'
-      : a
-);
-
 /** True for the switches of the zero-copy path (either vendor); the worker tests the same thing. */
 export function isArcArgs(chromiumArgs: string[]): boolean {
   return chromiumArgs.some((a) => a.startsWith('--enable-features=Vulkan'));
@@ -143,6 +134,31 @@ function renderNodeSysDir(device: string, sysRoot: string): string {
 export function renderNodeVendor(device: string, sysRoot: string = '/sys'): string {
   const dir = renderNodeSysDir(device, sysRoot);
   return dir && readTrimmed(path.join(dir, 'vendor'));
+}
+
+/** First accessible render node of an NVIDIA GPU, or null. */
+export function findNvidiaRenderNode(sysRoot: string = '/sys', driDir: string = '/dev/dri'): string | null {
+  try {
+    for (const n of fs.readdirSync(driDir).filter((d) => /^renderD\d+$/.test(d)).sort()) {
+      const node = path.join(driDir, n);
+      if (renderNodeVendor(node, sysRoot) !== '0x10de') continue;
+      try { fs.accessSync(node, fs.constants.R_OK | fs.constants.W_OK); return node; } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Render node of the zero-copy path; setup and render() must agree on it. With two GPUs the first node is often the
+ * integrated one, but where the NVIDIA part is built the NVIDIA GPU is meant.
+ */
+export function findArcDevice(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  sysRoot: string = '/sys'
+): string | null {
+  return (!env.SEEK2MP4_VAAPI_DEVICE && arcBuilt(helperDir, true) && findNvidiaRenderNode(sysRoot)) || findVaapiDevice(env, platform);
 }
 
 /** True when native/arc helpers exist for the requested vendor; a change means run setup again. */
@@ -189,7 +205,7 @@ export function arcPlan(
     return fail('native/arc is not built (bash native/arc/build.sh)');
   }
   if (!env.DISPLAY) return fail('it needs an X display with DRI3 (DISPLAY is not set)');
-  const device = findVaapiDevice(env, platform);
+  const device = findArcDevice(env, platform, helperDir, sysRoot);
   if (!device) return fail('no VA-API render node is accessible');
   const nvidia = renderNodeVendor(device, sysRoot) === '0x10de';
   if (nvidia && job.encoder === 'vaapi') return fail('--encoder vaapi was asked for');
@@ -298,6 +314,7 @@ export function arcChildEnv(
 ): Record<string, string> {
   const out: Record<string, string> = { SEEK2MP4_VAAPI_DEVICE: plan.device };
   if (plan.nvidia) {
+    out.SEEK2MP4_ARC_NVIDIA = '1'; // worker.cjs: which helper encodes; preload.cjs: WebGL power preference
     const nvDir = path.join(helperDir, 'nvidia');
     out.VK_ADD_LAYER_PATH = env.VK_ADD_LAYER_PATH ? `${nvDir}:${env.VK_ADD_LAYER_PATH}` : nvDir;
     out.VK_INSTANCE_LAYERS = env.VK_INSTANCE_LAYERS
@@ -517,7 +534,7 @@ export function electronLaunchArgs(
   chromiumArgs: string[] = []
 ): string[] {
   if (backend !== 'cpu' || platform !== 'linux') return [];
-  // Zero-copy (ARC_ARGS / ARC_NVIDIA_ARGS): headless Ozone cannot allocate dma-bufs, X11 with DRI3 can.
+  // Zero-copy (ARC_ARGS): headless Ozone cannot allocate dma-bufs, X11 with DRI3 can.
   if (isArcArgs(chromiumArgs)) return ['--no-sandbox', '--ozone-platform=x11'];
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and

@@ -247,14 +247,16 @@ node dist/cli.js render page.html -o out.mp4 --width 3840 --height 2160 --fps 60
 
 **Boards without Resizable BAR, at 4K.** The kernel may place Chromium's capture buffers in system memory, and the video engine then reads 33 MB per frame over PCIe. `bash native/arc/build.sh shim` also builds `native/arc/gbmtile.so`, which asks for them in VRAM only (i915 driver). It is only in the repository, not in the npm package, and it is never loaded by itself: add `LD_PRELOAD=/path/to/native/arc/gbmtile.so` to the render command. At 1080p it made no difference, and on the cartoon little.
 
-**On NVIDIA (first version).** When the render node belongs to an NVIDIA GPU, the same path encodes with NVENC: `bash native/arc/build.sh nvidia` (a C compiler, `libvulkan-dev`, `libdrm-dev`, `libffmpeg-nvenc-dev`) builds `dmabuf.node`, the helper `native/arc/nvidia/nvarcenc` and a small Vulkan layer. `setup` checks it in the same way, `--encoder nvenc` is accepted in place of `vaapi`, and it falls back to the CPU backend in the same cases. Two things differ:
+**On NVIDIA (first version).** When the render node belongs to an NVIDIA GPU, the same path encodes with NVENC: `bash native/arc/build.sh nvidia` (a C compiler, `libvulkan-dev`, `libdrm-dev`, `libffmpeg-nvenc-dev`) builds `dmabuf.node`, the helper `native/arc/nvidia/nvarcenc` and a small Vulkan layer. `setup` checks it in the same way, `--encoder nvenc` is accepted in place of `vaapi`, and it falls back to the CPU backend in the same cases. Four things differ:
 
 - **The Vulkan layer.** Chromium chains `VkExportMemoryAllocateInfo` to the memory it imports from a dma-buf. NVIDIA's driver then allocates new memory without an error, and every frame is empty. The layer removes that structure from dma-buf imports. It is loaded for the render's own Electron process and helper only (`VK_ADD_LAYER_PATH`, `VK_INSTANCE_LAYERS`), and nothing is installed.
-- **ANGLE runs on EGL, not on Vulkan.** With ANGLE on Vulkan, a canvas with `powerPreference: 'high-performance'` got no WebGL context.
+- **Shader arithmetic.** With ANGLE on Vulkan, NVIDIA's compiler fuses multiplications and additions differently in different places of one shader. Noise built on `fract(x * big)` then tears into blocks, plain to see in `bench/pages/webgl.html` (34 dB). The same Vulkan layer marks float arithmetic `NoContraction`, and the picture matches SwiftShader again (46.5 dB per frame, 29.2 dB per block).
+- **WebGL power preference.** ANGLE runs on Vulkan, as on Intel. There, NVIDIA's driver gives a canvas with `powerPreference: 'high-performance'` no WebGL context, so the preload asks for `default` instead (one GPU draws everything anyway). ANGLE on EGL had no such limit on a GTX 1650, but on a desktop with an RTX 5090 and an AMD integrated GPU every WebGL canvas stayed empty. WebGL inside a worker (`OffscreenCanvas`) that asks for `high-performance` is not covered.
+- **Two GPUs.** Without `SEEK2MP4_VAAPI_DEVICE`, the NVIDIA render node is taken even when it is not the first one.
 
 It needs the driver's `libcuda.so.1`, `libnvidia-encode.so.1` and Vulkan driver, and an X display on the same GPU.
 
-**Not checked:** any other GPU (Intel integrated, AMD, other Arc cards), boards with Resizable BAR, the xe kernel driver, Wayland, and machines with two GPUs, where the X server's render node, Chromium's Vulkan device and `SEEK2MP4_VAAPI_DEVICE` must be the same GPU.
+**Not checked:** any other GPU (Intel integrated, AMD, other Arc cards), boards with Resizable BAR, the xe kernel driver, and two-GPU machines other than NVIDIA + AMD integrated on a Wayland desktop through XWayland (checked with an RTX 5090, driver 620.85): the X server's render node, Chromium's Vulkan device and `SEEK2MP4_VAAPI_DEVICE` must be the same GPU.
 
 ## What is different on the CPU backend
 

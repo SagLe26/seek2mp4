@@ -1,7 +1,7 @@
 'use strict';
 
 // Linux zero-copy engine for Intel Arc (VAAPI) and NVIDIA (NVENC): the API native-acc.cjs drives, like the D3D11 engine.
-//   Chromium (ANGLE Vulkan or gl-egl) paints into a dma-buf ─► marker row read with a tiny Vulkan copy ─► same stale /
+//   Chromium (ANGLE Vulkan) paints into a dma-buf ─► marker row read with a tiny Vulkan copy ─► same stale /
 //   rewind / accept protocol ─► fd passed to native/arc/arcenc or nvidia/nvarcenc ─► GPU import, RGB->NV12, hardware H.264.
 const path = require('node:path');
 const dir = path.resolve(__dirname, '..', 'native', 'arc');

@@ -103,7 +103,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
 | `SEEK2MP4_SHM_CAPTURE=0` | CPU backend on Linux x64: take frames from Electron's `paint` events instead of Chromium's shared memory (same bytes, slower; [how it works](cpu-backend.md#shared-memory-capture-linux-x64)) |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|mesa\|gpu\|swiftshader` | CPU backend on Linux with an NVIDIA or Intel/AMD Mesa driver: WebGL on the GPU for every page, or never (`swiftshader`). Default: on an NVIDIA GPU for pages that use WebGL, once `setup` verified it; Mesa only with `mesa` or `gpu` |
-| `SEEK2MP4_VAAPI_DEVICE=<path>` | Linux VA-API render node override (default: `/dev/dri/renderD128` or first accessible `/dev/dri/renderD*`) |
+| `SEEK2MP4_VAAPI_DEVICE=<path>` | Linux VA-API render node override (default: `/dev/dri/renderD128` or first accessible `/dev/dri/renderD*`; the zero-copy path takes the NVIDIA GPU first when its helper is built) |
 | `SEEK2MP4_ARC=0\|1` | Linux x64 with an Intel Arc GPU: Chromium's frames go to a VA-API encoder without being read back to the CPU. Default: on where `setup` verified it (it needs the helper built from source and an X display with DRI3); `--encoder auto` then means VA-API, with one worker unless `--workers` is given. `0` never uses it; `1` uses it without that check ([details](cpu-backend.md#linux-zero-copy-on-intel-arc)) |
 | `SEEK2MP4_ARC_HELPER_LOG=<file>` | Developer profiling of zero-copy on Intel Arc: append the helper's errors and, per segment, its average time per frame to `<file>` |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |

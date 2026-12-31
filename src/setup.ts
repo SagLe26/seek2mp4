@@ -10,6 +10,7 @@ import {
   cpuBackendArgs,
   CPU_BACKEND_GPU_WEBGL_ARGS,
   findLinuxGpuWebgl,
+  findArcDevice,
   findVaapiDevice,
   electronDir,
   electronLaunchArgs,
@@ -791,7 +792,7 @@ export async function verifyAndSaveArcState(opts: {
   getArcKey?: (device: string) => string;
 }): Promise<SetupCheck> {
   // '' when renders would by now take another device than the one that was tried.
-  const getKey = opts.getArcKey ?? ((d: string) => (findVaapiDevice() === d ? arcKey(d) : ''));
+  const getKey = opts.getArcKey ?? ((d: string) => (findArcDevice() === d ? arcKey(d) : ''));
   const beforeKey = getKey(opts.device);
   const unsaved = replaceSetupState(opts.state, opts.statePath);
   if (unsaved) return unsaved;
