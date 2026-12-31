@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -62,7 +63,7 @@ static void die(const char *fmt, ...) {
     if (x) { fprintf(x, "pid %d ERROR %s\n", getpid(), m); fclose(x); }
   }
   reply(R_ERROR, 0, 0, m);
-  exit(1);
+  _exit(1); // see the end of main()
 }
 
 #define VKCK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) die("%s = %d", #x, (int)r_); } while (0)
@@ -518,6 +519,7 @@ static int get_cached_image(int fd, const struct msg *m, uint64_t obj_size) {
   VkMemoryRequirements mr;
   vkGetImageMemoryRequirements(vk_dev, img, &mr);
   uint32_t bits = mr.memoryTypeBits & fp.memoryTypeBits;
+  if (!bits || mr.size > obj_size) die("the driver cannot import this dma-buf (memory types %x, %llu of %llu bytes)", bits, (unsigned long long)obj_size, (unsigned long long)mr.size);
 
   VkMemoryDedicatedAllocateInfo de = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = img};
   VkImportMemoryFdInfoKHR ifd = {
@@ -526,7 +528,7 @@ static int get_cached_image(int fd, const struct msg *m, uint64_t obj_size) {
   };
   VkMemoryAllocateInfo ia = {
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &ifd,
-    .allocationSize = obj_size, .memoryTypeIndex = bits ? (uint32_t)__builtin_ctz(bits) : 0,
+    .allocationSize = obj_size, .memoryTypeIndex = (uint32_t)__builtin_ctz(bits),
   };
   VkDeviceMemory mem;
   VKCK(vkAllocateMemory(vk_dev, &ia, NULL, &mem));
@@ -618,7 +620,14 @@ static void handle_frame(const struct msg *m, int fd) {
     .srcQueueFamilyIndex = 0, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
     .image = cache[cidx].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
   };
-  vkCmdPipelineBarrier(vk_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b_rel);
+  // CUDA reads the NV12 buffer next. Its old content is not needed when the slot is used again, so nothing takes it back.
+  VkBufferMemoryBarrier b_out = {
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = 0,
+    .srcQueueFamilyIndex = 0, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+    .buffer = s->buf, .offset = 0, .size = VK_WHOLE_SIZE,
+  };
+  vkCmdPipelineBarrier(vk_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1, &b_out, 1, &b_rel);
   VKCK(vkEndCommandBuffer(vk_cb));
 
   VkSubmitInfo su = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &vk_cb};
@@ -660,6 +669,7 @@ static void handle_frame(const struct msg *m, int fd) {
 
 int main(int c, char **v) {
   if (c < 7) return 2;
+  prctl(PR_SET_PDEATHSIG, SIGKILL); // a killed worker must not leave this process waiting inside the driver
   W = atoi(v[1]); H = atoi(v[2]); FPS = atoi(v[3]); QP = atoi(v[4]);
   if (W < 16 || H < 16 || (W | H) & 1 || FPS < 1 || QP < 0 || QP > 51) die("bad size, fps or qp");
   NODE = v[6];
@@ -717,5 +727,5 @@ int main(int c, char **v) {
       reply(R_FINISHED, nin, npk, NULL);
     }
   }
-  return 0;
+  _exit(0); // the driver's exit handlers can wait for ever, and this process would hold the worker's stderr open
 }

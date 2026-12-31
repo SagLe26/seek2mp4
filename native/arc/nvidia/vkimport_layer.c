@@ -14,7 +14,8 @@
 #define MAX_STACK_NODES 16
 
 typedef struct {
-    void *key;
+    void *key; // dispatch table, shared by an instance and its physical devices
+    VkInstance instance;
     PFN_vkGetInstanceProcAddr next_gipa;
     PFN_vkDestroyInstance next_destroy;
 } InstanceSlot;
@@ -78,6 +79,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkimport_CreateInstance(
     InstanceSlot *slot = find_instance(NULL);
     if (slot) {
         slot->key = *(void **)*pInstance;
+        slot->instance = *pInstance;
         slot->next_gipa = next_gipa;
         slot->next_destroy = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
     }
@@ -105,7 +107,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkimport_CreateDevice(
     PFN_vkGetDeviceProcAddr next_gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
-    PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
+    pthread_mutex_lock(&g_lock);
+    InstanceSlot *owner = find_instance(*(void **)physicalDevice);
+    VkInstance instance = owner ? owner->instance : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&g_lock);
+    PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(instance, "vkCreateDevice");
     if (!next_create) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult res = next_create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (res != VK_SUCCESS) return res;
